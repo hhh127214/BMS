@@ -48,11 +48,20 @@
 柜内·PCS舱,PCS 指令落点,有功设定,DP_PCS_CMD_P_SET,EMS_CMD_P_BAT,kW,analog,已有,CMD 区（RtDbDeviceIO 写）
 柜内·PCS舱,PCS 指令落点,允许上界 / 下界,DP_PCS_CMD_P_UPPER / P_LOWER,EMS_CMD_P_UPPER / P_LOWER,kW,analog,已有,CMD 区
 柜内·PCS舱,PCS 指令落点,启停遥控,DP_PCS_CMD_ONOFF,—,0/1,digital,已有,CMD 区
-柜内·辅助,消防主机,主机状态（正常/火警/故障）,STA.FIRE.HOST_STATE,—,0/1/2,digital,已定义·选配模块（仅第 1 层）,Modbus RTU（RS485）；已落 data/mod_fire.json（111..115）
-柜内·辅助,消防主机,烟感报警,ALM.FIRE.SMOKE,—,0/1,digital,已定义·选配模块（仅第 1 层）,探测器 DI 或 Modbus RTU；已落 data/mod_fire.json（111..115）
-柜内·辅助,消防主机,温感报警,ALM.FIRE.HEAT,—,0/1,digital,已定义·选配模块（仅第 1 层）,探测器 DI 或 Modbus RTU；已落 data/mod_fire.json（111..115）
-柜内·辅助,消防主机,喷洒 / 释放信号,STA.FIRE.RELEASED,—,0/1,digital,已定义·选配模块（仅第 1 层）,★ 干接点 DI 硬接线优先；已落 data/mod_fire.json（111..115）
-柜内·辅助,消防主机,灭火装置压力,MEAS.FIRE.PRESSURE,—,MPa,analog,已定义·选配模块（仅第 1 层）,Modbus RTU 或 AI（4-20mA）；已落 data/mod_fire.json（111..115）
+柜内·辅助,消防主机,主机状态（正常/火警/故障）,STA.FIRE.HOST_STATE,—,0/1/2,digital,已定义·选配模块（仅第 1 层）,Modbus RTU（RS485）；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·探测,烟感报警,ALM.FIRE.SMOKE,—,0/1,digital,已定义·选配模块（仅第 1 层）,探测器 DI 或 Modbus RTU；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·探测,温感报警,ALM.FIRE.HEAT,—,0/1,digital,已定义·选配模块（仅第 1 层）,探测器 DI 或 Modbus RTU；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·灭火执行,喷洒 / 释放信号,STA.FIRE.RELEASED,—,0/1,digital,已定义·选配模块（仅第 1 层）,★ 干接点 DI 硬接线优先；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·灭火执行,灭火装置压力,MEAS.FIRE.PRESSURE,—,MPa,analog,已定义·选配模块（仅第 1 层）,Modbus RTU 或 AI（4-20mA）；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·报警指示,声光报警器,STA.FIRE.SOUNDER,—,0/1,digital,已定义·选配模块（仅第 1 层）,DO 或干接点 DI；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·通风排烟,泄压窗状态,STA.FIRE.VENT,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·通风排烟,防爆风机,STA.FIRE.FAN,—,0/1,digital,已定义·选配模块（仅第 1 层）,DO 或干接点 DI；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·探测,可燃气体浓度,MEAS.FIRE.GAS_PPM,—,ppm,analog,已定义·选配模块（仅第 1 层）,Modbus RTU 或 AI（4-20mA）；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·报警指示,放气指示灯,STA.FIRE.DISCHARGE_LAMP,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·灭火执行,钢瓶分组/数量,CFG.FIRE.CYL_N,—,组,analog,已定义·选配模块（仅第 1 层）,配置点（一次写入）；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·报警指示,手动报警按钮,STA.FIRE.MANUAL_ALARM,—,0/1,digital,已定义·选配模块（仅第 1 层）,探测器 DI 或 Modbus RTU；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防·通风排烟,电动百叶（排烟窗）,STA.FIRE.LOUVER,—,0/1,digital,已定义·选配模块（仅第 1 层）,DO 或干接点 DI；已落 data/mod_fire.json（111..124）
+柜内·辅助,消防主机,手自动转换（0手动/1自动）,STA.FIRE.AUTO_MANUAL,—,0/1,digital,已定义·选配模块（仅第 1 层）,配置点（一次写入）；已落 data/mod_fire.json（111..124）
 柜内·辅助,空调 / 液冷机组,柜内环境温度,MEAS.HVAC.T_AMB,—,°C,analog,已定义·选配模块（仅第 1 层）,★ 与 EMS_T_C（电池温度）不是一回事；已落 data/mod_hvac.json（116..122）
 柜内·辅助,空调 / 液冷机组,回风温度,MEAS.HVAC.T_RETURN,—,°C,analog,已定义·选配模块（仅第 1 层）,Modbus RTU（RS485）；已落 data/mod_hvac.json（116..122）
 柜内·辅助,空调 / 液冷机组,进 / 出水温（液冷）,MEAS.HVAC.T_WATER,—,°C,analog,已定义·选配模块（仅第 1 层）,CDU → Modbus RTU/TCP；已落 data/mod_hvac.json（116..122）
@@ -60,8 +69,8 @@
 柜内·辅助,空调 / 液冷机组,水泵运行状态,STA.HVAC.PUMP_ON,—,0/1,digital,已定义·选配模块（仅第 1 层）,DI 或 Modbus RTU；已落 data/mod_hvac.json（116..122）
 柜内·辅助,空调 / 液冷机组,启停（遥调）,CMD.HVAC.ONOFF,—,0/1,digital,已定义·选配模块（仅第 1 层）,DO 或 Modbus 写寄存器；已落 data/mod_hvac.json（116..122）
 柜内·辅助,空调 / 液冷机组,目标温度（遥调）,CMD.HVAC.T_SET,—,°C,analog,已定义·选配模块（仅第 1 层）,DO 或 Modbus 写寄存器；已落 data/mod_hvac.json（116..122）
-柜内·辅助,门禁 / 安防,柜门磁状态,STA.SEC.DOOR_OPEN,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_sec.json（123..124）
-柜内·辅助,门禁 / 安防,水浸报警,ALM.SEC.WATER,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_sec.json（123..124）
+柜内·辅助,门禁 / 安防,柜门磁状态,STA.SEC.DOOR_OPEN,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_sec.json（129..130）
+柜内·辅助,门禁 / 安防,水浸报警,ALM.SEC.WATER,—,0/1,digital,已定义·选配模块（仅第 1 层）,干接点 DI；已落 data/mod_sec.json（129..130）
 柜内·辅助,配电 / 开关,交流侧断路器分合,STA.SWITCH.AC_BREAKER,—,0/1,digital,已定义·选配模块（仅第 1 层）,Modbus RTU 或辅助触点 DI；已落 data/mod_switch.json（125..127）
 柜内·辅助,配电 / 开关,脱扣原因,STA.SWITCH.TRIP_REASON,—,码,analog,已定义·选配模块（仅第 1 层）,智能断路器 → Modbus RTU；已落 data/mod_switch.json（125..127）
 柜内·辅助,配电 / 开关,急停按钮状态,STA.SWITCH.ESTOP,—,0/1,digital,已定义·选配模块（仅第 1 层）,★ 干接点 DI 硬接线；已落 data/mod_switch.json（125..127）

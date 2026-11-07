@@ -41,11 +41,20 @@ namespace devsim {
 // =====================================================================
 namespace auxpt {
 
-inline const char* fire_state()    { return "STA.FIRE.HOST_STATE"; }
-inline const char* fire_smoke()    { return "ALM.FIRE.SMOKE"; }
-inline const char* fire_heat()     { return "ALM.FIRE.HEAT"; }
-inline const char* fire_released() { return "STA.FIRE.RELEASED"; }
-inline const char* fire_press()    { return "MEAS.FIRE.PRESSURE"; }
+inline const char* fire_state()          { return "STA.FIRE.HOST_STATE"; }
+inline const char* fire_smoke()          { return "ALM.FIRE.SMOKE"; }
+inline const char* fire_heat()           { return "ALM.FIRE.HEAT"; }
+inline const char* fire_released()       { return "STA.FIRE.RELEASED"; }
+inline const char* fire_press()          { return "MEAS.FIRE.PRESSURE"; }
+inline const char* fire_sounder()        { return "STA.FIRE.SOUNDER"; }
+inline const char* fire_vent()           { return "STA.FIRE.VENT"; }
+inline const char* fire_fan()            { return "STA.FIRE.FAN"; }
+inline const char* fire_gas_ppm()        { return "MEAS.FIRE.GAS_PPM"; }
+inline const char* fire_discharge_lamp() { return "STA.FIRE.DISCHARGE_LAMP"; }
+inline const char* fire_cyl_n()          { return "CFG.FIRE.CYL_N"; }
+inline const char* fire_manual_alarm()   { return "STA.FIRE.MANUAL_ALARM"; }
+inline const char* fire_louver()         { return "STA.FIRE.LOUVER"; }
+inline const char* fire_auto_manual()    { return "STA.FIRE.AUTO_MANUAL"; }
 
 inline const char* hvac_t_amb()    { return "MEAS.HVAC.T_AMB"; }
 inline const char* hvac_t_return() { return "MEAS.HVAC.T_RETURN"; }
@@ -67,7 +76,7 @@ inline const char* sw_estop()      { return "STA.SWITCH.ESTOP"; }
 } // namespace auxpt
 
 // =====================================================================
-// 消防主机模拟器（DK_FIRE，5 点）
+// 消防主机模拟器（DK_FIRE，14 点）
 //
 // 状态机（对应 `STA.FIRE.HOST_STATE`）：0 正常 / 1 火警 / 2 故障
 //   · 烟感或温感动作 → 火警，并启动喷洒延时；
@@ -87,6 +96,17 @@ struct FireSimConfig {
     double pressure_empty_mpa  = 0.20;    // 喷完后残余
     double release_rate_mpa_s  = 0.030;   // 喷洒压降速率
     double drift_amp_mpa       = 0.004;   // 正常时的微小漂移（让"在动"可判定）
+    // ★ 消防子系统器件级（实物爆炸图补的 6 个点 + 本次 3 个）：
+    //   声光/泄压/防爆风机/电动百叶 —— 火警（或已喷洒）即联动，是下游表现而非独立输入；
+    //   放气灯随喷洒（released_）联动；气体浓度是模拟量，仅报警时出现读数；钢瓶数是现场配置。
+    //   本次新增：
+    //     · manual_alarm_detected —— 与 smoke/heat 同级的可注入触发（手动报警按钮就地触发）；
+    //     · louver（电动百叶）—— 随火警联动（与 vent 同口径），是排烟通道的执行器件；
+    //     · auto_mode（手自动转换）—— 模式量（0手动/1自动），配置一次写入，安全相关。
+    double gas_ppm_on_alarm    = 300.0;   // 报警时可燃气体浓度示值（可注入）
+    int    cyl_count           = 2;       // 钢瓶分组/数量（现场配置，一次写入）
+    bool   manual_alarm_detected = false; // 可注入：手动报警按钮（与 smoke/heat 同级）
+    bool   auto_mode             = true;  // 手自动转换：true=自动(1) / false=手动(0)
 };
 
 class FireSim {
@@ -119,11 +139,12 @@ public:
 
     void publish_static(PointSink& sink) const {
         sink.set(auxpt::fire_press(), cfg_.pressure_init_mpa);
+        sink.set(auxpt::fire_cyl_n(), static_cast<double>(cfg_.cyl_count));
     }
 
     void step(double t, double dt, PointSink& sink) {
         t_ = t;
-        const bool alarm = cfg_.smoke_detected || cfg_.heat_detected;
+        const bool alarm = cfg_.smoke_detected || cfg_.heat_detected || cfg_.manual_alarm_detected;
 
         // ① 状态：故障时"看不见"优先 —— 通信断了就不知道现场怎么样
         int state = 2;                                   // 故障
@@ -149,11 +170,34 @@ public:
             press_ = target;
         }
 
-        sink.set(auxpt::fire_state(),    static_cast<double>(state));
-        sink.set(auxpt::fire_smoke(),    cfg_.smoke_detected ? 1.0 : 0.0);
-        sink.set(auxpt::fire_heat(),     cfg_.heat_detected  ? 1.0 : 0.0);
-        sink.set(auxpt::fire_released(), released_ ? 1.0 : 0.0);
-        sink.set(auxpt::fire_press(),    press_);
+        // ④ 器件级联动：
+        //    声光/泄压/防爆风机/电动百叶 —— 火警（或已喷洒）即联动（下游表现，非独立输入）；
+        //    放气灯 —— 只在"已释放"时点亮（本地指示 vs 释放完成反馈）；
+        //    气体浓度 —— 报警时有示值，否则归零（模拟量，不锁存）；
+        //    手动报警 —— 反映 manual_alarm_detected（与 smoke/heat 同级的可注入触发）；
+        //    手自动 —— 模式量（0手动/1自动），随配置，不随火警翻转（故 T12 排除在"在动"断言外）。
+        const bool active = (state == 1);
+        const double sounder = active ? 1.0 : 0.0;
+        const double vent    = active ? 1.0 : 0.0;
+        const double fan     = active ? 1.0 : 0.0;
+        const double louver  = active ? 1.0 : 0.0;
+        const double lamp    = released_ ? 1.0 : 0.0;
+        const double gas     = alarm ? cfg_.gas_ppm_on_alarm : 0.0;
+
+        sink.set(auxpt::fire_state(),          static_cast<double>(state));
+        sink.set(auxpt::fire_smoke(),          cfg_.smoke_detected ? 1.0 : 0.0);
+        sink.set(auxpt::fire_heat(),           cfg_.heat_detected  ? 1.0 : 0.0);
+        sink.set(auxpt::fire_released(),       released_ ? 1.0 : 0.0);
+        sink.set(auxpt::fire_press(),          press_);
+        sink.set(auxpt::fire_sounder(),        sounder);
+        sink.set(auxpt::fire_vent(),           vent);
+        sink.set(auxpt::fire_fan(),            fan);
+        sink.set(auxpt::fire_louver(),         louver);
+        sink.set(auxpt::fire_gas_ppm(),        gas);
+        sink.set(auxpt::fire_discharge_lamp(), lamp);
+        sink.set(auxpt::fire_manual_alarm(),   cfg_.manual_alarm_detected ? 1.0 : 0.0);
+        sink.set(auxpt::fire_cyl_n(),          static_cast<double>(cfg_.cyl_count));
+        sink.set(auxpt::fire_auto_manual(),    cfg_.auto_mode ? 1.0 : 0.0);
     }
 
 private:

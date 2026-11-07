@@ -184,6 +184,13 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         root = self.server.static_dir
         rel = path.lstrip("/")
+        # ★ 生产态排除 tests/ 目录（A9）：15/tests/ 下的 e2e 探针页能读写 token
+        #   （登录 CSRF 跳板），现场部署不该把它暴露在静态根下。默认排除，
+        #   开发/自测需要时用 --allow-tests 显式开（开关状态打在启动横幅上）。
+        if getattr(self.server, "exclude_tests", True):
+            if rel == "tests" or rel.startswith("tests/"):
+                self._send_json(404, {"error": "静态资源不存在"})
+                return
         if rel in ("", "index.html"):
             rel = "index.html"
         # 目录穿越防护
@@ -257,9 +264,22 @@ class ApiServer(ThreadingHTTPServer):
         sys.stderr.write("-" * 40 + "\n")
 
 
+def enable_tls(srv: ThreadingHTTPServer, cert: str, key: str) -> None:
+    """给已建好的 server 套上 TLS（HTTPS）。明文 http 从此刻起会被握手拒绝。
+
+    抽成独立函数是为了让 selftest 能直接复现 main() 里的 TLS 包装逻辑
+    （main 里那段与这里必须是同一份，否则测的和跑的不是一回事）。
+    """
+    import ssl as _ssl
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)  # type: ignore[assignment]
+
+
 def create_server(host: str, port: int, db_path: str | None = None,
                   static_dir: str | None = None,
-                  allow_origin: str | None = None) -> ThreadingHTTPServer:
+                  allow_origin: str | None = None,
+                  allow_tests: bool = False) -> ThreadingHTTPServer:
     conn = emsdb.init_db(db_path)
     n_new = auth.ensure_default_users(conn)
     auth.purge_expired(conn)
@@ -292,6 +312,8 @@ def create_server(host: str, port: int, db_path: str | None = None,
     srv.chain_attached = n_chain                            # type: ignore[attr-defined]
     # None = 不回 Access-Control-Allow-Origin（同源模式，默认，最安全）
     srv.allow_origin = allow_origin or None                 # type: ignore[attr-defined]
+    # 生产态默认排除 tests/ 静态目录（A9）；测试探针需要时显式开。
+    srv.exclude_tests = not allow_tests                     # type: ignore[attr-defined]
     return srv
 
 
@@ -312,10 +334,28 @@ def main() -> int:
     ap.add_argument("--allow-origin", default=None,
                     help="跨域白名单，如 http://127.0.0.1:5173；"
                          "不给则不回 Access-Control-Allow-Origin（同源模式）")
+    ap.add_argument("--allow-tests", action="store_true",
+                    help="放行静态 tests/ 目录（默认排除；仅开发/自测用）")
+    ap.add_argument("--cert", default=None, help="TLS 证书路径（PEM，与 --key 同用）")
+    ap.add_argument("--key", default=None, help="TLS 私钥路径（PEM，与 --cert 同用）")
     args = ap.parse_args()
 
     srv = create_server(args.host, args.port, args.db, args.static,
-                        args.allow_origin)
+                        args.allow_origin, args.allow_tests)
+
+    # ---- TLS（A4）：给了证书就启用 HTTPS，明文 http 一律拒绝 ----
+    # ★ 为什么不是「可选的 https 也行、http 也行」：口令与 token 走明文链路的
+    #   唯一危险就是「图方便顺手用 http」，一旦留了明文回退，等于没做 TLS。
+    #   所以要么整站 HTTPS（--cert/--key），要么不动 —— 不存在两可。
+    tls = False
+    if args.cert and args.key:
+        enable_tls(srv, args.cert, args.key)
+        tls = True
+    elif bool(args.cert) != bool(args.key):
+        print("[错误] --cert 与 --key 必须成对提供")
+        srv.server_close()
+        return 2
+
     db = srv.db_path                                        # type: ignore[attr-defined]
     st = srv.static_dir                                     # type: ignore[attr-defined]
 
@@ -324,7 +364,8 @@ def main() -> int:
 
     print("=" * 64)
     print(" EMS 平台后端已启动")
-    print(f"   地址      http://{args.host}:{args.port}")
+    proto = "https" if tls else "http"
+    print(f"   地址      {proto}://{args.host}:{args.port}")
     print(f"   接口自检  http://{args.host}:{args.port}/api/health")
     print(f"   数据库    {db}")
     print(f"   静态目录  {st}")
@@ -336,6 +377,12 @@ def main() -> int:
     else:
         print("   跨域(CORS) 关闭（同源模式，默认）"
               "  ← 外部页面要调测就加 --allow-origin <origin>")
+    if srv.exclude_tests:                                   # type: ignore[attr-defined]
+        print("   tests/ 静态目录已排除（生产默认）  ← 自测探针页要访问就加 --allow-tests")
+    if tls:
+        print("   TLS 已启用（HTTPS）  ← 明文 http 已拒绝")
+    else:
+        print("   [注意] 未启用 TLS：口令与 token 走明文。现场部署前用 --cert/--key 上 HTTPS")
     if srv.engine_attached:                                 # type: ignore[attr-defined]
         print("   [引擎] 已接上仍在跑的实时引擎，继续增量入库")  # type: ignore[attr-defined]
     if srv.chain_attached:                                  # type: ignore[attr-defined]

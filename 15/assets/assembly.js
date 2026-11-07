@@ -2,7 +2,7 @@
    15/ — 柜体装配视图数据（爆炸图 / 一次接线图的共用地基）
    ---------------------------------------------------------------------
    ★★ 本文件是**派生产物**，由 `15/scripts/gen_assembly.py` 生成，请勿手改。
-      源 = `docs/规划/部件测点映射表.csv`（78 行 × 9 列）。
+      源 = `docs/规划/部件测点映射表.csv`（87 行 × 9 列）。
       改动请走生成器：  python 15/scripts/gen_assembly.py
       （加 --check 可只比对不写盘，用于 CI / 自检）
 
@@ -18,9 +18,9 @@
                       把它涂成"正常"等于谎报现场这个部件在传数据。
      points[]         该部件的全部测点定义（点名 / 设备侧点名 / 单位）
 
-   当前 14 个部件里只有 5 个能绑定实时值（cluster/cell/conv/meter/pv），
+   当前 18 个部件里只有 5 个能绑定实时值（cluster/cell/conv/meter/pv），
    因为 `/api/realtime` 只有 DEV-METER-01 / DEV-PV-01 / DEV-LOAD-01 /
-   DEV-PCS-01 / DEV-BMS-01 五台设备。其余 9 个部件的点要走 `13/` 的
+   DEV-PCS-01 / DEV-BMS-01 五台设备。其余 13 个部件的点要走 `13/` 的
    Modbus 接入才有实时值 —— 这是事实，不是待办，界面按事实呈现。
    ===================================================================== */
 
@@ -181,17 +181,74 @@ const ASSEMBLY = [
           id: 'fire',
           name: '消防主机',
           src: '消防主机',
-          n: 5,
+          n: 2,
           dev: null,
           key: null,
           unit: '',
           mul: 1,
           points: [
               { n: '主机状态（正常/火警/故障）', d: 'STA.FIRE.HOST_STATE', u: '0/1/2' },
+              { n: '手自动转换（0手动/1自动）', d: 'STA.FIRE.AUTO_MANUAL', u: '0/1' }
+          ]
+        },
+        {
+          id: 'fire_det',
+          name: '消防·探测',
+          src: '消防·探测',
+          n: 3,
+          dev: null,
+          key: null,
+          unit: '',
+          mul: 1,
+          points: [
               { n: '烟感报警', d: 'ALM.FIRE.SMOKE', u: '0/1' },
               { n: '温感报警', d: 'ALM.FIRE.HEAT', u: '0/1' },
+              { n: '可燃气体浓度', d: 'MEAS.FIRE.GAS_PPM', u: 'ppm' }
+          ]
+        },
+        {
+          id: 'fire_sup',
+          name: '消防·灭火执行',
+          src: '消防·灭火执行',
+          n: 3,
+          dev: null,
+          key: null,
+          unit: '',
+          mul: 1,
+          points: [
               { n: '喷洒 / 释放信号', d: 'STA.FIRE.RELEASED', u: '0/1' },
-              { n: '灭火装置压力', d: 'MEAS.FIRE.PRESSURE', u: 'MPa' }
+              { n: '灭火装置压力', d: 'MEAS.FIRE.PRESSURE', u: 'MPa' },
+              { n: '钢瓶分组/数量', d: 'CFG.FIRE.CYL_N', u: '组' }
+          ]
+        },
+        {
+          id: 'fire_alarm',
+          name: '消防·报警指示',
+          src: '消防·报警指示',
+          n: 3,
+          dev: null,
+          key: null,
+          unit: '',
+          mul: 1,
+          points: [
+              { n: '声光报警器', d: 'STA.FIRE.SOUNDER', u: '0/1' },
+              { n: '放气指示灯', d: 'STA.FIRE.DISCHARGE_LAMP', u: '0/1' },
+              { n: '手动报警按钮', d: 'STA.FIRE.MANUAL_ALARM', u: '0/1' }
+          ]
+        },
+        {
+          id: 'fire_vent',
+          name: '消防·通风排烟',
+          src: '消防·通风排烟',
+          n: 3,
+          dev: null,
+          key: null,
+          unit: '',
+          mul: 1,
+          points: [
+              { n: '泄压窗状态', d: 'STA.FIRE.VENT', u: '0/1' },
+              { n: '防爆风机', d: 'STA.FIRE.FAN', u: '0/1' },
+              { n: '电动百叶（排烟窗）', d: 'STA.FIRE.LOUVER', u: '0/1' }
           ]
         },
         {

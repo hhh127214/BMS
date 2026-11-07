@@ -231,6 +231,15 @@ int main(int argc, char** argv) {
         else if (a == "--dump-raw")  cfg.dump_raw = true;
         else if (a == "--point-map" && has_next) point_map = argv[++i];
         else if (a == "--link"      && has_next) link_path_arg = argv[++i];
+        else if (a == "--allow"     && has_next) {                 // A9：对端 IP 白名单
+            std::string tok;
+            for (char c : std::string(argv[++i])) {
+                if (c == ',' || c == ' ' || c == ';') {
+                    if (!tok.empty()) { cfg.allowed_peers.push_back(tok); tok.clear(); }
+                } else tok += c;
+            }
+            if (!tok.empty()) cfg.allowed_peers.push_back(tok);
+        }
         else if (a == "--dump-link")  dump_link = true;
         else if (a == "--self-check-only") check_only = true;
         else if (a == "-h" || a == "--help") { usage(); return 0; }
@@ -289,6 +298,13 @@ int main(int argc, char** argv) {
     std::printf("=========================================================\n");
     std::printf(" EMS IEC 60870-5-104 从站网关（P3）\n");
     std::printf(" 监听            : %s:%d\n", cfg.bind_addr.c_str(), cfg.port);
+    if (cfg.allowed_peers.empty())
+        std::printf(" 对端白名单      : 未配置（默认拒绝所有对端，请用 --allow 注入调度主站地址）\n");
+    else {
+        std::printf(" 对端白名单      : ");
+        for (const auto& p : cfg.allowed_peers) std::printf("%s ", p.c_str());
+        std::printf("\n");
+    }
     std::printf(" 上端链路        : %s\n", link_state.c_str());
     std::printf(" 公共地址 CA     : %d\n", cfg.ca);
     std::printf(" 时标时区        : %s  (CP56Time2a 按本地时间上送)\n",

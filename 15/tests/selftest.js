@@ -374,6 +374,13 @@ t.ok(/setUnauthorizedHandler/.test(apiJs) && /setUnauthorizedHandler/.test(appJs
   '登录失效回调已接线');
 t.ok(/scenario: sc/.test(apiJs), '接口统一带 scenario 参数');
 
+// A8：token 不再走 URL 查询串（进历史/代理日志/Referer，CWE-598）。
+// 鉴权统一走 Authorization: Bearer 头；CSV 下载走 fetch+Blob。
+t.ok(!/searchParams\.set\(['"]token['"]/.test(apiJs),
+  '★ token 不再塞进 URL 查询串（改走 Bearer 头）');
+t.ok(/['"]Authorization['"]\s*\]\s*=\s*['"]Bearer '/.test(apiJs),
+  '★ 请求头带 Authorization: Bearer');
+
 // v1.5：数据源收敛成**一个**。前端必须：
 //   ① 允许 scenario 为空（交给后端 resolve_scenario 解析）
 //   ② 唯一来源是 /api/engine 的 scenario 字段
@@ -666,9 +673,9 @@ const allParts = ASSEMBLY.flatMap(a => a.parts.map(p => Object.assign({ area: a 
 const nPts = allParts.reduce((n, p) => n + (p.points || []).length, 0);
 
 t.eq(ASSEMBLY.length, 4, '装配视图 4 个部位');
-t.eq(allParts.length, 14, '装配视图 14 个部件');
-t.eq(nPts, 78, '装配视图 78 个测点');
-t.eq(mapBody.length, 78, 'CSV 数据行 = 78（与装配视图同源）');
+t.eq(allParts.length, 18, '装配视图 18 个部件');
+t.eq(nPts, 87, '装配视图 87 个测点');
+t.eq(mapBody.length, 87, 'CSV 数据行 = 87（与装配视图同源）');
 t.ok(new Set(allParts.map(p => p.id)).size === allParts.length, '部件 id 不重复');
 
 // ① 部件自洽：n 必须等于它自己 points[] 的长度（界面上写着"N 个测点"）
@@ -708,7 +715,7 @@ allParts.forEach(p => {
     if (pt.u !== String(r[I_UNIT]).trim()) ptBad.push(`${p.id}[${j}] 单位「${pt.u}」≠「${r[I_UNIT]}」`);
   });
 });
-t.eq(ptBad, [], `78 个测点逐行对齐 CSV（测点名 / 设备点名 / 单位），不符 ${ptBad.length} 处`);
+t.eq(ptBad, [], `87 个测点逐行对齐 CSV（测点名 / 设备点名 / 单位），不符 ${ptBad.length} 处`);
 
 // ④ 实时源绑定：只有 5 个部件拿得到值，其余必须显式为 null（不是"暂时空"）
 const LIVE_PARTS = ['cluster', 'cell', 'conv', 'meter', 'pv'];
@@ -1532,7 +1539,7 @@ t.head('[N] renderPage 静默刷新');
        && /head, tool, fileInput, editorHost/.test(pagesCode),
        '★ fileInput 真挂进 DOM（不挂上去，点按钮时灵时不灵）');
   {
-    const m = pagesCode.match(/function importCsv\(file\)\s*\{[\s\S]*?\n    \}\n/);
+    const m = pagesCode.match(/function importCsv\(file\)\s*\{[\s\S]*?\r?\n    \}\r?\n/);
     const body = m ? m[0] : '';
     t.ok(body.length > 300, 'importCsv 函数体抓到（判据要打在真正的实现上）');
     t.ok(!/API\.saveUpstreamPointMap/.test(body),

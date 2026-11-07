@@ -3,6 +3,8 @@
 //
 // 背景：映射表盘出的 17 个缺口（消防 5 / 温控 7 / 门禁 2 / 配电开关 3）
 //   已落为 `data/mod_*.json`。但**点定义了 ≠ 有数** —— 这四个模拟器才是数据源。
+//   2026-10-24 又按实物爆炸图补了消防 6 个器件级点（声光/泄压/防爆风机/
+//   气体浓度/放气灯/钢瓶分组），消防从 5 点扩到 14 点，总点数 17 → 26。
 //
 //   T01  消防：正常态（状态位 0，压力有缓慢漂移）
 //   T02  消防：烟感动作 → 火警 → 延时后喷洒释放
@@ -339,12 +341,12 @@ static void test_11_names_in_loaded_table() {
     std::printf("T11 点名交叉核对（对着加载后的整张表）\n");
 
     const DevicePointTable t = load_full_table();
-    EXPECT_EQ(t.size(), 128);
+    EXPECT_EQ(t.size(), 137);
 
     FireSim f; HvacSim h; SecSim x; SwitchSim w;
     TraceSink s;
     f.publish_static(s);
-    f.step(0.0, 0.5, s);            // 消防 5 点
+    f.step(0.0, 0.5, s);            // 消防 14 点（含器件级联动 + 钢瓶/模式配置）
     h.step(0.0, 0.5, s, true, 25.0, 2.0);  // 温控 7 点（含 CMD 回读）
     x.step(0.0, 0.5, s);              // 门禁 2 点
     w.step(0.0, 0.5, s);              // 配电 3 点
@@ -382,8 +384,8 @@ static void test_11_names_in_loaded_table() {
     }
     EXPECT_EQ(unknown, 0);
     EXPECT_EQ(wrong_dev, 0);
-    // 消防 5 + 温控 7（含 2 个 CMD 回读）+ 门禁 2 + 配电 3 = 17
-    EXPECT_EQ(static_cast<int>(s.point_count()), 17);
+    // 消防 14 + 温控 7（含 2 个 CMD 回读）+ 门禁 2 + 配电 3 = 26
+    EXPECT_EQ(static_cast<int>(s.point_count()), 26);
 }
 
 // =====================================================================
@@ -430,6 +432,7 @@ static void test_12_moving() {
         // 消防：前 200 拍正常 → k=200..399 误报（延时到 ⇒ 喷洒锁存）
         //      → k=500 现场复位（清锁存 + 复压）
         f.mutable_cfg().smoke_detected = (k >= 200 && k < 400);
+        f.mutable_cfg().manual_alarm_detected = (k >= 250 && k < 450);
         if (k == 500) f.reset_alarm();
         f.step(t, dt, s);
 
@@ -458,6 +461,13 @@ static void test_12_moving() {
         {auxpt::fire_smoke(),   1.0},     // 探测器动作/复位
         {auxpt::fire_released(),1.0},     // 喷洒锁存后保持
         {auxpt::fire_press(),   0.01},    // 压力持续变化
+        {auxpt::fire_sounder(), 1.0},     // 声光报警随火警联动
+        {auxpt::fire_vent(),    1.0},     // 泄压窗随火警联动
+        {auxpt::fire_fan(),     1.0},     // 防爆风机随火警联动
+        {auxpt::fire_gas_ppm(), 10.0},    // 气体浓度报警时出现示值
+        {auxpt::fire_discharge_lamp(), 1.0},  // 放气灯随喷洒点亮
+        {auxpt::fire_manual_alarm(), 1.0},   // 手动报警按钮被触发
+        {auxpt::fire_louver(),       1.0},   // 电动百叶随火警联动
         {auxpt::hvac_t_amb(),    2.0},
         {auxpt::hvac_t_return(), 2.0},
         {auxpt::hvac_t_water(),  2.0},

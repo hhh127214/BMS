@@ -422,10 +422,20 @@ enum class Quality { kGood, kNotTopical, kInvalid };
 build\iec104_gateway.exe --bind 192.168.10.20 --port 2404 --ca 1
 ```
 
-`on_connect` 里有 `// TODO 现场：按调度主站 IP 白名单收紧` ——
-目前任何能连到 2404 的客户端都会被接受。现场至少要:
-① 绑到调度专用网段；② 防火墙只放行调度主站 IP；
-③ 有条件时在 `on_connect` 里加 IP 白名单（`CS104_Slave_getConnectionParam` 可取对端地址）。
+`on_conn_request` 已内置对端 IP 白名单（`P3/src/iec104_server.h` 的 `peer_allowed()`）——
+**空名单 = 默认拒绝所有对端（不静默放行）**；名单支持精确 IPv4/IPv6 与 IPv4 CIDR
+（如 `192.168.1.0/24`），并兼容 IPv4-mapped IPv6（`::ffff:a.b.c.d`）。
+生产由 `--allow` 注入调度主站地址，启动横幅会显式打印白名单状态：
+
+```bat
+build\iec104_gateway.exe --bind 192.168.10.20 --port 2404 --ca 1 ^
+    --allow 192.168.10.30,10.20.30.0/24
+```
+
+⚠️ **未配置 `--allow` 的网关会拒绝一切对端连接** —— 这正是"默认拒绝"的语义，
+现场必须把调度主站地址显式列入。仍建议配合 ① 绑调度专用网段 ② 防火墙只放行主站 IP。
+判定逻辑由 `P3/tests/test_iec104.cpp` 的 `A9 peer IP whitelist` 段守护（空名单拒绝 /
+精确 / CIDR / 映射归一化 / 非法规则跳过），改坏会被测试挡住。
 
 ### 6.2 多连接
 
@@ -660,7 +670,7 @@ T71 第 ⑩ 组有断言钉住。
 | 3 | ~~转发表外置~~ | ✅ **已交付**（2026-09-20）：`--point-map <csv>` + `load_point_map_csv()`，失败回退内置默认表。见 `CHANGES.md` §33 |
 | 4 | **累计量（电度）** | `Kind::kCounter` 定义了但没实现 —— 需要 BCR（二进制计数器读数）编码，见 `docs/design.md` §7 |
 | 5 | **BMS 限值的真实来源** | 4009/4018 的 `CFG.BMS_CHG_LIM`/`CFG.BMS_DIS_LIM` 目前只能在仿真里注入，RT_DB 未建模，接真机前必须补，见 `docs/design.md` §4 |
-| 6 | **IP 白名单** | 见 §6.1 |
+| 6 | **IP 白名单** | ✅ **已交付**（2026-11-01）：`peer_allowed()` 内置，空名单默认拒绝；`--allow` 注入主站地址。见 §6.1 |
 | 7 | **GPL 授权路线** | 见 §6.4，需商务/法务决策 |
 | 8 | ~~主站侧远方控制闭环（端到端）~~ | ✅ **已交付**（2026-09-20）：五进程闭环（初始化器 + 设备 + 网关 + 主站 + EMS），600 拍 `ext_active`、区间收成 [0,0]。见 `CHANGES.md` §32.10 |
 

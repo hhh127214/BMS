@@ -1205,12 +1205,16 @@ const Pages = (() => {
   /* ==================== 装配视图（爆炸图） ====================
      ★ 数据来源，以及"为什么多数部件是灰的"（这不是没做完，是事实）：
        结构来自 `assets/assembly.js` ← `docs/规划/部件测点映射表.csv`
-       （4 部位 / 14 部件 / 78 测点，逐行对齐，由 selftest J 段守住）。
+       （4 部位 / 18 部件 / 87 测点，逐行对齐，由 selftest J 段守住）。
        运行时值**只有 5 个部件拿得到** —— `/api/realtime` 仅返回
        DEV-METER-01 / DEV-PV-01 / DEV-LOAD-01 / DEV-PCS-01 / DEV-BMS-01 五台设备。
-       其余 9 个部件的点要走 `13/` 的 Modbus 接入才有实时值，
+       其余 13 个部件的点要走 `13/` 的 Modbus 接入才有实时值，
        所以画成灰的并写「无实时源」。★ 把它们涂成"正常"等于谎报现场在传数据 ——
        这正是本项目最忌讳的失效方式（不报错、界面上什么都看不出来）。
+
+     ★ 2026-10-25：渲染从「4 部位 2×2 逻辑托盘」改成「柜体 + 设备层 + 站级」
+       的物理排布（依据三张实物爆炸图，行业通用默认落位，见 ui.js 注释）。
+       数据层 assembly.js 未动，仍是 CSV 派生；只改 assemblyView 的摆放。
      ============================================================ */
 
   /* 部件的运行时状态。
@@ -1305,7 +1309,7 @@ const Pages = (() => {
     draw();
 
     return h('div', { class: 'grid' }, [
-      card('柜体装配视图', '等轴测展开 · 点部件看测点', svgHost),
+      card('柜体装配视图', '3D 等轴测 · 部件造型随功能', svgHost),
       h('div', { class: 'grid' }, [
         card('部件详情', '测点定义来自 部件测点映射表.csv', detailHost),
         card('图例', '三种颜色是有语义的，不是配色', h('div', { class: 'grid g3' }, [
@@ -1507,12 +1511,12 @@ const Pages = (() => {
        通道① 点表：界面填表 ──PUT──▶ 14/ 写库 + 原子落盘 <项目根>/config/point-map/active.csv
        通道② 接入参数：同样一步 ──▶ 同一目录的 active.conn（IP/端口/从站号）
        13/ 07/ 现场进程启动时读这两个文件（不改 C++、不重编译、不手敲 IP） */
-  /* 浏览器直连下载（CSV 导出走带 token 的直链，不经 fetch ——
-     走 fetch 要自己拼 Blob，而且 token 会在 JS 内存里多留一会儿）。 */
+  /* 浏览器直连下载。A8 起改为 fetch + Bearer + Blob：CSV 导出不再把 token
+     塞进 URL 查询串（进历史/代理日志/Referer，CWE-598）。 */
   function downloadFile(url, name) {
-    const a = document.createElement('a');
-    a.href = url; a.download = name;
-    document.body.appendChild(a); a.click(); a.remove();
+    const u = new URL(url, window.location.origin);
+    const path = u.pathname + u.search;   // 相对 /api/... 与查询参数（不含 token）
+    return API.downloadFile(path, null, name);
   }
 
   /* hook: { onId(st.id), onOpen() } —— 编辑器被塞进弹层时用。

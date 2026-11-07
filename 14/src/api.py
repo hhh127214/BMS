@@ -20,7 +20,7 @@ import json
 import os
 import re
 import sys
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -140,13 +140,23 @@ def h_login(conn, query, body, user, params) -> tuple[int, dict]:
     password = str(body.get("password", ""))
     if not username or not password:
         raise ApiError("请填写用户名与口令", 400)
+    # 锁定检查（等保「登录失败处理」）：锁定期内即使口令正确也拒。
+    if auth.is_locked(conn, username):
+        auth.audit(conn, username, "login_locked", "session", "账号在锁定期内")
+        raise ApiError("失败次数过多，账号已临时锁定，请稍后再试", 423)
     u = auth.authenticate(conn, username, password)
     if not u:
-        auth.audit(conn, username, "login_failed", "session", "口令或账号错误")
+        just_locked = auth.register_failed_login(conn, username)
+        auth.audit(conn, username, "login_failed", "session",
+                   "账号已锁定" if just_locked else "口令或账号错误")
+        if just_locked:
+            raise ApiError("失败次数过多，账号已临时锁定，请稍后再试", 423)
         raise ApiError("用户名或口令错误", 401)
+    auth.clear_failed_login(conn, username)
     token = auth.issue_token(conn, u["user_id"])
     auth.audit(conn, username, "login", "session", f"角色 {u['role']}")
     return 200, {"token": token, "user": u,
+                 "must_change": u.get("must_change", False),
                  "expires_in_h": auth.TOKEN_TTL_HOURS}
 
 
@@ -830,6 +840,15 @@ def h_audit(conn, query, body, user, params) -> tuple[int, dict]:
     return 200, {"items": auth.list_audit(conn, limit)}
 
 
+def h_audit_verify(conn, query, body, user, params) -> tuple[int, dict]:
+    """校验审计哈希链（A5）。被篡改时返回 intact=False 与首处断链 id。"""
+    ok, bad_id = auth.verify_audit_chain(conn)
+    auth.audit(conn, user["username"], "audit_verify", "audit_log",
+               "完好" if ok else f"检出篡改@id={bad_id}")
+    return 200, {"intact": ok, "first_break_id": bad_id,
+                 "checked": True}
+
+
 def h_users(conn, query, body, user, params) -> tuple[int, dict]:
     return 200, {"items": auth.list_users(conn)}
 
@@ -847,6 +866,49 @@ def h_user_create(conn, query, body, user, params) -> tuple[int, dict]:
     auth.audit(conn, user["username"], "user_create",
                body.get("username", ""), f"role={body.get('role')}")
     return 200, {"ok": True, "user_id": uid}
+
+
+def h_me_password(conn, query, body, user, params) -> tuple[int, dict]:
+    """当前登录用户改自己的口令（A1：把 README 里「现场必须改口令」落成真入口）。
+
+    要求先验旧口令（防别人拿了个 token 就改你的口令）；改完旧 token 全部失效。
+    """
+    old_pw = str(body.get("old_password", ""))
+    new_pw = str(body.get("new_password", ""))
+    if not old_pw or not new_pw:
+        raise ApiError("请填写原口令与新口令", 400)
+    if not auth.authenticate(conn, user["username"], old_pw):
+        raise ApiError("原口令不正确", 401)
+    try:
+        auth.set_password(conn, user["username"], new_pw)
+    except ValueError as e:
+        raise ApiError(str(e), 400)
+    auth.audit(conn, user["username"], "change_password", "self",
+               "用户自行修改口令")
+    return 200, {"ok": True, "note": "口令已改，请用新口令重新登录"}
+
+
+def h_user_password(conn, query, body, user, params) -> tuple[int, dict]:
+    """管理员重置他人口令（A1：管理员侧入口）。可强制对方下次登录改密。"""
+    target = str(params.get("user_id", "")).strip()
+    new_pw = str(body.get("new_password", ""))
+    must_change = bool(body.get("must_change", True))
+    if not target or not new_pw:
+        raise ApiError("请填写目标用户与新口令", 400)
+    row = emsdb.query_one(conn, "SELECT username FROM app_user WHERE user_id = ?",
+                          (target,))
+    if not row:
+        raise ApiError("用户不存在", 404)
+    try:
+        ok = auth.set_password(conn, row["username"], new_pw,
+                               must_change=must_change)
+    except ValueError as e:
+        raise ApiError(str(e), 400)
+    if not ok:
+        raise ApiError("用户不存在", 404)
+    auth.audit(conn, user["username"], "user_reset_password",
+               row["username"], "强制改密" if must_change else "直接生效")
+    return 200, {"ok": True, "note": "口令已重置"}
 
 
 # ---------------------------------------------------------------------
@@ -2395,7 +2457,7 @@ def h_device_create(conn, query, body, user, params) -> tuple[int, dict]:
 # ---------------------------------------------------------------------
 # 路由表
 # ---------------------------------------------------------------------
-Route = tuple[str, re.Pattern, Callable, Optional[str]]
+Route = Tuple[str, re.Pattern, Callable, Optional[str]]
 
 # ---------------------------------------------------------------------
 # 引擎（运行 / 仿真 双模式）
@@ -2599,8 +2661,12 @@ ROUTES: list[Route] = [
     ("POST", re.compile(r"/api/control/command"), h_command_send, "operator"),
 
     ("GET",  re.compile(r"/api/audit"), h_audit, "admin"),
+    ("GET",  re.compile(r"/api/audit/verify"), h_audit_verify, "admin"),
     ("GET",  re.compile(r"/api/users"), h_users, "admin"),
     ("POST", re.compile(r"/api/users"), h_user_create, "admin"),
+    ("PUT",  re.compile(r"/api/users/(?P<user_id>\d+)/password"),
+     h_user_password, "admin"),
+    ("POST", re.compile(r"/api/me/password"), h_me_password, "viewer"),
 
     ("GET",  re.compile(r"/api/export/(?P<kind>\w+)"), h_export, "viewer"),
 ]

@@ -31,12 +31,14 @@ const API = (() => {
         if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
       });
     }
-    if (token) u.searchParams.set('token', token);
+    // ★ 不再把 token 塞进 URL 查询串（A8）：token 走查询参数会进浏览器历史 /
+    //   代理日志 / Referer（CWE-598）。鉴权统一走 Authorization: Bearer 头。
     return u.toString();
   }
 
   async function call(method, path, { body, params } = {}) {
     const opt = { method, headers: {} };
+    if (token) opt.headers['Authorization'] = 'Bearer ' + token;
     if (body !== undefined) {
       opt.headers['Content-Type'] = 'application/json';
       opt.body = JSON.stringify(body);
@@ -185,13 +187,26 @@ const API = (() => {
     createUser:      (body)      => post('/api/users', body),
 
     exportUrl:       (kind, sc)  => url(`/api/export/${kind}`, { scenario: sc }),
-    download:        (kind, sc)  => {
-      const a = document.createElement('a');
-      a.href = API.exportUrl(kind, sc);
-      a.download = `${kind}_${sc}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    },
+
+    // 走 fetch + Bearer + Blob 下载（A8）：CSV 导出不再依赖 ?token= 查询串。
+    // 返回 {ok, error} 供调用方判断（后端会鉴权，401 时不能假装下载成功）。
+    downloadFile:     (path, params, filename) => new Promise((resolve) => {
+      const opt = { method: 'GET', headers: {} };
+      if (token) opt.headers['Authorization'] = 'Bearer ' + token;
+      fetch(url(path, params), opt).then((res) => {
+        if (!res.ok) return res.text().then((t) => resolve({ ok: false, error: t }));
+        return res.blob().then((blob) => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = filename || 'export.csv';
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+          resolve({ ok: true });
+        });
+      }).catch((e) => resolve({ ok: false, error: String(e) }));
+    }),
+
+    download:        (kind, sc)  => API.downloadFile(
+      `/api/export/${kind}`, { scenario: sc }, `${kind}_${sc}.csv`),
   };
 })();

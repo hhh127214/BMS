@@ -40,8 +40,15 @@ struct PlantConfig {
     double soh                  = 1.00;
 
     // ---- PCS ----
-    double pcs_max_chg_kw   = 200.0;
-    double pcs_max_dis_kw   = 200.0;
+    // ★ 口径钉死（E1，2026-11-01）：这里的 200 是 **PCS 硬件额定**（充/放功率上限），
+    //   与设备台账/策略层的 250（变压器物理容量 transformer_capacity_kw、契约需量
+    //   d_target_kw，见 04/src/data_models.h:81,83）是**不同的物理量**，不是漂移。
+    //   实际放电约束由 04/ 仲裁器取
+    //   min(PCS 200, BMS 250, 变压器 250, 需量 250) = 200 决定
+    //   （见 04/tests/test_arbiter.cpp:359「期望：上界 200」）。
+    //   改 PCS 硬件额定必须同步改 07/tests 与 11/ 联调基准里的对应值。
+    double pcs_max_chg_kw   = 200.0;   // PCS 硬件额定充电幅度（≠ 台账 250）
+    double pcs_max_dis_kw   = 200.0;   // PCS 硬件额定放电幅度（≠ 台账 250）
     double pcs_ramp_kw_per_s = 300.0;   // 物理变化率上限
     double pcs_tau_s         = 0.50;    // 一阶惯性时间常数
     double pcs_deadtime_s    = 0.20;    // 执行死区时间

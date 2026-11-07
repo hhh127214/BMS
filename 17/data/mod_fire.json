@@ -44,6 +44,87 @@
       "default": 1.2,
       "device": "fire",
       "zone": "meas"
+    },
+    {
+      "name": "STA.FIRE.SOUNDER",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "STA.FIRE.VENT",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "STA.FIRE.FAN",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "MEAS.FIRE.GAS_PPM",
+      "unit": "ppm",
+      "type": "analog",
+      "range": [0, 1000],
+      "default": 0,
+      "device": "fire",
+      "zone": "meas"
+    },
+    {
+      "name": "STA.FIRE.DISCHARGE_LAMP",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "CFG.FIRE.CYL_N",
+      "unit": "-",
+      "type": "analog",
+      "range": [1, 64],
+      "default": 2,
+      "device": "fire",
+      "zone": "cfg"
+    },
+    {
+      "name": "STA.FIRE.MANUAL_ALARM",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "STA.FIRE.LOUVER",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 0,
+      "device": "fire",
+      "zone": "sta"
+    },
+    {
+      "name": "STA.FIRE.AUTO_MANUAL",
+      "unit": "bool",
+      "type": "digital",
+      "range": [0, 1],
+      "default": 1,
+      "device": "fire",
+      "zone": "sta"
     }
   ]
 }

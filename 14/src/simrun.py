@@ -44,7 +44,7 @@ import importer  # noqa: E402
 
 PROJECT_ROOT = os.path.dirname(emsdb.MODULE_ROOT)
 SIM_EXE = os.path.join(PROJECT_ROOT, "10", "build", "sim_demo.exe")
-RUNS_DIR = os.path.join(emsdb.MODULE_ROOT, "data", "simruns")
+RUNS_DIR = os.path.join(emsdb.data_dir(), "simruns")
 
 # 三种时长。log_every 的单位是"控制拍"（dt=1 s），所以 log_every=10 → 10 s 粒度。
 KINDS: dict[str, dict] = {

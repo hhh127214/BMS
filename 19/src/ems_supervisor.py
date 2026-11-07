@@ -73,6 +73,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -169,6 +170,12 @@ class Proc:
         self.depends_on: list[str] = list(spec.get("depends_on") or [])
         self.essential: bool = bool(spec.get("essential", True))
 
+        # 实时调度绑定（可选）：{policy: fifo|rr|other, priority: 1..99, cpuset: "3"}
+        # 仅实时侧进程（rtdb_initializer/device_side/ems_side）配此字段；
+        # 通用侧（iec104_gateway 等）留空，跑普通 CFS。详见部署方案 §3 分层。
+        self.rt = spec.get("rt") or None
+        self.rt_warn: str = ""
+
         # 运行态
         self.proc: subprocess.Popen | None = None
         self.dirty: bool = True          # 需要（重新）启动
@@ -190,8 +197,38 @@ class Proc:
             e = os.path.join(root, e)
         return os.path.normpath(e)
 
+    def _rt_prefix(self) -> list[str]:
+        """构造实时调度前缀（chrt -f + taskset -c）。
+
+        返回空列表表示不套 RT 包装（无 rt 字段、policy 非 fifo/rr、或
+        chrt/taskset 不存在）。缺失工具时**降级为普通调度并记警告**，
+        绝不静默失败导致进程起不来（守护器级联重启会放大该失败）。
+        """
+        rt = self.rt
+        if not rt:
+            return []
+        policy = str(rt.get("policy", "")).lower()
+        if policy not in ("fifo", "rr"):
+            return []
+        if not shutil.which("chrt"):
+            self.rt_warn = (f"[SUP] rt warn name={self.name}: chrt 不存在，"
+                            f"降级为普通 CFS 调度（RT 绑定未生效）")
+            return []
+        prio = int(rt.get("priority", 50))
+        prefix: list[str] = ["chrt", "-f" if policy == "fifo" else "-r", str(prio)]
+        cpuset = rt.get("cpuset")
+        if cpuset:
+            if shutil.which("taskset"):
+                prefix = ["taskset", "-c", str(cpuset)] + prefix
+            else:
+                self.rt_warn = (f"[SUP] rt warn name={self.name}: taskset 不存在，"
+                                f"仅设调度策略不做 CPU 绑定")
+        return prefix
+
     def cmdline(self, root: str) -> list[str]:
-        return [self.resolve_exe(root)] + self.args
+        base = [self.resolve_exe(root)] + self.args
+        prefix = self._rt_prefix()
+        return prefix + base if prefix else base
 
 
 class Supervisor:
@@ -257,6 +294,18 @@ class Supervisor:
                     problems.append(f"{p.name}: ready_pattern 非法（{e}）")
             if not os.path.isdir(p.cwd):
                 problems.append(f"{p.name}: cwd 不存在 {p.cwd}")
+            rt = p.rt
+            if rt:
+                pol = str(rt.get("policy", "")).lower()
+                if pol not in ("fifo", "rr", "other"):
+                    problems.append(f"{p.name}: rt.policy 非法（{pol}，应 fifo/rr/other）")
+                elif pol != "other":
+                    try:
+                        prio = int(rt.get("priority", 50))
+                        if prio < 1 or prio > 99:
+                            problems.append(f"{p.name}: rt.priority 越界（{prio}，应 1..99）")
+                    except (TypeError, ValueError):
+                        problems.append(f"{p.name}: rt.priority 非法（{rt.get('priority')}）")
         # 环检测
         color: dict[str, int] = {}
 
@@ -283,6 +332,11 @@ class Supervisor:
             lines.append(f"   {i}. {p.name:<20} deps={dep:<20} "
                          f"ready_timeout={p.ready_timeout_s:g}s")
             lines.append(f"        exe = {p.resolve_exe(self.root)}")
+            if p.rt and str(p.rt.get("policy", "")).lower() in ("fifo", "rr"):
+                ann = f"rt={p.rt.get('policy')} prio={p.rt.get('priority', 50)}"
+                if p.rt.get("cpuset"):
+                    ann += f" cpuset={p.rt['cpuset']}"
+                lines.append(f"        {ann}")
         lines.append(f"  退避：base={self.bo_base:g}s ×{self.bo_factor:g} "
                      f"cap={self.bo_max:g}s（稳定 {self.stable_s:g}s 后清零）")
         lines.append(f"  日志：{self.log_dir}")
@@ -299,6 +353,17 @@ class Supervisor:
 
     def _start(self, p: Proc, now: float) -> None:
         self.ensure_dirs()
+        if p.rt_warn:
+            self._log(p.rt_warn)
+            p.rt_warn = ""
+        if p.rt:
+            # 放开 MEMLOCK 上限，便于子进程调用 mlockall 锁页（避免换页抖动）。
+            # 子进程仍需自身调用 mlockall(MCL_CURRENT|MCL_FUTURE) 才真正生效。
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_MEMLOCK, (-1, -1))
+            except (ImportError, OSError, ValueError):
+                pass
         p.log_path = os.path.join(self.log_dir, f"{p.name}.out.log")
         # ★ 子进程的 stdin 给 DEVNULL 是**子进程**的事：三个 worker 都不读 stdin。
         #   这与"守护器自己的 stdin 被重定向到 NUL"是两回事，后者会让看门狗自杀

@@ -93,7 +93,7 @@ def note_critical(tag: str, msg: str) -> None:
     except Exception:
         pass
     try:
-        p = os.path.join(emsdb.MODULE_ROOT, "data", "critical.log")
+        p = os.path.join(emsdb.data_dir(), "critical.log")
         os.makedirs(os.path.dirname(p), exist_ok=True)
         if os.path.isfile(p) and os.path.getsize(p) > CRIT_LOG_MAX_B:
             with io.open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -139,6 +139,9 @@ STALL_INTERVALS = 6         # 连续这么多个周期没长 → 判 stale
 # 模型源参数错会立刻退出，1.2 s 足够。
 COLLECTOR_UP_SIM_S = 3.6
 COLLECTOR_UP_MODEL_S = 1.2
+# C3 板内 RT_DB 导出器：连段 + wait_for_device(15s) + self_check 最坏≈18 s，
+# 给足首拍等待。即使超时只要进程还活着就按"起来了"处理（见 _wait_first_row）。
+COLLECTOR_UP_RTD_S = 18.0
 
 
 def _is_transient_db_error(e: BaseException) -> bool:
@@ -163,6 +166,18 @@ class EngineError(Exception):
 # ---------------------------------------------------------------------
 def _exe(*parts: str) -> str:
     return os.path.join(PROJECT_ROOT, *parts)
+
+
+def _rtdb_exe() -> str:
+    """C3 板内 RT_DB 导出器（11/build/ems_record）的定位。
+
+    板上两处根：服务平台 PROJECT_ROOT=/opt/ems（14/15 平级，8765），
+    而运行时项目副本在 /opt/ems/BMS/（supervisor 的 11/ 在这里编译）。
+    _exe("11","build","ems_record") 会拼成 /opt/ems/11/build/ems_record，
+    与真实二进制 /opt/ems/BMS/11/build/ems_record 分叉。
+    用 EMS_RTDB_EXE 覆盖（与 EMS_DATA_DIR / EMS_POINT_MAP_DIR 同一部署约定）。
+    """
+    return os.environ.get("EMS_RTDB_EXE") or _exe("11", "build", "ems_record")
 
 
 SIM_SLAVE = _exe("13", "sim", "modbus_slave.py")
@@ -209,6 +224,20 @@ SOURCES = [
         "peer": False,
         "note": "不接任何设备，10/ 按典型日曲线逐拍算出完整闭环。"
                 "仅在本机起不来设备替身时作为降级路径。",
+    },
+    {
+        "id": "rtdb",
+        "name": "板内 RT_DB 实时导出（运行模式采集器 · C3）",
+        "kind": "rtdb",
+        "exe": _rtdb_exe(),
+        "available": True,
+        "why": "",
+        "control": False,
+        "peer": False,
+        "note": "连板内已在跑的 RT_DB 共享内存段（supervisor 的 device_side/ems_side "
+                "写入），每拍读快照+本地算策略，导出 19 列实录 CSV 供 LiveEngine 尾随"
+                "入库 step_record(scenario='live')。不连真机、不写回 RT_DB，与 supervisor "
+                "进程无冲突。板子上才有此二进制（本机无 07/ 的 aarch64 构建）。",
     },
 ]
 
@@ -388,7 +417,7 @@ class LiveEngine:
         }
 
     def _live_dir(self) -> str:
-        d = os.path.join(emsdb.MODULE_ROOT, "data", "live")
+        d = os.path.join(emsdb.data_dir(), "live")
         os.makedirs(d, exist_ok=True)
         return d
 
@@ -606,6 +635,13 @@ class LiveEngine:
                    "--duration-s", "0",
                    "--progress-every", "0",
                    "--quiet"]
+        elif sid == "rtdb":
+            # C3：板内已在跑的 RT_DB 段（supervisor 的 device_side/ems_side 写入）
+            # 由本进程只读导出，连真机/写回都不做，与 supervisor 进程无冲突。
+            # 命令行只认 --record/--dt/--steps 三个开关（见 11/src/main_record.cpp）。
+            cmd = [exe, "--record", csv_path,
+                   "--dt", repr(float(dt)),
+                   "--steps", str(int(n_steps))]
         else:
             cmd = [exe, "--device", "modbus",
                    "--dt", repr(float(dt)),
@@ -652,9 +688,9 @@ class LiveEngine:
         #   10.3 s，其中采集器段 3.67 s，而 3.6 s 就是这一行睡掉的。
         #   改成**看证据**：CSV 写出第一拍 ⇒ 它确实在跑，立刻走；
         #   进程自己退了 ⇒ 立刻报。两个数现在只是**兜底上限**，不是固定开销。
-        self._wait_first_row(
-            proc, csv_path,
-            COLLECTOR_UP_MODEL_S if sid == "model" else COLLECTOR_UP_SIM_S)
+        _up = {"model": COLLECTOR_UP_MODEL_S,
+               "rtdb": COLLECTOR_UP_RTD_S}.get(sid, COLLECTOR_UP_SIM_S)
+        self._wait_first_row(proc, csv_path, _up)
         if proc.poll() is not None:
             tail = _tail_text(log_path, 12)
             self._kill_peers()

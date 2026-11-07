@@ -1,5 +1,5 @@
 {
-  "_comment": "Linux 部署进程清单（XM3568 / aarch64 Debian12）。由 19/scripts/install_systemd.sh 复制到 <root>/conf/supervisor.json。路径相对 --root 解析，去 .exe。内置 default_config 只含 11/ 三进程（带 .exe），本清单补齐 iec104_gateway 并去掉 .exe。★ 参数语义不对称：11/ 三进程的 --seconds/--steps 传 0 会立即退出（循环条件 0<N），必须用大值（864000≈10天/24h）；而 iec104_gateway 的 --seconds 0 才是永久运行。别把网关的 0 套到 11/ 上。★ 端口 2405（非标准 2404）：XM3568 出厂自带的 PowerCommMonitor 服务常驻占用 2404（2026-10-25 在 1U 实测 ss 确认），网关 bind 必败；故固定 --port 2405，demo 调度主站连设备 IP:2405（CA=1）。1U 已按此配置实测跑通（需配合 7ed696c 的网关 stdout 行缓冲修复，否则就绪横幅不落盘会被守护器 20s ready_timeout 周期误杀）。",
+  "_comment": "Linux 部署进程清单（XM3568 / aarch64 Debian12）。由 19/scripts/install_systemd.sh 复制到 <root>/conf/supervisor.json。路径相对 --root 解析，去 .exe。内置 default_config 只含 11/ 三进程（带 .exe），本清单补齐 iec104_gateway 并去掉 .exe。★ 参数语义不对称：11/ 三进程的 --seconds/--steps 传 0 会立即退出（循环条件 0<N），必须用大值（864000≈10天/24h）；而 iec104_gateway 的 --seconds 0 才是永久运行。别把网关的 0 套到 11/ 上。★ 端口 2405（非标准 2404）：XM3568 出厂自带的 PowerCommMonitor 服务常驻占用 2404（2026-10-25 在 1U 实测 ss 确认），网关 bind 必败；故固定 --port 2405，demo 调度主站连设备 IP:2405（CA=1）。1U 已按此配置实测跑通（需配合 7ed696c 的网关 stdout 行缓冲修复，否则就绪横幅不落盘会被守护器 20s ready_timeout 周期误杀）。★ RT 调度绑定（2026-11-01 晚新增）：rtdb_initializer/device_side/ems_side 属实时侧，挂 rt 字段由守护器用 chrt -f + taskset -c 拉起（SCHED_FIFO + 绑 CPU3）；cpuset=3 对齐『隔离 CPU3 后 76µs』基线。iec104_gateway 属通用侧（北向上行），不绑 RT、跑普通 CFS。若板上无 chrt/taskset，守护器自动降级为普通调度并记 warn，不阻断启动。",
   "poll_s": 0.5,
   "backoff": {"base_s": 1.0, "factor": 2.0, "max_s": 30.0, "stable_s": 60.0},
   "log_dir": "log",
@@ -12,7 +12,8 @@
       "ready_pattern": "\\[INITIALIZER\\] segment",
       "ready_timeout_s": 15.0,
       "depends_on": [],
-      "essential": true
+      "essential": true,
+      "rt": {"policy": "fifo", "priority": 50, "cpuset": "3"}
     },
     {
       "name": "device_side",
@@ -22,7 +23,8 @@
       "ready_pattern": "\\[DEVICE\\] connected",
       "ready_timeout_s": 20.0,
       "depends_on": ["rtdb_initializer"],
-      "essential": true
+      "essential": true,
+      "rt": {"policy": "fifo", "priority": 50, "cpuset": "3"}
     },
     {
       "name": "ems_side",
@@ -32,7 +34,8 @@
       "ready_pattern": "\\[EMS\\] connected",
       "ready_timeout_s": 30.0,
       "depends_on": ["device_side"],
-      "essential": true
+      "essential": true,
+      "rt": {"policy": "fifo", "priority": 51, "cpuset": "3"}
     },
     {
       "name": "iec104_gateway",

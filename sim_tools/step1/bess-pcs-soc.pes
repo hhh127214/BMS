@@ -1,0 +1,50 @@
+# PESLite 0.4.0 — B-重 步骤1：1台PCS（VSC + SOC 钳位）+ 场站母线，单次仿真跑通
+# 验证物理（材料"完整闭环启动顺序"第1步）：
+#   · 1台PCS = VSC（gfm/VSG 构网，p_ref 被消费，SOC 钳位能插进功率参考线）
+#   · 电池 = dclink 理想直流源 + PESaddons 自定义 SOC 环（dSOC/dt = -P/(eta*E)）
+#   · 场站母线 = pcc，外电网 Thevenin 等值
+#   · 0.4 kWh 小电池是故意的：秒级仿真里 SOC 可见地移动（真实电池是小时级）
+base: {s_base: 2.0e6, v_ll_rms: 690.0, f0: 50.0}
+
+buses:                      # 场站母线（PCC）
+  pcc: {c_pu: 0.02, r_d_pu: 0.5}
+
+sources:                    # 外电网等值（场站母线电气边界）
+  grid: {bus: pcc, x_pu: 0.4, r_pu: 0.04}
+
+units:                      # 1台储能 PCS
+  pcs1:
+    type: vsc
+    bus: pcc
+    ac_filter: {l_f_pu: 0.2, r_f_pu: 0.01}
+    dclink:
+      vdc_ref: 1500.0
+      source: {type: voltage}        # 电池简化为理想直流源，SOC 由自定义环积分
+    pwm: {f_sw: 20000.0, modulation_limit: 0.95}
+    ctrl:
+      type: gfm
+      loops:
+        VSG: {h: 2.0, d_p_pu: 20.0, k_q_pu: 0.05, t_q: 0.02}
+        VirtualImpedance: {x_v_pu: 0.1}
+        SOCClamp: {e_rated_kwh: 0.4, eta: 0.95, soc_min: 0.10, soc_max: 0.90, soc0: 0.50}
+      connections:                    # 功率设定先过 SOC 钳位再进 VSG（材料要求）
+        SOCClamp.p_ref: references.p_ref_pu
+        SOCClamp.v: meas.u_g
+        SOCClamp.i: meas.i_c
+        VSG.p_ref: SOCClamp.p_ref_clamped
+      outputs: {soc: SOCClamp.soc, p_lim_pu: SOCClamp.p_ref_clamped}
+      references: {p_ref_pu: 0.5}     # EMS 功率设定：放电 0.5 pu = 1 MW
+    protection: {overcurrent: {enable: 1, limit_pu: 1.5}}
+
+events:
+  connect_pcs: {type: connect, target: pcs1, t: 0.2, ramp: 0.5}
+  p_charge: {type: set, t: 2.0, set: {units.pcs1.ctrl.references.p_ref_pu: -0.5}}  # 转充电
+
+simulation:
+  t_end: 4.5
+  solver: {dt: 25e-6}
+  output: {record_every: 10, signals: 1, states: 1}
+
+meta:
+  title: B-重步骤1 — PCS(VSC+SOC) 单次仿真
+  description: 1台PCS + 场站母线；VSG构网；SOC环钳位功率参考。时序：0.2s并网 -> 放电至SOC下限钳位 -> 2.0s转充电 -> 充至SOC上限钳位。

@@ -24,7 +24,7 @@
 //   T14 反向守卫：这些判据确实有区分度
 //   T15 站点追加点文件 data/append_points.json：能加载 / 落在 107..110 / 旧索引不动
 //   T16 load_file：站点追加点的加载入口（缺失必须报错，不许静默）
-//   T17 选配模块（消防 / 温控 / 门禁安防 / 配电开关）17 点：设备类已扩、索引连续
+//   T17 选配模块（消防 / 温控 / 门禁安防 / 配电开关）26 点：设备类已扩、索引连续
 //
 // 编译：见 17/scripts/build_test.bat
 // =====================================================================
@@ -659,11 +659,11 @@ static void test_16_load_file() {
 // =====================================================================
 // T17 选配模块**（消防 / 温控 / 门禁安防 / 配电开关）**
 //
-//   为什么单列一条：这 17 个点是站上的"选配部件"，是否装配取决于柜型。
+//   为什么单列一条：这 26 个点是站上的"选配部件"，是否装配取决于柜型。
 //   若不钉住，最容易出现两类失效 ——
 //     ① 加载器拒绝（device 不在合法集合里），界面上只是"这几个部件没数据"；
 //     ② 加载顺序变了导致索引漂移，而旧日志/旧段里的索引不会跟着变。
-//   这里同时钉：设备类合法 + 索引落在 111..127 + 内置 107 点一个没动。
+//   这里同时钉：设备类合法 + 索引落在 111..136 + 内置 107 点一个没动。
 // =====================================================================
 static void test_17_optional_modules() {
     std::printf("T17 选配模块：消防 / 温控 / 门禁安防 / 配电开关\n");
@@ -690,20 +690,20 @@ static void test_17_optional_modules() {
         const LoadError e = t.load_file(f, true);
         EXPECT(e.ok);
     }
-    EXPECT_EQ(t.size(), 128);
+    EXPECT_EQ(t.size(), 137);
 
     // ③ 索引连续且设备类归位（每组抽首尾各一个即可定位整段）
-    EXPECT_EQ(t.index_of("STA.FIRE.HOST_STATE"), 111);
-    EXPECT_EQ(t.index_of("MEAS.FIRE.PRESSURE"),  115);
-    EXPECT_EQ(t.points[115].device, DK_FIRE);
-    EXPECT_EQ(t.index_of("MEAS.HVAC.T_AMB"),     116);
-    EXPECT_EQ(t.index_of("CMD.HVAC.T_SET"),      122);
-    EXPECT_EQ(t.points[122].device, DK_HVAC);
-    EXPECT_EQ(t.index_of("STA.SEC.DOOR_OPEN"),   123);
-    EXPECT_EQ(t.points[124].device, DK_SEC);
-    EXPECT_EQ(t.index_of("STA.SWITCH.AC_BREAKER"),   125);
-    EXPECT_EQ(t.index_of("STA.SWITCH.ESTOP"),        127);
-    EXPECT_EQ(t.points[127].device, DK_SWITCH);
+    EXPECT_EQ(t.index_of("STA.FIRE.HOST_STATE"),     111);
+    EXPECT_EQ(t.index_of("CFG.FIRE.CYL_N"),          121);
+    EXPECT_EQ(t.points[121].device, DK_FIRE);
+    EXPECT_EQ(t.index_of("MEAS.HVAC.T_AMB"),         125);
+    EXPECT_EQ(t.index_of("CMD.HVAC.T_SET"),          131);
+    EXPECT_EQ(t.points[131].device, DK_HVAC);
+    EXPECT_EQ(t.index_of("STA.SEC.DOOR_OPEN"),       132);
+    EXPECT_EQ(t.points[133].device, DK_SEC);
+    EXPECT_EQ(t.index_of("STA.SWITCH.AC_BREAKER"),   134);
+    EXPECT_EQ(t.index_of("STA.SWITCH.ESTOP"),        136);
+    EXPECT_EQ(t.points[136].device, DK_SWITCH);
 
     // ④ 既有 107 点的索引与默认值逐点不变（追加纪律的核心承诺）
     int moved = 0;

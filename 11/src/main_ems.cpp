@@ -120,10 +120,25 @@ int main(int argc, char** argv) {
     double min_cmd_while_chg_forbidden =  1e18;   // 禁充期间的最小下发指令
     int    ext_active_ticks = 0;                  // EXT 收紧了区间的拍数
     int    ext_zero_ticks   = 0;                  // 其中区间被收成 [0,0] 的拍数（停机/闭锁）
+    // 策略审计日志：把「计划目标 + 三条纠偏 + 协同目标 + 最终指令」按固定间隔
+    // 打到 stdout（→ log/ems_side.out.log），让"策略算了多少、实际给了多少"逐拍可复核。
+    // 为什么间隔 5 s 而非每拍：dt=0.1 → 10 拍/秒，逐拍会刷屏；5 s 一眼够看。
+    const double audit_every_s = 5.0;
+    double last_audit_s = -1e9;
     {
         ems::Pacing pacer(dt, speed);
         for (int i = 0; i < steps; ++i) {
             const ems::StepRecord rec = app.step(dt);
+            if (rec.t - last_audit_s >= audit_every_s) {
+                last_audit_s = rec.t;
+                const auto& coord = app.rt().coordinator();
+                std::printf("[DISP] t=%7.1f plan=%7.2f soc_corr=%6.2f dev_corr=%6.2f "
+                            "en_corr=%6.2f -> coord=%7.2f cmd=%7.2f (soc_ref=%.3f)\n",
+                            rec.t, coord.plan_target_kw(), coord.soc_correction_kw(),
+                            coord.dev_correction_kw(), coord.energy_correction_kw(),
+                            coord.coordinated_target_kw(), rec.p_cmd, coord.soc_ref());
+                std::fflush(stdout);
+            }
             // EXT 外部设定（A3.2）：停机/闭锁应把区间收成 [0,0]。
             if (app.rt().last_verdict().ext_active) {
                 ++ext_active_ticks;

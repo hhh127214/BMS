@@ -55,6 +55,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -123,6 +124,46 @@ public:
 };
 
 // =====================================================================
+// A9 白名单辅助（file-local）：IP 归一化 + IPv4 解析，仅供 peer_allowed 使用
+// =====================================================================
+namespace acl_detail {
+    static std::string norm_ip(const char* s) {
+        std::string o = s ? s : "";
+        std::size_t a = 0, b = o.size();
+        while (a < b && std::isspace((unsigned char)o[a])) ++a;
+        while (b > a && std::isspace((unsigned char)o[b - 1])) --b;
+        o = o.substr(a, b - a);
+        for (auto& c : o) c = (char)std::tolower((unsigned char)c);
+        // 兼容 IPv4-mapped IPv6（::ffff:a.b.c.d → a.b.c.d）
+        const std::string pfx = "::ffff:";
+        if (o.rfind(pfx, 0) == 0) o = o.substr(pfx.size());
+        return o;
+    }
+
+    static std::uint32_t parse_ipv4(const char* s) {
+        if (!s || !*s) return 0;
+        std::uint32_t v = 0;
+        int parts = 0;
+        unsigned val = 0;
+        for (const char* p = s; ; ++p) {
+            if (*p >= '0' && *p <= '9') {
+                val = val * 10 + (unsigned)(*p - '0');
+                if (val > 255) return 0;
+            } else if (*p == '.') {
+                v = (v << 8) | val; val = 0;
+                if (++parts > 3) return 0;
+            } else if (*p == '\0') {
+                if (parts != 3) return 0;
+                v = (v << 8) | val;
+                return v;
+            } else {
+                return 0;   // 字母/非法字符 → 非 IPv4（CIDR 分支据此跳过该规则）
+            }
+        }
+    }
+}
+
+// =====================================================================
 // 配置
 // =====================================================================
 struct ServerConfig {
@@ -131,6 +172,12 @@ struct ServerConfig {
     int         ca        = 1;      // 公共地址：调度转发表里的站地址
     int         oa        = 0;      // 源发地址
     int         max_conn  = 4;      // 最大并发主站连接
+
+    // ---- A9 对端 IP 白名单 ----
+    // 空 = 默认拒绝所有对端（不静默放行）。填精确 IPv4/IPv6 或 IPv4 CIDR
+    // （如 "192.168.1.0/24"）。生产由 --allow（或上端链路配置）注入调度主站
+    // 地址；自环测试填 "127.0.0.1" / "::1"。
+    std::vector<std::string> allowed_peers;
 
     // ---- 上报节拍 ----
     double periodic_s      = 5.0;   // 周期全量上报间隔（秒）
@@ -239,6 +286,34 @@ public:
     const Stats& stats() const { return st_; }
     Stats& stats() { return st_; }
 
+    // A9：对端 IP 是否命中白名单。空名单 → false（默认拒绝，不静默放行）。
+    //   规则：精确 IPv4/IPv6（大小写/空白不敏感）、IPv4 CIDR（a.b.c.d/n）；
+    //        兼容 IPv4-mapped IPv6（::ffff:a.b.c.d）。
+    static bool peer_allowed(const char* ip, const std::vector<std::string>& allowed) {
+        if (ip == nullptr || ip[0] == '\0') return false;
+        const std::string pip = acl_detail::norm_ip(ip);
+        if (allowed.empty()) return false;          // ★ 默认拒绝
+        for (const std::string& rule : allowed) {
+            const std::string r = acl_detail::norm_ip(rule.c_str());
+            const std::size_t slash = r.find('/');
+            if (slash != std::string::npos) {       // CIDR（仅 IPv4）
+                const std::string net = r.substr(0, slash);
+                int pref = -1;
+                try { pref = std::stoi(r.substr(slash + 1)); } catch (...) { pref = -1; }
+                if (pref < 0 || pref > 32) continue;
+                const std::uint32_t a = acl_detail::parse_ipv4(pip.c_str());
+                const std::uint32_t b = acl_detail::parse_ipv4(net.c_str());
+                if (a == 0 || b == 0) continue;    // 解析失败（含非 IPv4）→ 不命中
+                const std::uint32_t mask = (pref == 0) ? 0u
+                    : ~((1u << (32 - pref)) - 1u);
+                if ((a & mask) == (b & mask)) return true;
+            } else {                                // 精确匹配
+                if (r == pip) return true;
+            }
+        }
+        return false;
+    }
+
     // =================================================================
     // 主循环驱动：跑 GI 迭代 + 变化上报 + 周期上报
     // 建议 10~50 ms 调一次。**不要**在别处直接调协议栈。
@@ -260,7 +335,9 @@ private:
     static bool on_conn_request(void* param, const char* ip) {
         Iec104Server* self = static_cast<Iec104Server*>(param);
         std::snprintf(self->peer_, sizeof(self->peer_), "%s", ip ? ip : "?");
-        return true;   // TODO 现场：按调度主站 IP 白名单收紧（见 docs/README.md §6）
+        // A9：对端 IP 白名单。空名单默认拒绝（不静默放行）；
+        //   名单外拒绝；名单内放行。生产由 --allow 注入调度主站地址。
+        return peer_allowed(ip, self->cfg_.allowed_peers);
     }
 
     static void on_conn_event(void* param, IMasterConnection con, CS104_PeerConnectionEvent e) {

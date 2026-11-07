@@ -456,7 +456,11 @@ CREATE TABLE IF NOT EXISTS app_user (
     role          TEXT NOT NULL DEFAULT 'viewer',
     display_name  TEXT,
     enabled       INTEGER DEFAULT 1,
-    created_at    TEXT
+    created_at    TEXT,
+    must_change   INTEGER DEFAULT 0,        -- 1 = 下次登录强制改口令（等保「首次登录改密」）
+    password_changed_at TEXT,               -- 上次改口令时刻（供更换周期提醒）
+    failed_attempts INTEGER DEFAULT 0,      -- 连续登录失败计数
+    locked_until  TEXT                      -- 锁定截止时刻（NULL = 未锁定）
 );
 
 CREATE TABLE IF NOT EXISTS session (
@@ -468,15 +472,21 @@ CREATE TABLE IF NOT EXISTS session (
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts       TEXT,
-    username TEXT,
-    action   TEXT,
-    target   TEXT,
-    detail   TEXT
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT,
+    username   TEXT,
+    action     TEXT,
+    target     TEXT,
+    detail     TEXT,
+    chain_hash TEXT                     -- 哈希链（防篡改）：hash(前一条 chain_hash + 本条内容)
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+-- ★ 这里**不许**建 chain_hash 的索引：新列用 ALTER TABLE 补（见 emsdb.MIGRATIONS），
+--   而 executescript(schema.sql) 跑在 migrate() **之前** —— 老库上 `CREATE TABLE
+--   IF NOT EXISTS` 被跳过、列还没补上，此刻建索引会报 `no such column: chain_hash`
+--   并把整个 schema 脚本炸掉（importer 随之失败）。
+--   该索引改在 emsdb.migrate() 补完列之后再建。
 
 -- ---------------------------------------------------------------------
 -- 元信息：记录导入来源与版本，便于「换人不靠口头交接」

@@ -193,6 +193,25 @@ def main() -> int:
                "username", "error"):
         t.ok(_c in sim_cols, f"sim_run 含列 {_c}")
 
+    # ---- 迁移 + 新增列的静态守卫（2026-10-30 缺陷复盘，G1 实测抓到）----
+    # ★ 实战教训：给 audit_log 新增 chain_hash 列时，我把配套的 CREATE INDEX
+    #   写进了 schema.sql。新库没事（建表就带列），但**老库**上
+    #   `executescript(schema.sql)` 跑在 `migrate()` 之前 —— 建表被 IF NOT EXISTS
+    #   跳过、列还没补上，建索引立刻报 `no such column` 并把整个 schema 脚本炸掉，
+    #   importer 随之失败。selftest 用 tmpdir 新库，**这条路径它永远测不到**。
+    #   所以这里守两条：① schema.sql 里不许出现迁移列的索引；② 老库初始化不炸。
+    _sch = io.open(os.path.join(MODULE, "schema.sql"), encoding="utf-8").read()
+    t.ok("idx_audit_chain" not in _sch,
+         "★ schema.sql 里不许建迁移列的索引（老库上会 no such column 炸整份脚本）")
+    t.ok("chain_hash" in emsdb._table_columns(conn, "audit_log"),
+         "audit_log 含 chain_hash 列（审计哈希链，A5）")
+    # 老库路径复现：拿已经在用的一张库再 init_db 一次，不许抛
+    try:
+        emsdb.init_db(db_path)
+        t.ok(True, "★ 对已存在的库重复 init_db 不抛（老库迁移路径未炸）")
+    except Exception as _e:
+        t.ok(False, f"重复 init_db 抛异常: {type(_e).__name__}: {_e}")
+
     # =================================================================
     print("\n[B] 导入")
     # =================================================================
@@ -422,6 +441,119 @@ def main() -> int:
     tok_operator = auth.issue_token(conn, operator_u["user_id"])
 
     # =================================================================
+    # E2. 口令策略 + 改口令 + 登录失败锁定（2026-10-30，完善点清单 A1/A2/A3）
+    #
+    # 为什么这段必须独立于上面的「认证与权限」：那一段守的是「口令能存能验」，
+    # 这一段守的是等保三条**硬门槛**—— 弱口令要拒、失败要锁、改密要让旧会话失效。
+    # 三条里任何一条漏掉，都不报错、只是「能登录」，等于把等保要求写成了一行注释。
+    # =================================================================
+    print("\n[E2] 口令策略 · 改口令 · 登录失败锁定")
+
+    def _restore_pw(name: str, pw: str) -> None:
+        """测试专用：把某账号口令恢复到固定弱口令（绕过强度校验）。
+
+        只在本段 / [F] 段收尾用 —— 后续断言多处依赖 admin123/operator123/
+        viewer123 能登录，而这些默认口令按新策略是弱口令、主动 set_password
+        会被拒。直接重哈希写库，不改 must_change 语义，仅供测试复位。
+        """
+        ph, salt, iters = auth.hash_password(pw)
+        conn.execute("UPDATE app_user SET password_hash=?, salt=?, iterations=?,"
+                     " must_change=0, failed_attempts=0, locked_until=NULL"
+                     " WHERE username = ?", (ph, salt, iters, name))
+        conn.commit()
+
+    # --- 口令强度（A3）---
+    ok_s, why_s = auth.password_strength_ok("abc")
+    t.ok(not ok_s and "至少" in why_s, "★ 弱口令（过短）被拒并给原因")
+    ok_s, why_s = auth.password_strength_ok("admin123")
+    t.ok(not ok_s, "★ 默认口令 admin123（小写+数字两类）被拒 —— 逼着改默认")
+    ok_s, why_s = auth.password_strength_ok("A1b2C3d!")
+    t.ok(ok_s, "★ 含大写/小写/数字/特殊四类的口令通过")
+
+    # --- set_password 走强度校验（A1/A3）---
+    threw = False
+    try:
+        auth.set_password(conn, "admin", "abc")
+    except ValueError:
+        threw = True
+    t.ok(threw, "★ set_password 拒绝弱口令（不落库）")
+    t.ok(auth.authenticate(conn, "admin", "admin123") is not None,
+         "弱口令被拒后原口令仍可用（没有半路改库）")
+
+    # --- 改口令 + 旧会话失效（A1 验证点③）---
+    # 给 operator 发一个 token，改其口令后该 token 必须失效
+    tok_op_before = auth.issue_token(conn, operator_u["user_id"])
+    t.ok(auth.resolve_token(conn, tok_op_before) is not None, "改口令前 token 有效")
+    auth.set_password(conn, "operator", "Op!NewPass1")
+    t.ok(auth.authenticate(conn, "operator", "Op!NewPass1") is not None,
+         "★ 改口令后新口令可登录")
+    t.ok(auth.authenticate(conn, "operator", "operator123") is None,
+         "★ 改口令后旧口令失效")
+    t.ok(auth.resolve_token(conn, tok_op_before) is None,
+         "★ 改口令后旧 token 全部失效（session 失效）")
+    # 改回来，避免污染后续 [F] 段用 operator 登录的断言
+    _restore_pw("operator", "operator123")
+    t.ok(auth.authenticate(conn, "operator", "operator123") is not None,
+         "恢复 operator 默认口令（供后续段使用）")
+
+    # --- 登录失败锁定（A2）---
+    # 用 viewer 账号做锁定实验（admin/operator 后续还要用）
+    lock_name = "viewer"
+    # 连错 4 次（< LOGIN_MAX_FAILURES=5）不锁
+    for _ in range(auth.LOGIN_MAX_FAILURES - 1):
+        st_l, _ = api.dispatch(conn, "POST", "/api/login", {},
+                               {"username": lock_name, "password": "bad"}, None)
+        t.eq(st_l, 401, "失败次数未达阈值仍返回 401")
+    t.ok(not auth.is_locked(conn, lock_name), "★ 未达阈值不锁定")
+    # 第 5 次错 → 触发锁定，返回 423
+    st_l, p_l = api.dispatch(conn, "POST", "/api/login", {},
+                             {"username": lock_name, "password": "bad"}, None)
+    t.eq(st_l, 423, "★ 第 %d 次失败触发锁定（423 而非 401）" % auth.LOGIN_MAX_FAILURES)
+    t.ok("锁定" in p_l.get("error", ""), "锁定响应给可读文案")
+    t.ok(auth.is_locked(conn, lock_name), "★ 锁定期内 is_locked 为真")
+    # 锁定期内即使口令正确也拒
+    st_l, _ = api.dispatch(conn, "POST", "/api/login", {},
+                           {"username": lock_name, "password": "viewer123"}, None)
+    t.eq(st_l, 423, "★ 锁定期内口令正确也 423（防离线字典爆破）")
+    # 手动解除锁定（等价于锁定期过后），正确登录应清零计数
+    conn.execute("UPDATE app_user SET locked_until=NULL WHERE username = ?",
+                 (lock_name,))
+    conn.commit()
+    st_l, p_l = api.dispatch(conn, "POST", "/api/login", {},
+                             {"username": lock_name, "password": "viewer123"}, None)
+    t.eq(st_l, 200, "锁定期过后正确口令登录成功")
+    row = emsdb.query_one(conn, "SELECT failed_attempts, locked_until"
+                                " FROM app_user WHERE username = ?", (lock_name,))
+    t.eq(row["failed_attempts"], 0, "★ 登录成功后失败计数清零")
+    t.ok(not row["locked_until"], "★ 登录成功后锁定解除")
+    # 审计留痕：登录失败 / 锁定 在本段已产生（改口令审计在 [F] 段走 API 后查）
+    acts2 = {r["action"] for r in auth.list_audit(conn, 500)}
+    for a in ("login_failed", "login_locked"):
+        t.ok(a in acts2, "★ 审计记录动作 " + a)
+
+    # --- 审计哈希链防篡改（A5）---
+    ok_chain, bad_id = auth.verify_audit_chain(conn)
+    t.ok(ok_chain and bad_id == 0, "★ 未篡改时审计链完好（intact=True）")
+    # 手工篡改中间一条审计的 detail，链必须断在它这里
+    _mid = emsdb.query_one(
+        conn, "SELECT id FROM audit_log WHERE chain_hash IS NOT NULL"
+              " ORDER BY id ASC LIMIT 1 OFFSET 2")
+    if _mid:
+        conn.execute("UPDATE audit_log SET detail='被篡改' WHERE id = ?",
+                     (_mid["id"],))
+        conn.commit()
+        ok_chain2, bad_id2 = auth.verify_audit_chain(conn)
+        t.ok(not ok_chain2, "★ 篡改后 verify_audit_chain 检出（intact=False）")
+        t.ok(bad_id2 == _mid["id"] or bad_id2 >= _mid["id"],
+             "★ 断链位置指向被改的那条（或其后继，不会漏报）")
+        # 还原，避免污染后续 [F] 段的审计断言
+        conn.execute("UPDATE audit_log SET detail='口令或账号错误' WHERE id = ?",
+                     (_mid["id"],))
+        conn.commit()
+        ok_chain3, _ = auth.verify_audit_chain(conn)
+        t.ok(ok_chain3, "还原后链恢复完好")
+
+    # =================================================================
     print("\n[F] REST 接口")
     # =================================================================
     def call(method, path, body=None, user=None, **query):
@@ -472,6 +604,58 @@ def main() -> int:
     t.eq(st, 401, "POST /api/login 失败返回 401")
     st, p = call("POST", "/api/login", {"username": "admin"})
     t.eq(st, 400, "POST /api/login 缺字段返回 400")
+
+    # ---- 改口令端点（A1）----
+    # 自己改自己：验旧口令 → 新口令生效 → 旧口令失效
+    st, p = call("POST", "/api/me/password",
+                 {"old_password": "wrong", "new_password": "N3w!Pass1"},
+                 user=admin)
+    t.eq(st, 401, "★ 改口令旧口令错返回 401")
+    st, p = call("POST", "/api/me/password",
+                 {"old_password": "admin123", "new_password": "abc"},
+                 user=admin)
+    t.eq(st, 400, "★ 改口令用弱口令返回 400")
+    t.ok(auth.authenticate(conn, "admin", "admin123") is not None,
+         "弱口令被拒后原口令未变")
+    st, p = call("POST", "/api/me/password",
+                 {"old_password": "admin123", "new_password": "N3w!Pass1"},
+                 user=admin)
+    t.eq(st, 200, "★ 改口令成功 200")
+    t.ok(auth.authenticate(conn, "admin", "N3w!Pass1") is not None,
+         "★ 改后新口令可登录")
+    t.ok(auth.authenticate(conn, "admin", "admin123") is None,
+         "★ 改后旧口令失效")
+    # 管理员重置他人口令
+    viewer_id = str(viewer_u["user_id"])
+    st, p = call("PUT", f"/api/users/{viewer_id}/password",
+                 {"new_password": "V!ewerPass9", "must_change": True},
+                 user=admin)
+    t.eq(st, 200, "★ 管理员重置他人口令 200")
+    t.ok(auth.authenticate(conn, "viewer", "V!ewerPass9") is not None,
+         "★ 重置后新口令可登录")
+    st, p = call("PUT", "/api/users/99999/password",
+                 {"new_password": "X!1234567"}, user=admin)
+    t.eq(st, 404, "★ 重置不存在的用户返回 404")
+    # 权限：viewer 不能重置他人口令
+    st, p = call("PUT", f"/api/users/{viewer_id}/password",
+                 {"new_password": "X!1234567"}, user=viewer_u)
+    t.eq(st, 403, "★ viewer 不能重置他人口令（403）")
+    # 恢复默认口令，避免污染后续段（admin 后续多处用 admin123 登录）
+    _restore_pw("admin", "admin123")
+    _restore_pw("viewer", "viewer123")
+    t.ok(auth.authenticate(conn, "admin", "admin123") is not None,
+         "恢复 admin 默认口令")
+    # 改口令走 API 后应有审计留痕（A1 验证点②）
+    acts3 = {r["action"] for r in auth.list_audit(conn, 500)}
+    for a in ("change_password", "user_reset_password"):
+        t.ok(a in acts3, "★ 审计记录动作 " + a)
+
+    # ---- 审计链校验端点（A5）----
+    st, p = call("GET", "/api/audit/verify", user=admin)
+    t.eq(st, 200, "GET /api/audit/verify 200")
+    t.ok(p.get("intact") is True, "★ 校验端点返回 intact=True（链完好）")
+    st, p = call("GET", "/api/audit/verify", user=viewer_u)
+    t.eq(st, 403, "★ viewer 不能校验审计链（403）")
 
     st, p = call("GET", "/api/overview", user=viewer_u)
     t.eq(st, 200, "GET /api/overview 200")
@@ -2448,6 +2632,54 @@ def main() -> int:
     t.ok("access-control-allow-methods" in hd_o,
          "白名单模式同时回 Allow-Methods（预检可用）")
 
+    # ---- TLS（A4）：给了证书就 HTTPS，明文 http 被握手拒绝 ----
+    # 判据不是「enable_tls 函数存在」，是「套上 TLS 后真能完成 TLS 握手、
+    # 而明文 http 请求在这个 socket 上会失败」—— 否则等于没加密还说自己加密了。
+    _cert = os.path.join(MODULE, "tests", "certs", "test_cert.pem")
+    _key = os.path.join(MODULE, "tests", "certs", "test_key.pem")
+    t.ok(os.path.isfile(_cert) and os.path.isfile(_key),
+         "测试证书/私钥就位（14/tests/certs/，自签仅测试用）")
+    if os.path.isfile(_cert) and os.path.isfile(_key):
+        import ssl as _sslmod
+        srv_s = _srvmod.create_server("127.0.0.1", 0, db_path=cors_db,
+                                      static_dir=tmpdir)
+        _srvmod.enable_tls(srv_s, _cert, _key)
+        threading.Thread(target=srv_s.serve_forever, daemon=True).start()
+        _ctx = _sslmod.create_default_context()
+        _ctx.check_hostname = False
+        _ctx.verify_mode = _sslmod.CERT_NONE   # 自签测试证书，跳过校验（只验握手）
+        try:
+            _raw = _sslmod.create_connection(
+                ("127.0.0.1", srv_s.server_address[1]), timeout=5)
+            _ssock = _ctx.wrap_socket(_raw, server_hostname="localhost")
+            _ssock.sendall(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\n"
+                           b"Connection: close\r\n\r\n")
+            _resp = b""
+            while True:
+                _chunk = _ssock.recv(4096)
+                if not _chunk:
+                    break
+                _resp += _chunk
+            _ssock.close()
+            t.ok(b"200" in _resp.split(b"\r\n")[0],
+                 "★ HTTPS 握手成功且能回 200（TLS 真的生效，不是只挂了开关）")
+        except Exception as _e:
+            t.ok(False, f"TLS 握手失败: {type(_e).__name__}: {_e}")
+        # 明文 http 请求打到这个 socket 上必须失败（握手被拒 = 不会泄明文）
+        try:
+            import http.client as _hc
+            _c = _hc.HTTPConnection("127.0.0.1", srv_s.server_address[1],
+                                    timeout=5)
+            _c.request("GET", "/api/health")
+            _c.getresponse()
+            t.ok(False, "★ 明文 http 请求在 TLS socket 上应失败，却成功了")
+        except Exception:
+            t.ok(True, "★ 明文 http 请求被 TLS 层拒绝（不泄明文口令/token）")
+        finally:
+            pass
+        srv_s.shutdown()
+        srv_s.server_close()
+
     # =================================================================
     # G12. 入库断线：不丢数据 + 能自愈（2026-10-19 实测缺陷）
     # -----------------------------------------------------------------
@@ -2608,6 +2840,87 @@ def main() -> int:
                 os.remove(_p)
             except OSError:
                 pass
+
+    # ------------------------------------------------------------------
+    # [M2] 生产态排除 tests/ 静态目录（A9）
+    #
+    # 为什么单列：15/tests/ 下的 e2e 探针页能读/写 localStorage 里的 token，
+    # 生产部署若把它当静态资源放出去，等于给登录 CSRF 留一个跳板。
+    # 判据不是「文件在不在」，是「生产态真的 404、且显式开关能放行」。
+    # ------------------------------------------------------------------
+    print("\n[M2] 生产态排除 tests/ 静态目录（A9）")
+    _troot = os.path.join(tmpdir, "srvt")
+    _ttest = os.path.join(_troot, "tests")
+    os.makedirs(_ttest, exist_ok=True)
+    with open(os.path.join(_troot, "index.html"), "w", encoding="utf-8") as f:
+        f.write("HOME")
+    with open(os.path.join(_ttest, "_tok_login.html"), "w", encoding="utf-8") as f:
+        f.write("TOKEN-TRAMPOLINE")
+
+    srv_t = _srvmod.create_server("127.0.0.1", 0, db_path=cors_db,
+                                  static_dir=_troot)
+    t.eq(getattr(srv_t, "exclude_tests", None), True,
+         "★ 生产态默认 exclude_tests=True（不显式开就排除）")
+    threading.Thread(target=srv_t.serve_forever, daemon=True).start()
+
+    st_t, body_t = _get(srv_t, "/tests/_tok_login.html")
+    t.eq(st_t, 404, "★ GET /tests/xxx 生产态 404（探针页不放出去）")
+    t.ok("TOKEN" not in body_t, "★ 且不吐测试页内容（404 就 404，别把内容写进 body）")
+    st_h, body_h = _get(srv_t, "/index.html")
+    t.eq(st_h, 200, "排除 tests/ 不影响正常静态首页")
+    srv_t.shutdown()
+    srv_t.server_close()
+
+    # 显式开 --allow-tests 才放行（开发/自测用）
+    srv_t2 = _srvmod.create_server("127.0.0.1", 0, db_path=cors_db,
+                                   static_dir=_troot, allow_tests=True)
+    t.eq(getattr(srv_t2, "exclude_tests", None), False,
+         "显式 allow_tests=True ⇒ exclude_tests=False")
+    threading.Thread(target=srv_t2.serve_forever, daemon=True).start()
+    st_t2, _ = _get(srv_t2, "/tests/_tok_login.html")
+    t.eq(st_t2, 200, "★ --allow-tests 显式开后探针页可访问（自测通道还在）")
+    srv_t2.shutdown()
+    srv_t2.server_close()
+
+    for _p in (os.path.join(_troot, "index.html"),
+               os.path.join(_ttest, "_tok_login.html")):
+        try:
+            os.remove(_p)
+        except OSError:
+            pass
+    for _d in (_ttest, _troot):
+        try:
+            os.rmdir(_d)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # [M3] 备份 / live 裁剪脚本（A6）：纯函数可测的那几环
+    #
+    # 为什么只测「解析 + 保护」：备份/裁剪脚本的磁盘动作靠 backup.py 端到端
+    # 实测兜底（上面已手工跑过 backup + prune-live --dry-run），这里守的是
+    # 最容易静默出错的**判断逻辑** —— live 时间戳解析错了会「删错文件」，
+    # 当天活动文件不保护会「删掉正在写的当前拍」。
+    # ------------------------------------------------------------------
+    print("\n[M3] 备份 / live 裁剪脚本（A6）")
+    import importlib.util as _ilu
+    _bp_path = os.path.join(PROJECT_ROOT, "scripts", "backup.py")
+    _spec = _ilu.spec_from_file_location("backup_mod", _bp_path)
+    _bp = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_bp)
+
+    t.eq(_bp._parse_live_ts("live_20261011-220312.csv"),
+         datetime.datetime(2026, 10, 11, 22, 3, 12),
+         "★ live_YYYYMMDD-HHMMSS.csv 时间戳解析正确（删错文件的根因）")
+    t.eq(_bp._parse_live_ts("live_bad.csv"), None,
+         "★ 解析不了的命名返回 None（调用方保守保留，不删未知文件）")
+    t.eq(_bp._parse_live_ts("summary.csv"), None,
+         "非 live_ 前缀返回 None（不会被当成 live 文件误删）")
+    # 保护逻辑：当天活动文件（今天日期、最新那份）即使被候选删除也不该删
+    _today = datetime.datetime.now()
+    _today_fn = "live_%s.csv" % _today.strftime("%Y%m%d-%H%M%S")
+    t.ok(_bp._parse_live_ts(_today_fn) is not None,
+         "今天的 live 文件名能被解析（当天活动文件不裁剪）")
 
     # ------------------------------------------------------------------
     # [N] 链路启动：等待窗口**整组共用**，且能靠证据提前返回

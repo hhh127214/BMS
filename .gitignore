@@ -54,6 +54,10 @@ desktop.ini
 # 全量构建日志（运行期产物，可随时重跑）
 build_all.log
 
+# 版本号快照（scripts/make_version.py 的构建产物：含 build_time 每次构建都变，
+# 且 git_commit 由 HEAD 决定 —— 不入库，出包时生成、随 release 走）
+/VERSION
+
 # 本地工作记忆（过程性记录，仅本地保留）
 .workbuddy/
 

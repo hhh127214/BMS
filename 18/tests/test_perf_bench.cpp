@@ -208,8 +208,18 @@ int main() {
                             "worst of " + std::to_string(R1) + " runs"));
     sla.record(evaluate_abs(rule_of("SLA-C4"), w_spread.worst_value / 1000.0,
                             "worst(p99-p50) of " + std::to_string(R1) + " runs (us->ms)"));
-    sla.record(evaluate_abs(rule_of("SLA-C5"), w_max.worst_value / 1000.0,
-                            "含首拍 max, worst of runs (us->ms)"));
+    // ★ SLA-C5 统计量 worst → **median**（2026-10-30，清单 D3）
+    //   原口径是"3 次重复里取**最差**的含首拍 max"，即最差中的最差。
+    //   而首拍（冷启动）含惰性分配与页错误，重复之间方差本就极大
+    //   （18/docs/README.md 自述"只能当量级参考"）。于是 3 次里只要有
+    //   **一次**冷启动恰好被 OS 挂起，worst 就被推到 60 ms 量级 ——
+    //   实测 12 进程负载下 8 轮红 1 轮（61.03 ms，同组中位数只有 3.60 ms）。
+    //   那不是代码退化，是"运气最差那一次"。
+    //   中位数口径下：OS 抖动落在**单次**不影响中位数，而代码真的冷启动变慢
+    //   会让 3 次**一起**变慢 ⇒ 中位数同步抬高，判据区分度不丢。
+    //   阈值 50 ms 保持不变（语义仍是"单拍不得吃掉半个 100 ms 周期"）。
+    sla.record(evaluate_abs(rule_of("SLA-C5"), w_max.median_value / 1000.0,
+                            "含首拍 max, median of runs (us->ms)"));
 
     // =================================================================
     // B2 采集路径
@@ -637,18 +647,45 @@ int main() {
         g_reverse.push_back(rc);
         EXPECT(rc.gate_red);
     }
-    // R7 SLA-S3：告警注入 30 us/次
+    // R7 SLA-S3：注入量**随基线标定**（2026-10-30 修，清单 D3）
+    //
+    //  ★ 原写法是写死的 `30 us/次`。SLA-S3 阈值由 20 → 50 us 之后，
+    //    空闲基线 ~8 us + 30 = 38 < 50 ⇒ **注入跑也判绿** ⇒
+    //    反向验证被静默关掉：门禁看起来还在、实际已经抓不到任何退化。
+    //    这与 R13（2026-10-16）踩的是同一类坑：**注入量与被测量的量级没对上**。
+    //
+    //    修法（与 R13 同源）：先零注入量一次基线，再按「注入后 ≈ 1.5x 阈值」
+    //    反推注入量 —— 这样无论机器快慢、背景负载如何，注入后都必然越线，
+    //    反向验证的区分度与阈值大小、机器状态**解耦**。
     {
+        const SlaRule& rs3 = rule_of("SLA-S3");
+
+        // ① 零注入校准：与门禁同一把尺子（p99, warmup=200）
+        AlarmBenchArgs c; c.iters = 4000; c.warmup = 200; c.with_alarms = true;
+        AlarmBenchResult cr = run_alarm_bench(c);
+        Policy p0; p0.warmup = 200;
+        const double base_us = summarize(cr.update_us, p0).p99;
+        EXPECT(base_us > 0.0);   // 基线测不出来 => 注入量无意义
+
+        // ② 注入量：目标 = 1.5x 阈值；若基线已异常高，至少再抬 0.5x 阈值
+        const double target = 1.5 * rs3.limit;
+        const double inj = std::max(target - base_us, 0.5 * rs3.limit);
+        EXPECT(inj > 0.0);
+
         AlarmBenchArgs a; a.iters = 4000; a.warmup = 200; a.with_alarms = true;
-        a.delay_per_iter_us = [](int) { return 30.0; };
+        a.delay_per_iter_us = [inj](int) { return inj; };
         AlarmBenchResult ar = run_alarm_bench(a);
         Policy p; p.warmup = 200;
         Summary sm = summarize(ar.update_us, p);
-        SlaOutcome o = evaluate_abs(rule_of("SLA-S3"), sm.p99, "injected");
+        SlaOutcome o = evaluate_abs(rs3, sm.p99, "injected");
+        std::printf("         [R7 明细] 基线 p99=%.2f us -> 注入 %.2f us/次"
+                    "（目标 1.5x 阈值=%.2f）=> 实测 %.2f us（阈值 %.2f）%s\n",
+                    base_us, inj, target, sm.p99, rs3.limit,
+                    o.pass ? "  ** 未逼红，判据失效 **" : "");
         ReverseCase rc;
         rc.id = "SLA-S3";
-        rc.injected = "每次 update +30 us busy-wait";
-        rc.limit = rule_of("SLA-S3").limit;
+        rc.injected = "每次 update +" + std::to_string((int)inj) + " us busy-wait（随基线标定）";
+        rc.limit = rs3.limit;
         rc.measured = sm.p99;
         rc.unit = "us";
         rc.gate_red = !o.pass;

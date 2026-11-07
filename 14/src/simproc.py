@@ -135,7 +135,7 @@ def _now() -> str:
 
 
 def _log_dir() -> str:
-    d = os.path.join(emsdb.MODULE_ROOT, "data", "live", "sim")
+    d = os.path.join(emsdb.data_dir(), "live", "sim")
     os.makedirs(d, exist_ok=True)
     return d
 

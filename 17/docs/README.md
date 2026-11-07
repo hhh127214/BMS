@@ -12,8 +12,8 @@
 `test_sim_bms` 113 · `test_sim_pcs` 73 · `test_sim_aux` 56 · `test_scale_rtdb` 202。
 
 > 点表规模：**内置 107 点**（BMS 38 + 电表 35 + PCS 34）；另有
-> **站点追加 4 点**（`data/append_points.json`）与**选配模块 17 点**（`data/mod_*.json`）
-> 两份运行期配置，全加载共 **128 点**。选配模块含 4 个新增设备类
+> **站点追加 4 点**（`data/append_points.json`）与**选配模块 26 点**（`data/mod_*.json`）
+> 两份运行期配置，全加载共 **137 点**。选配模块含 4 个新增设备类
 > `DK_FIRE / DK_HVAC / DK_SEC / DK_SWITCH`（装配与否取决于柜型）。
 
 ---
@@ -416,7 +416,7 @@ EMS 看到的这些点是**从未收到过**（值 = RT_DB 默认值）。
 | T14 | **反向守卫**：这些判据确实能红 | 故意改坏，逐类确认报错出现 |
 | T15 | **站点追加点文件** `data/append_points.json` | 4 点落在 107..110；既有 107 点索引与默认值逐点不动 |
 | T16 | **`load_file` 加载入口** | 读得到 → 111；读不到 → **报错且报出路径**（`field="<file>"`）；失败不改表（仍 107） |
-| T17 | **选配模块 17 点**（`mod_fire/hvac/sec/switch`） | 新设备类合法；索引落 111..127；整表 128 点且内置 107 逐点不动 |
+| T17 | **选配模块 26 点**（`mod_fire/hvac/sec/switch`） | 新设备类合法；索引落 111..136；整表 137 点且内置 107 逐点不动 |
 
 > **T15 为什么钉"既有 107 点逐点不动"**：追加纪律的全部价值就在这一条 ——
 > 一旦某次改动让旧点索引漂移，而**已发布的旧段 / 已记进日志的索引不会跟着变**，
@@ -496,7 +496,7 @@ EMS 看到的这些点是**从未收到过**（值 = RT_DB 默认值）。
 | T08 | 水温一阶滞后 + 稳态供水低于设定值 | 头两拍单调接近但未到；稳态 ≈ `t_set − 5` |
 | T09 | 门磁可翻转；水浸**锁存** | 水浸不自动恢复，需显式复位 |
 | T10 | 急停 → 分闸 + 原因码；未复位时合闸**被拒** | ★ 危险语义守卫 |
-| T11 | 点名交叉核对（对着**加载后的整表**） | 未知 0；设备段错配 0；共 17 点 |
+| T11 | 点名交叉核对（对着**加载后的整表**） | 未知 0；设备段错配 0；共 23 点 |
 | T12 | 全部在动自证 | 13 个点 `spread` 全部达标 |
 
 ★ **与既有三个模拟器的唯一关键差异 —— 点名从哪来**：
@@ -578,10 +578,10 @@ EMS 看到的这些点是**从未收到过**（值 = RT_DB 默认值）。
 │   └── main_points.cpp               ★ dev_points.exe：站点追加点的现场加载/核对入口
 ├── data/                              ★ 运行期配置，都不是内置表的一部分
 │   ├── append_points.json             站点追加点 4 点（索引 107..110）
-│   ├── mod_fire.json                  选配·消防主机 5 点（111..115）
-│   ├── mod_hvac.json                  选配·空调/液冷 CDU 7 点（116..122）
-│   ├── mod_sec.json                   选配·门禁/水浸 2 点（123..124）
-│   └── mod_switch.json                选配·交流侧断路器/脱扣/急停 3 点（125..127）
+│   ├── mod_fire.json                  选配·消防主机 14 点（111..124）
+│   ├── mod_hvac.json                  选配·空调/液冷 CDU 7 点（125..131）
+│   ├── mod_sec.json                   选配·门禁/水浸 2 点（129..130）
+│   └── mod_switch.json                选配·交流侧断路器/脱扣/急停 3 点（131..133）
 ├── tests/
 │   ├── expect.h                      EXPECT / EXPECT_EQ / EXPECT_NEAR / EXPECT_STR_EQ / TEST_BANNER / TEST_TAIL
 │   ├── test_point_table.cpp          110
@@ -651,7 +651,7 @@ cd 17                       # 相对路径 data/append_points.json 以此为基�
 build\dev_points.exe                       # 默认加载 → 111 点，打印追加区 107..110
 build\dev_points.exe --no-append           # 只用内置表 → 107 点
 build\dev_points.exe --append <file>       # 显式指定；★ 缺失 = 缺陷，报错退出 1
-build\dev_points.exe --mod fire --mod hvac # 加载选配模块（可重复多个）→ 123 点
+build\dev_points.exe --mod fire --mod hvac # 加载选配模块（可重复多个）→ 129 点
 build\dev_points.exe --out build\all.json  # 导出整表（含追加区）
 build\dev_points.exe --list switch         # 按设备过滤列点名
 ```
@@ -659,7 +659,7 @@ build\dev_points.exe --list switch         # 按设备过滤列点名
 **追加顺序决定索引**，且分**两段**加载：
 
 ```
-内置 107 → ① 站点追加点 `--append`（107..110）→ ② 柜型选配模块 `--mod`（111..127）
+内置 107 → ① 站点追加点 `--append`（107..110）→ ② 柜型选配模块 `--mod`（111..136）
 ```
 
 ★ 为什么要分两段而不混在一个列表里：混在一起时索引会**跟着命令行书写顺序变**

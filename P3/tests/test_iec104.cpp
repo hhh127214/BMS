@@ -196,6 +196,7 @@ struct Harness {
         cfg.ca         = ca;
         cfg.periodic_s = periodic_s;
         cfg.dump_raw   = false;
+        cfg.allowed_peers = {"127.0.0.1", "::1"};   // A9：自环测试允许本机（白名单空=默认拒绝）
         srv.reset(new Iec104Server(cfg, &src, &sink));
         srv->start();
         ticker = std::thread([this] {
@@ -951,6 +952,38 @@ int main() {
         EXPECT(h.srv->stats().disconnects == 2);
         EXPECT(h.srv->stats().gi_completed == 2);
         h.stop_all();
+    }
+
+    // ------------------------------------------------------------------
+    // A9 对端 IP 白名单（peer_allowed 单测：空名单默认拒绝 / 精确 / CIDR）
+    // ------------------------------------------------------------------
+    std::printf("-- A9 peer IP whitelist --\n");
+    {
+        // 空名单 → 默认拒绝（不静默放行）
+        EXPECT(Iec104Server::peer_allowed("1.2.3.4", {}) == false);
+        EXPECT(Iec104Server::peer_allowed("127.0.0.1", {}) == false);
+
+        // 精确匹配（大小写 / 空白 / ::ffff: 映射归一化）
+        EXPECT(Iec104Server::peer_allowed("127.0.0.1", {"127.0.0.1"}) == true);
+        EXPECT(Iec104Server::peer_allowed(" 127.0.0.1 ", {"127.0.0.1"}) == true);
+        EXPECT(Iec104Server::peer_allowed("::1", {"::1"}) == true);
+        EXPECT(Iec104Server::peer_allowed("::ffff:127.0.0.1", {"127.0.0.1"}) == true);
+
+        // 名单外 → 拒绝
+        EXPECT(Iec104Server::peer_allowed("10.0.0.9",
+                {"127.0.0.1", "192.168.1.0/24"}) == false);
+        EXPECT(Iec104Server::peer_allowed("192.168.2.5",
+                {"192.168.1.0/24"}) == false);
+
+        // CIDR 命中
+        EXPECT(Iec104Server::peer_allowed("192.168.1.5",
+                {"192.168.1.0/24"}) == true);
+        EXPECT(Iec104Server::peer_allowed("192.168.1.255",
+                {"192.168.1.0/24"}) == true);
+
+        // 非法 CIDR / 非 IPv4 规则 → 跳过该规则，不命中也不误放
+        EXPECT(Iec104Server::peer_allowed("8.8.8.8", {"not-an-ip/24"}) == false);
+        EXPECT(Iec104Server::peer_allowed("8.8.8.8", {"8.8.8.8/33"}) == false);
     }
 
     // ------------------------------------------------------------------

@@ -938,16 +938,27 @@ function exportSvgPng(svgEl, filename) {
 /* =====================================================================
    装配视图（爆炸图）：柜 → 舱 → 部件，点部件看它的测点
    ---------------------------------------------------------------------
-   ★ 为什么画成"等轴测托盘 + 立方体"而不是平面框图：
-     `energyFlow` 已经是这个界面里唯一的等轴测图形（3D 母线 + 四个场景），
-     装配视图沿用同一套"顶面 + 正面 + 右侧面"的画法，两张图放在一起才像同一个产品；
-     若这里换成平面方框，视觉上会像两个项目拼起来的。
+   ★ 2026-10-25 改版：从「4 部位 2×2 逻辑托盘」改成「真实柜体排布」。
+     依据 = 三张实物爆炸图（联安消防 / 电气设计狄老师 / 消防配置）。
+     图里只给了器件清单、没给精确物理坐标（本工程也没有厂家机械图），
+     故按下述「行业通用默认」落位，全部集中在本函数，不碰数据层：
+       assembly.js 仍是 gen_assembly.py 从 CSV 生成，18 部件 / 87 测点不变。
 
-   ★ 为什么四个舱是 2×2 而不是沿一条斜线排开：
-     斜线排开（真正的爆炸图）在 900px 宽度里只能画 2 个舱，
-     剩下两个要滚屏才能看到 —— 而这张图的用途是"一眼看清柜里有几个舱、
-     哪个部件在报警"。可读性优先于形式感。舱内部件仍按等轴测斜向错开，
-     保留了"层层展开"的意思。
+     默认排布（要调某器件位置，改本函数里的 px/py 即可）：
+       电池舱（柜体左）  电池簇 / 电芯 / BMS主控 / 直流接触器 / 绝缘监测
+       电气舱（柜体右）  PCS变流器 / PCS指令 + 汇流柜·控制柜（结构件，无点）
+       设备层（柜顶·壁挂）消防主机 / 探测 / 灭火执行 / 报警指示 / 通风排烟
+                        + 空调液冷 / 门禁安防 / 配电开关
+       站级（柜外）      关口电表 / 变压器 / 光伏逆变器
+
+   ★ 渲染分层：物理排布（正视角柜体分舱）+ 真 3D 等轴测 + 部件差异化造型。
+     原 2×2 是「测点归属结构」的逻辑托盘，看不出真实柜体；三张实物图要的是
+     「哪个器件装在柜里哪」的物理排布，且每个器件长相应跟功能相配
+     （电池簇=堆叠模组、PCS=带散热片的变流器、消防钢瓶=圆柱+喷头、
+     电表=带表盘的箱体……），而不是统一立方体。
+     造型只改渲染层；数据层（ASSEMBLY：4 部位 18 部件 87 测点）一字未动。
+     等轴测系数 ASM_KX 与 energyFlow 同一手感；三可见面按「顶亮·左前中·右前暗」着色，
+     全部纯 SVG 手绘（不引图表库，受 selftest E 段约束）。
 
    ★ 部件的三种颜色是有语义的，不是配色：
      live   有实时数据源（能显示当前值）
@@ -956,78 +967,259 @@ function exportSvgPng(svgEl, filename) {
      alarm  该部件当前有告警
    ===================================================================== */
 const ASM_KX = 0.55;                       // 等轴测斜切系数（与 energyFlow 的投影同一手感）
-const ASM_W  = 900, ASM_H = 560;
-const ASM_TRAY = { w: 300, d: 160, th: 16 };
-const ASM_CUBE = { w: 62, d: 62, h: 40 };
+const ASM_W  = 900, ASM_H = 820;
 
-/* 托盘顶面内一点的屏幕坐标。ta/tb ∈ [0,1]，分别沿"宽"与"深"两个方向。 */
-function asmTopPoint(ox, oy, ta, tb) {
-  return [ox + ta * ASM_TRAY.w + tb * ASM_TRAY.d * ASM_KX,
-          oy + tb * ASM_TRAY.d * 0.55];
+/* —— 等轴测基元 —— 锚点 (px,py)=顶面后角；w 沿 +x 右，d 沿等轴右下 (d*KX, d*0.55)，h 向下 */
+function _poly(s, pts, fill, op, stroke, sw) {
+  const p = pts.map(q => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ');
+  s.push(`<polygon points="${p}" fill="${fill}" opacity="${op}"${stroke ? ` stroke="${stroke}" stroke-width="${sw || 1}"` : ''}/>`);
+}
+function _ell(s, cx, cy, rx, ry, fill, op, stroke, sw) {
+  s.push(`<ellipse cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" rx="${rx.toFixed(1)}" ry="${ry.toFixed(1)}" fill="${fill}" opacity="${op}"${stroke ? ` stroke="${stroke}" stroke-width="${sw || 1}"` : ''}/>`);
+}
+function _line(s, a, b, col, sw, op) {
+  s.push(`<line x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}" stroke="${col}" stroke-width="${sw}" opacity="${op}"/>`);
+}
+/* 三可见面着色的等轴测立方体：顶最亮、左前 ×0.72、右前 ×0.52（光来自左上前） */
+function asmBox(s, px, py, w, d, h, fill, op, stroke, sw) {
+  const P0 = [px, py], P1 = [px + w, py],
+        P2 = [px + w + d * ASM_KX, py + d * 0.55], P3 = [px + d * ASM_KX, py + d * 0.55];
+  const dn = q => [q[0], q[1] + h];
+  _poly(s, [P3, P2, dn(P2), dn(P3)], fill, op * 0.72, stroke, sw);   // 左前
+  _poly(s, [P1, P2, dn(P2), dn(P1)], fill, op * 0.52, stroke, sw);   // 右前
+  _poly(s, [P0, P1, P2, P3],         fill, op,      stroke, sw);     // 顶
+  return { P0, P1, P2, P3, h };
+}
+/* 竖直圆柱（等轴椭圆顶 + 前弧曲面）：钢瓶 / 探测器 / 风扇 / 套管（h 为负表示向上） */
+function asmCyl(s, cx, cyTop, r, h, fill, op, stroke, sw) {
+  const ry = r * 0.46;
+  s.push(`<path d="M ${(cx - r).toFixed(1)} ${cyTop.toFixed(1)} V ${(cyTop + h).toFixed(1)} A ${r.toFixed(1)} ${ry.toFixed(1)} 0 0 1 ${(cx + r).toFixed(1)} ${(cyTop + h).toFixed(1)} V ${cyTop.toFixed(1)} Z" fill="${fill}" opacity="${(op * 0.7).toFixed(2)}"${stroke ? ` stroke="${stroke}" stroke-width="${sw || 1}"` : ''}/>`);
+  _ell(s, cx, cyTop, r, ry, fill, op, stroke, sw);
+}
+/* 在面（Pa→Pb 为顶边、向下高 h 的平行四边形）上取点：u 沿顶边 0..1，v 向下 0..1 */
+function facePt(Pa, Pb, h, u, v) {
+  return [Pa[0] + u * (Pb[0] - Pa[0]), Pa[1] + u * (Pb[1] - Pa[1]) + v * h];
+}
+function faceRect(s, Pa, Pb, h, u1, v1, u2, v2, fill, op, stroke, sw) {
+  _poly(s, [facePt(Pa, Pb, h, u1, v1), facePt(Pa, Pb, h, u2, v1),
+            facePt(Pa, Pb, h, u2, v2), facePt(Pa, Pb, h, u1, v2)], fill, op, stroke, sw);
+}
+
+/* 颜色语义（与注释一致）：live 绿 / cfg 灰 / alarm 红；cfg 整体降透明度，绝不冒充"在线" */
+function asmKind(part, active) {
+  const kind = part.state === 'alarm' ? 'alarm' : (part.hasLive ? 'live' : 'cfg');
+  const fill = kind === 'alarm' ? 'var(--bad)' : kind === 'live' ? 'var(--c-bat)' : 'var(--text-3)';
+  const op   = kind === 'cfg' ? 0.34 : 0.85;
+  const sw   = part.id === active ? 2.4 : 1.1;
+  return { kind, fill, op, sw, stroke: 'var(--text)' };
+}
+function asmLabel(s, part, lx, ly, kind) {
+  s.push(`<text x="${lx.toFixed(1)}" y="${(ly + 14).toFixed(1)}" text-anchor="middle" fill="${kind === 'cfg' ? 'var(--text-3)' : 'var(--text)'}" font-size="11" font-weight="600" pointer-events="none">${part.name}</text>`);
+  const vt = part.hasLive && part.value != null
+    ? `${fmt.num(part.value, 1)}${part.unit ? ' ' + part.unit : ''}`
+    : (kind === 'alarm' ? '告警' : '无实时源');
+  s.push(`<text x="${lx.toFixed(1)}" y="${(ly + 27).toFixed(1)}" text-anchor="middle" fill="${kind === 'cfg' ? 'var(--text-3)' : 'var(--text-2)'}" font-size="10" pointer-events="none">${vt}</text>`);
+}
+
+/* —— 14 种部件造型：按物理功能差异化（不再统一立方体） —— */
+function shpRack(s, px, py, part, k) {             // 电池簇：堆叠模组机架
+  const w = 46, d = 40, h = 52;
+  const { P0, P1, P2, P3 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  for (let i = 1; i < 4; i++) { const v = i / 4;
+    _line(s, [P3[0], P3[1] + v * h], [P2[0], P2[1] + v * h], k.stroke, 0.8, k.op * 0.7);
+    _line(s, [P1[0], P1[1] + v * h], [P2[0], P2[1] + v * h], k.stroke, 0.8, k.op * 0.5);
+  }
+  _ell(s, P0[0] + w * 0.5, P0[1] - 2, 3, 1.4, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 0.9);
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpModule(s, px, py, part, k) {           // 电芯：单体模组（带极柱）
+  const w = 40, d = 34, h = 24;
+  const { P0 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  _ell(s, P0[0] + w * 0.32, P0[1] - 1.5, 2.4, 1.1, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 0.9);
+  _ell(s, P0[0] + w * 0.68, P0[1] - 1.5, 2.4, 1.1, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 0.9);
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpPanel(s, px, py, part, k) {            // 控制箱：屏 + 指示灯（BMS/绝缘/PCS指令/消防主机）
+  const w = 48, d = 42, h = 36;
+  const { P1, P2, P3 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  faceRect(s, P3, P2, h, 0.14, 0.14, 0.86, 0.6, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.5);
+  _ell(s, P1[0] + (P2[0] - P1[0]) * 0.3, P1[1] + 0.3 * h, 2.2, 1, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--c-bat)', 0.95);
+  _ell(s, P1[0] + (P2[0] - P1[0]) * 0.55, P1[1] + 0.3 * h, 2.2, 1, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 0.95);
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpInverter(s, px, py, part, k) {         // 变流器：散热片 + 风扇（PCS/光伏）
+  const w = 50, d = 44, h = 48;
+  const { P1, P2, P3 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  for (let i = 1; i < 5; i++) { const u = i / 5;       // 右前散热片
+    _line(s, facePt(P1, P2, h, u, 0.08), facePt(P1, P2, h, u, 0.94), k.stroke, 0.8, k.op * 0.55);
+  }
+  const c = facePt(P3, P2, h, 0.5, 0.5);              // 左前风扇
+  _ell(s, c[0], c[1], w * 0.22, h * 0.22, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.4);
+  for (let a = 0; a < 3; a++) { const ang = a * Math.PI / 3;
+    _line(s, [c[0], c[1]], [c[0] + Math.cos(ang) * w * 0.2, c[1] + Math.sin(ang) * h * 0.2], k.stroke, 0.7, k.op * 0.55);
+  }
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpRelay(s, px, py, part, k) {             // 直流接触器：顶面两枚接线端子（扁平椭圆，不向上伸，避免压到上行部件标签）
+  const w = 34, d = 30, h = 26;
+  const { P0 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  const cx = px + w * 0.5 + d * ASM_KX * 0.5;
+  const ty = py + d * 0.55 * 0.5;     // 顶面中心 y（端子落在盒顶，不向上伸出）
+  const col = k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)';
+  _ell(s, cx - 6, ty, 3, 1.3, col, k.op * 0.9, k.stroke, k.sw);
+  _ell(s, cx + 6, ty, 3, 1.3, col, k.op * 0.9, k.stroke, k.sw);
+  asmLabel(s, part, cx, py + d * 0.55 + h, k.kind);
+}
+function shpCylinder(s, px, py, part, k) {          // 消防钢瓶：圆柱 + 喷头（后排示意分组）
+  const r = 16, h = 44;
+  const cx = px + r, cyT = py + 4;
+  asmCyl(s, cx + 9, cyT + 5, r * 0.7, h * 0.8, k.fill, k.op * 0.6, k.stroke, k.sw);
+  asmCyl(s, cx, cyT, r, h, k.fill, k.op, k.stroke, k.sw);
+  asmBox(s, cx - 6, cyT - 14, 12, 6, 12, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.9, k.stroke, k.sw);
+  asmLabel(s, part, cx, cyT + h + 10, k.kind);
+}
+function shpDetector(s, px, py, part, k) {          // 烟温探测：扁平吸顶
+  const r = 20, h = 11;
+  const cx = px + r, cyT = py + 2;
+  asmCyl(s, cx, cyT, r, h, k.fill, k.op, k.stroke, k.sw);
+  _ell(s, cx, cyT + h, r * 0.5, r * 0.23, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 0.9);
+  asmLabel(s, part, cx, cyT + h + 10, k.kind);
+}
+function shpBeacon(s, px, py, part, k) {            // 报警指示：箱体 + 旋转警示灯
+  const w = 30, d = 26, h = 22;
+  const { P0 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  const cx = P0[0] + w * 0.5 + d * ASM_KX * 0.5;
+  s.push(`<path d="M ${(cx - 7).toFixed(1)} ${P0[1].toFixed(1)} A 7 7 0 0 1 ${(cx + 7).toFixed(1)} ${P0[1].toFixed(1)} Z" fill="${k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)'}" opacity="0.95"/>`);
+  asmLabel(s, part, cx, py + d * 0.55 + h, k.kind);
+}
+function shpLouver(s, px, py, part, k) {            // 通风排烟：百叶
+  const w = 46, d = 40, h = 36;
+  const { P3, P2 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  for (let i = 1; i < 5; i++) { const v = i / 5;
+    _line(s, [P3[0], P3[1] + v * h], [P2[0], P2[1] + v * h], k.stroke, 0.8, k.op * 0.6);
+  }
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpAc(s, px, py, part, k) {                // 空调/液冷：送风格栅
+  const w = 52, d = 46, h = 40;
+  const { P3, P2 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  const c = facePt(P3, P2, h, 0.5, 0.5);
+  _ell(s, c[0], c[1], w * 0.24, h * 0.24, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.4);
+  for (let a = 0; a < 4; a++) { const ang = a * Math.PI / 4;
+    _line(s, [c[0], c[1]], [c[0] + Math.cos(ang) * w * 0.22, c[1] + Math.sin(ang) * h * 0.22], k.stroke, 0.7, k.op * 0.55);
+  }
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpDoor(s, px, py, part, k) {              // 门禁：薄门板 + 读卡器
+  const w = 14, d = 40, h = 52;
+  const { P3, P2 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  faceRect(s, P3, P2, h, 0.3, 0.3, 0.7, 0.5, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.5);
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpBreaker(s, px, py, part, k) {           // 配电开关：断路器 + 操作柄 + 母排
+  const w = 46, d = 40, h = 38;
+  const { P1, P2, P3 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  _line(s, [P1[0] + 4, P1[1] - 8], [P1[0] + 4, P1[1] + 0.2 * h], k.stroke, 1, k.op * 0.7);
+  for (let i = 1; i < 4; i++) { const v = i / 4;
+    _line(s, [P3[0], P3[1] + v * h], [P2[0], P2[1] + v * h], k.stroke, 0.7, k.op * 0.5);
+  }
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpMeter(s, px, py, part, k) {             // 关口电表：箱体 + 表盘
+  const w = 44, d = 38, h = 40;
+  const { P3, P2 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  const c = facePt(P3, P2, h, 0.5, 0.45);
+  _ell(s, c[0], c[1], w * 0.2, h * 0.2, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.5);
+  _line(s, [c[0], c[1]], [c[0] + w * 0.13, c[1] - h * 0.13], k.kind === 'cfg' ? 'var(--text-3)' : 'var(--bad)', 1, 0.9);
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+function shpXfmr(s, px, py, part, k) {              // 变压器：油箱 + 套管 + 散热片
+  const w = 50, d = 44, h = 30;
+  const { P0, P1, P2 } = asmBox(s, px, py, w, d, h, k.fill, k.op, k.stroke, k.sw);
+  asmCyl(s, P0[0] + w * 0.35 + d * ASM_KX * 0.5, P0[1] - 6, 4, -10, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.9, k.stroke, k.sw);
+  asmCyl(s, P0[0] + w * 0.65 + d * ASM_KX * 0.5, P0[1] - 6, 4, -10, k.kind === 'cfg' ? 'var(--text-3)' : 'var(--text)', k.op * 0.9, k.stroke, k.sw);
+  for (let i = 1; i < 4; i++) { const u = i / 4;
+    _line(s, facePt(P1, P2, h, u, 0.1), facePt(P1, P2, h, u, 0.9), k.stroke, 0.7, k.op * 0.5);
+  }
+  asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
+}
+
+/* id → 造型函数（数据层 18 部件全部覆盖；无匹配时回落 shpPanel） */
+const PART_SHAPE = {
+  cluster: shpRack, cell: shpModule, insul: shpPanel, contactor: shpRelay,
+  bms: shpPanel, conv: shpInverter, cmdp: shpPanel, fire: shpPanel,
+  fire_det: shpDetector, fire_sup: shpCylinder, fire_alarm: shpBeacon,
+  fire_vent: shpLouver, hvac: shpAc, sec: shpDoor, sw: shpBreaker,
+  meter: shpMeter, tr: shpXfmr, pv: shpInverter
+};
+function asmPart(s, px, py, part, active) {
+  const k = asmKind(part, active);
+  const fn = PART_SHAPE[part.id] || shpPanel;
+  s.push(`<g class="asm-part" data-pid="${part.id}" style="cursor:pointer">`);
+  fn(s, px, py, part, k);
+  s.push(`</g>`);
 }
 
 function assemblyView(d) {
   const areas = (d && d.areas) || [];
   const active = d && d.active;
+  const byId = {};
+  areas.forEach(a => { byId[a.id] = a; });
+
   const s = [];
   s.push(`<svg viewBox="0 0 ${ASM_W} ${ASM_H}" class="chart asm" role="img">`);
-  s.push(`<title>柜体装配视图</title><desc>柜 → 舱 → 部件三层装配关系，点部件看其测点</desc>`);
+  s.push(`<title>柜体装配视图（3D 等轴测 · 部件差异化造型）</title><desc>柜体（电池舱 + 电气舱）+ 柜顶设备层 + 柜外站级；造型随物理功能变化，点部件看其测点</desc>`);
 
-  areas.forEach((a, i) => {
-    const col = i % 2, row = Math.floor(i / 2);
-    const ox = 26 + col * 452;
-    const oy = 74 + row * 250;
-    const [ax, ay] = asmTopPoint(ox, oy, 0, 0);
-    const [bx, by] = asmTopPoint(ox, oy, 1, 0);
-    const [cx2, cy2] = asmTopPoint(ox, oy, 1, 1);
-    const [dx, dy] = asmTopPoint(ox, oy, 0, 1);
-    const th = ASM_TRAY.th;
+  const zoneTitle = (y, name, sub) => {
+    s.push(`<text x="40" y="${y}" fill="var(--text)" font-size="13" font-weight="600">${name}</text>`);
+    if (sub) s.push(`<text x="40" y="${y + 16}" fill="var(--text-3)" font-size="11">${sub}</text>`);
+  };
 
-    // 托盘：顶面 + 正面 + 右侧面（等轴测三面）
-    s.push(`<polygon points="${dx},${dy} ${cx2},${cy2} ${cx2},${cy2 + th} ${dx},${dy + th}" fill="var(--line)" opacity="0.35"/>`);
-    s.push(`<polygon points="${bx},${by} ${cx2},${cy2} ${cx2},${cy2 + th} ${bx},${by + th}" fill="var(--line)" opacity="0.22"/>`);
-    s.push(`<polygon points="${ax},${ay} ${bx},${by} ${cx2},${cy2} ${dx},${dy}" fill="var(--card)" stroke="var(--line)" stroke-width="1.2"/>`);
-
-    // 舱名挂在托盘左上方（与 energyFlow 的"名称挂图案外侧"同一条规矩）
-    s.push(`<text x="${ax + 4}" y="${ay - 12}" fill="var(--text)" font-size="12.5" font-weight="600">${a.name}</text>`);
-    s.push(`<text x="${ax + 4}" y="${ay - 0}" fill="var(--text-3)" font-size="10.5">${a.parts.length} 部件 · ${a.parts.reduce((n, p) => n + p.n, 0)} 点</text>`);
-
-    // 舱内部件：网格排布，最多 3 列
-    a.parts.forEach((p, j) => {
-      const cCol = j % 3, cRow = Math.floor(j / 3);
-      const ta = 0.06 + cCol * 0.30;
-      const tb = 0.10 + cRow * 0.52;
-      const [px, py] = asmTopPoint(ox, oy, ta, tb);
-      const w = ASM_CUBE.w, dd = ASM_CUBE.d, hh = ASM_CUBE.h;
-      const p0 = [px, py];
-      const p1 = [px + w, py];
-      const p2 = [px + w + dd * ASM_KX, py + dd * 0.55];
-      const p3 = [px + dd * ASM_KX, py + dd * 0.55];
-      const pts = (arr) => arr.map(q => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ');
-
-      const kind = p.state === 'alarm' ? 'alarm' : (p.hasLive ? 'live' : 'cfg');
-      const topC = kind === 'alarm' ? 'var(--bad)'
-                 : kind === 'live'  ? 'var(--c-bat)'
-                                    : 'var(--text-3)';
-      const op   = kind === 'cfg' ? 0.30 : 0.85;
-      const sw   = p.id === active ? 2.4 : 1.1;
-
-      // 部件立方体：正面 + 右侧面 + 顶面
-      s.push(`<polygon points="${pts([p3, p2, [p2[0], p2[1] + hh], [p3[0], p3[1] + hh]])}" fill="${topC}" opacity="${op * 0.7}"/>`);
-      s.push(`<polygon points="${pts([p1, p2, [p2[0], p2[1] + hh], [p1[0], p1[1] + hh]])}" fill="${topC}" opacity="${op * 0.5}"/>`);
-      s.push(`<g class="asm-part" data-pid="${p.id}" style="cursor:pointer">`);
-      s.push(`<polygon points="${pts([p0, p1, p2, p3])}" fill="${topC}" opacity="${op}" stroke="var(--text)" stroke-width="${sw}"/>`);
-
-      // 部件名 + 当前值：名在顶面上，值在顶面下方（与 energyFlow 的"数值在图案下方"一致）
-      const lx = px + w * 0.5 + dd * ASM_KX * 0.5, ly = py + dd * 0.55 * 0.5;
-      s.push(`<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" fill="${kind === 'cfg' ? 'var(--text-3)' : '#fff'}" font-size="10.5" font-weight="600" pointer-events="none">${p.name}</text>`);
-      const vt = p.hasLive && p.value != null
-        ? `${fmt.num(p.value, 1)}${p.unit ? ' ' + p.unit : ''}`
-        : (kind === 'alarm' ? '告警' : '无实时源');
-      s.push(`<text x="${lx.toFixed(1)}" y="${(ly + 13).toFixed(1)}" text-anchor="middle" fill="${kind === 'cfg' ? 'var(--text-3)' : 'var(--text)'}" font-size="10" pointer-events="none">${vt}</text>`);
-      s.push(`</g>`);
+  /* —— ① 设备层（aux）：消防/空调/安防/配电，柜顶·壁挂 —— */
+  const aux = byId['aux'];
+  if (aux) {
+    zoneTitle(28, aux.name, '消防 / 空调 / 安防 / 配电 · 柜顶壁挂');
+    (aux.parts || []).forEach((p, j) => {
+      const col = j % 4, row = Math.floor(j / 4);
+      asmPart(s, 40 + col * 175, 58 + row * 112, p, active);
     });
+  }
+
+  /* —— ② 柜体（bat + pcs）：同一柜体左右分舱 —— */
+  const bat = byId['bat'], pcs = byId['pcs'];
+  zoneTitle(300, '储能柜体', '柜内 · 电池舱 / PCS 舱左右分舱');
+  s.push(`<rect x="40" y="330" width="820" height="250" rx="10" fill="var(--card-2)" stroke="var(--line)" stroke-width="1"/>`);
+  s.push(`<line x1="490" y1="330" x2="490" y2="580" stroke="var(--line)" stroke-width="1.2"/>`);
+  s.push(`<text x="56" y="352" fill="var(--text-2)" font-size="12" font-weight="600">${bat ? bat.name : '电池舱'}</text>`);
+  s.push(`<text x="506" y="352" fill="var(--text-2)" font-size="12" font-weight="600">${pcs ? pcs.name : '电气舱'}</text>`);
+  (bat ? bat.parts : []).forEach((p, j) => {
+    const col = j % 3, row = Math.floor(j / 3);
+    asmPart(s, 60 + col * 155, 365 + row * 116, p, active);
   });
+  (pcs ? pcs.parts : []).forEach((p, j) => {
+    asmPart(s, 520 + j * 150, 365, p, active);
+  });
+  /* 结构件（无独立测点，来自《实物爆炸图vsUI点表对照》C 档：汇流柜/控制柜）—— 设计内降级，虚线示意 */
+  [['汇流柜', 520], ['控制柜', 670]].forEach(([label, px]) => {
+    const py = 470, w = 54, d = 46, h = 40;
+    const P0 = [px, py], P1 = [px + w, py],
+          P2 = [px + w + d * ASM_KX, py + d * 0.55], P3 = [px + d * ASM_KX, py + d * 0.55];
+    const dn = q => [q[0], q[1] + h];
+    const pts = a => a.map(q => `${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ');
+    s.push(`<polygon points="${pts([P3, P2, dn(P2), dn(P3)])}" fill="var(--card-2)" opacity="0.5" stroke="var(--text-3)" stroke-width="1" stroke-dasharray="3 3"/>`);
+    s.push(`<polygon points="${pts([P1, P2, dn(P2), dn(P1)])}" fill="var(--card-2)" opacity="0.35" stroke="var(--text-3)" stroke-width="1" stroke-dasharray="3 3"/>`);
+    s.push(`<polygon points="${pts([P0, P1, P2, P3])}" fill="var(--card-2)" opacity="0.7" stroke="var(--text-3)" stroke-width="1" stroke-dasharray="3 3"/>`);
+    s.push(`<text x="${px + w * 0.5 + d * ASM_KX * 0.5}" y="${py + d * 0.55 + h + 14}" text-anchor="middle" fill="var(--text-3)" font-size="11">${label}（结构件）</text>`);
+  });
+
+  /* —— ③ 站级（sta）：柜外·站内一次 —— */
+  const sta = byId['sta'];
+  if (sta) {
+    zoneTitle(612, sta.name, '柜外 · 站内一次侧');
+    (sta.parts || []).forEach((p, j) => {
+      asmPart(s, 40 + j * 175, 644, p, active);
+    });
+  }
 
   s.push(`</svg>`);
   return s.join('');

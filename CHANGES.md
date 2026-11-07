@@ -10798,6 +10798,112 @@ self._wait_ready(probe, slave_ports, SLAVE_LISTEN_S)     # 实测 4.0 s（真启
 3. 没有 WebSocket / SSE：轮询 700 ms 一次，肉眼分辨不出来，换来的是不用维护长连接。
 
 ---
+
+## §100 SBC3562 现场部署：rtdb_initializer SIGSEGV + systemd 整链闭环（2026-10-22）
+
+目标机：SBC3562（aarch64 / Ubuntu 20.04 / 内核 5.10.209-rt89 PREEMPT_RT / RK3562）。
+连接：笔记本连 WiFi 热点 xjy → `ssh root@172.20.10.3`，文件用 `scp` 本地→设备。
+交付：把 EMS 运行时（4 进程 + IEC104 网关监听 2404）在设备跑起来并注册 systemd。
+
+### 100.1 rtdb_initializer 段错误：初判"陈旧小段越界"被 gdb 推翻
+
+`rtdb_initializer --seconds 5` 在 `initialize_segment` 的 `memset` 处 `Segmentation fault`。
+
+初判（**错**）：内核段 < sizeof → memset 越界。于是给 `create_shared_memory` 加尺寸核对、
+`map_shared_memory` 加护栏拒绝越界 memset。设备重编后实测
+`requested_size=2426688 kernel_shm_segsz=2426688` —— **尺寸吻合仍 SEGV**，假设被推翻。
+（不绕弯：判断错了就认，下一步换判据。）
+
+### 100.2 真因：缺原型 → 64 位指针被隐式 int 截断
+
+gdb 决定性证据：`x0=0xfffffffff7bc3000`（memset 目的地址），真实映射地址是 `0x7ff7bc3000`，
+**高 32 位被符号扩展**；`x2=0x250740`（=2426688，段尺寸）说明段映射成功、尺寸正确，问题在地址被截断后写入越界。
+
+根因：`07/vendor/rt_db/rt_db_api.h` 只声明了公开 API（rt_db_init 等），
+**没声明 `map_shared_memory` 等内部共享内存原语**。`ems_rt_db_setup.c` 跨 TU 调用时无原型，
+编译器按 C 隐式声明当 `int` 返回 → 64 位 `void*` 被截成低 32 位 → 赋回 `void*` 时符号扩展成非法地址。
+aarch64 的 mmap 把 SysV 段映射到 **bit31=1 高位区间**才触发；x86_64 布局不同可能永不触发。
+结论：LP64 平台跨 TU 调用"返回指针"的函数而头文件无原型 → 隐式 int 截断 → 高位地址 SIGSEGV，
+aarch64 比 x86_64 更易暴露。
+
+### 100.3 修复
+
+- `07/vendor/rt_db/rt_db_api.h`（extern "C" 块内、#endif 前）补 6 个内部原语原型，关键 `void* map_shared_memory(int shm_id, size_t size)`：
+  `get_shm_key` / `create_shared_memory` / `open_shared_memory` / `map_shared_memory` / `unmap_shared_memory` / `destroy_shared_memory`。
+- `07/vendor/rt_db/rt_db_api.c`：尺寸护栏保留（create_shared_memory 的 IPC_STAT 核对 + map_shared_memory 拒映射），属防御代码，不删。
+- 设备重编后输出 `[INITIALIZER] segment REUSED, 40 points registered, holding 5 s...` 无 SEGV → **验证通过**。
+
+### 100.4 systemd 注册与整链闭环
+
+`systemctl restart ems_site` 曾报 `Unit ems_site.service not found` —— 旧版 `19/scripts/install_systemd.sh`
+的 mkdir 列表缺 `conf/`。重传修好的脚本（第 67 行补 `"$ROOT/conf"`；脚本内置 `daemon-reload`+`enable --now`），
+`bash 19/scripts/install_systemd.sh --root /opt/ems/BMS` 一条完成注册 + 启动。
+
+实测（`systemctl status` + `ss -ltnp | grep 2404`）：
+- 4 进程全 `ready`：rtdb_initializer / device_side / ems_side / iec104_gateway；
+- `iec104_gateway LISTEN 0.0.0.0:2404` → IEC104 上行监听就位，EMS 闭环打通。
+
+### 100.5 编译期兜底：RT_DB 三 .c 加 `-Wall -Werror=implicit-function-declaration`
+
+`scripts/build_linux.sh` 三个 RT_DB .c 编译行改 `-O2 -D_DEFAULT_SOURCE` →
+`-O2 -Wall -Werror=implicit-function-declaration -D_DEFAULT_SOURCE`（line 49/51/53 及 BUILD_TOOLS 段 line 127）。
+**仅 `implicit-function-declaration` 升级为 error**，其余 -Wall warning 不致命。
+
+配合：`07/src/rtdb/ems_rt_db_setup.c` 加 `#include <unistd.h>`（#ifndef _WIN32 内），
+为 Linux 分支 `getpid()` 提供原型 —— 否则加 -Werror 后编译直接 FAIL。Windows 分支走 `_getpid()` 不受影响。
+
+本地静态核查三个 RT_DB .c：rt_db_api.c 所有外部调用（ftok/shmget/shmctl/shmat/shmdt/fprintf/perror/
+memset/free/clock_gettime）均在已含头文件拿到原型（clock_gettime 靠 -D_DEFAULT_SOURCE 暴露）；
+ems_point_table.c 纯数据无外部调用；ems_rt_db_setup.c 唯一雷点 getpid 已补。
+→ 设备重编实测（2026-10-23 01:11）：EXIT=0、grep 无 error: → `=== BUILD OK ===`。-Werror 干净通过。
+
+### 100.6 改动文件清单与验证状态
+
+| 文件 | 改动 | 设备验证 |
+| --- | --- | --- |
+| 07/vendor/rt_db/rt_db_api.h | 补 6 个内部原语原型（关键 map_shared_memory） | ✅ 已 scp + 重编通过 |
+| 07/vendor/rt_db/rt_db_api.c | create_shared_memory 尺寸核对 + map_shared_memory 护栏 | ✅ 已 scp + 重编通过 |
+| 07/src/rtdb/ems_rt_db_setup.c | 加 `#include <unistd.h>`（Linux getpid 原型） | ✅ 设备重编通过（2026-10-23） |
+| scripts/build_linux.sh | RT_DB 三 .c 加 `-Wall -Werror=implicit-function-declaration` | ✅ 设备重编通过（2026-10-23） |
+| 19/scripts/install_systemd.sh | mkdir 补 `conf/` | ✅ 已 scp + 注册成功 |
+| CHANGES.md | 本节的 §100 | ✅ 已 scp 至设备 |
+
+注：所有改动不触碰 Windows 分支，8523 断言基线零风险。
+
+### 100.7 未做 / 待用户在笔记本执行
+
+1. `15/` 导出的 `active.upstream` / `active.pointmap.csv` 放 `config/point-map/` 用真实转发表 —— 当前仍走内置点表。
+2. RS485 真实设备接入是独立工作流；当前 `device_side=DeviceSideSim` 模拟六路。
+3. RT_DB 三 .c 的 -Wall 重编（本机 PowerShell → 设备）：
+
+```powershell
+scp "C:\Users\17128\Desktop\BMS\07\src\rtdb\ems_rt_db_setup.c" root@172.20.10.3:/opt/ems/BMS/07/src/rtdb/ems_rt_db_setup.c
+scp "C:\Users\17128\Desktop\BMS\scripts\build_linux.sh"          root@172.20.10.3:/opt/ems/BMS/scripts/build_linux.sh
+scp "C:\Users\17128\Desktop\BMS\CHANGES.md"                      root@172.20.10.3:/opt/ems/BMS/CHANGES.md
+```
+
+设备侧：
+
+```bash
+cd /opt/ems/BMS && bash scripts/build_linux.sh > /tmp/build.log 2>&1 && \
+  ( grep -n -m5 "error:" /tmp/build.log && echo "[FAIL]" || echo "=== BUILD OK ===" )
+```
+
+**实测（2026-10-23 01:11）**：三文件已 scp，设备重编 `EXIT=0`，`grep -n -m5 "error:" /tmp/build.log` 无命中 → `=== BUILD OK ===`。§100 全部验证闭环，无遗留。
+
+### 100.8 功能自测（2026-10-23 01:22）：IEC104 自环全通过（DeviceSideSim 仿真模式）
+
+设备上 `./P3/build/iec104_master --host 127.0.0.1 --port 2404 --ca 1 --seconds 15` 连本机网关自测：
+- 连接/STARTDT 正常；总召唤 `确认 2 / 终止 2`（成对，正常）；收到 ASDU 21；汇总 `[OK] 通信正常`。
+- 数据是**活的**：P_LOAD 458.065→472.102→483.587、P_GRID 260.065→274.102→285.587、SOC 49.731→49.701→49.672，随时间变化 → device_side→RT_DB→ems_side→网关 全链在跑。
+- 点名齐全可读：MEAS.*（18 遥测/配置）/ STA.*（6 遥信）/ CFG.*（容量/PCS 限值/契约需量/SOC 上下限）全上送；CMD.P_BAT=200、P_UPPER=200、P_LOWER=-200 由调度算出并上送。
+- 状态全绿：BMS/PCS/METER_COMM_OK=1、PCS_FAULT=0、OFFLINE=0、DATA_VALID=1。
+- 一处无害：type=103 IOA 0「未在本工具解析」= 时钟同步确认帧（C_CS_NA_1），工具未解码，不影响数据。
+
+**结论**：在仿真模式下，该 SBC3562 已是一台**功能完整的 EMS 边缘节点**——SCADA 连 2404 可拿到 实时(自发)/周期/总召 三类数据，点名中文可读。上送值为仿真值；真实电池数据需接 RS485 真实设备（独立工作流）。
+
+
+---
 ## §93 全站体检：三类「报错这件事本身被弄丢」（2026-10-19）
 
 用户反馈「感觉整个程序还有很多错误」。这一节先量、再定性，不去猜。
@@ -11408,3 +11514,1038 @@ DEV-BMS-01、从站 7），和转发表只差一个点号，手工改错会把�
    字段，只在选了「有文件」后才该出现，现在靠 `display` 控制、占位仍在。
 3. 九步里没有「回到某一步看它到底缺什么」的跳转清单：缺项只在点「完成填报」
    时弹一次。
+
+---
+
+## §101 消防子系统补 6 个器件级点：实物爆炸图 → 点表 + 装配视图两层落地（2026-10-24）
+
+### 101.1 触发
+
+用户拿三张实物爆炸图（联安消防 / 电气设计狄老师 / 消防配置）问「跟 UI 里的
+装配视图是不是不一样」。核对后确认：UI 装配视图是「测点归属结构」的可视化
+（`15/assets/assembly.js`，4 部位 / 14 部件 / 78 测点），不是设备外形说明书；
+两者主链部件全对得上，缺口集中在**消防子系统的器件级**信息。
+
+盘出 6 个 A 档缺口点（有明确测点意义、现场常见），用户拍板「17/ + 前端 CSV
+两层都补」。
+
+### 101.2 补的 6 个点
+
+| 点名 | 语义 | zone | 类型 |
+|---|---|---|---|
+| `STA.FIRE.SOUNDER` | 声光报警器 | sta | digital |
+| `STA.FIRE.VENT` | 泄压窗状态 | sta | digital |
+| `STA.FIRE.FAN` | 防爆风机 | sta | digital |
+| `MEAS.FIRE.GAS_PPM` | 可燃气体浓度 | meas | analog（ppm，0..1000） |
+| `STA.FIRE.DISCHARGE_LAMP` | 放气指示灯（独立于释放信号） | sta | digital |
+| `CFG.FIRE.CYL_N` | 钢瓶分组/数量 | cfg | analog（1..64） |
+
+★ 语义坑：**放气灯 ≠ 释放信号**。`STA.FIRE.RELEASED`（已有）是「灭火剂已释放完成」
+的反馈，`STA.FIRE.DISCHARGE_LAMP` 是「已触发放气」的本地指示 —— 两者同源不同义。
+钢瓶数 `CFG.FIRE.CYL_N` 是现场配置（一次写入），设计上就是常量，不要求「在动」。
+
+### 101.3 改动清单（两层 + 测试 + 文档）
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| 17/ 运行时点表 | `17/data/mod_fire.json` | 消防 5 点 → **11 点**（追加 6 个，索引 111..121） |
+| 17/ 模拟器 | `17/src/aux_sim.h` | `auxpt` 补 6 个点名常量；`FireSimConfig` 加 `gas_ppm_on_alarm` / `cyl_count`；`publish_static` 发布钢瓶数；`step` 发布声光/泄压/风机/气体/放气灯（随火警态联动） |
+| 17/ 测试 | `17/tests/test_point_config.cpp` | T17 索引 111..127 → 111..133、整表 128 → **134**、17 点 → 23 点 |
+| 17/ 测试 | `17/tests/test_sim_aux.cpp` | T11 点计数 17 → 23；T12 补 5 个在动断言（声光/泄压/风机/气体/放气灯，钢瓶数除外） |
+| 前端装配视图 | `docs/规划/部件测点映射表.csv` | 消防主机下追加 6 行；mod_hvac/sec/switch 索引范围后移 6 位 |
+| 前端装配视图 | `15/assets/assembly.js` | 由 `gen_assembly.py` 重生成（84 测点，消防主机 11 点） |
+| 前端自检 | `15/tests/selftest.js` | J 段 78 → **84**（3 处） |
+| 文档 | `17/docs/README.md` | 点表规模 128 → 134、索引范围、`--mod` 点数 123 → 129 |
+
+### 101.4 索引后移的口径（为什么是 134）
+
+追加点只能落**末尾**（`DP_APPEND_BEGIN` 之后是追加区，中间插入会让后续索引整体漂移）。
+6 个消防点塞进 `mod_fire.json`（加载顺序的第一个选配模块）后：
+
+```
+内置 107 → append 107..110 → mod_fire 111..121（11 点，原 5）
+        → mod_hvac 122..128 → mod_sec 129..130 → mod_switch 131..133
+共 107 + 4 + 11 + 7 + 2 + 3 = 134 点
+```
+
+### 101.5 验证（实测，退出码为准）
+
+- `test_point_config.exe`：**PASS=202 FAIL=0**（T17 索引断言过，134 点验证）
+- `test_sim_aux.exe`：**PASS=56 FAIL=0**（T11 23 点、T12 在动断言过）
+- `gen_assembly.py --check`：assembly.js 与 CSV 一致（84 测点）
+- `15/tests/selftest.js`：**通过 602 / 失败 0**（J 段 84 测点逐行对齐）
+
+PASS 数不变（test_point_config 仍 202、test_sim_aux 仍 56）—— 本次改的是数字
+**断言值**（17→23、128→134），不增删断言条数，故 17/ 全量基线 819 不变。
+
+### 101.6 未做 / 待定
+
+1. **两个可选点没补**：药剂类型/余量、Pack 级消防抑制接头 —— 多走消防厂家私有协议，
+   多数现场不开放，等定了协议再进。
+2. **前端装配视图仍是「消防主机」一个部件**：6 个点并进消防主机的 points[]，
+   没把消防主机展开成「烟感/温感/钢瓶/放气灯」多个子部件。要展开得改
+   `gen_assembly.py` 的 BIND/AREAS 结构，是另一件事，本轮没动。
+3. **43 步全量未跑**（只跑了 17/ 两份 C++ 测试 + 15/ 自检）。本次只动 17/ 点表
+   与 15/ 前端数据，C++ 侧其余模块、14/ 后端不受影响；下次全量基线请以实测为准。
+
+## §102 消防子系统第二轮：消防 11→14 点 + 装配视图「消防主机」拆 5 子部件（2026-10-24）
+
+### 102.1 动机与范围（承接 §101）
+
+§101 已把消防从 5 点补到 11 点（总 134），但 §101.6 挂了两笔账：
+1. 前端装配视图仍是「消防主机」**一个**部件，6 个器件级点并进它的 points[]，没展开子部件；
+2. 43 步全量未跑（只跑了 17/ 两份 C++ 测试 + 15/ 自检）。
+
+用户拍板「ui 也得改啊」+「直接做」——**本轮只做 UI 这半边**（3 个新器件级点落地 + 消防主机展开子部件），
+**后端那半边不动**（接联安消防主机协议手册未到货，等文档对齐再排期，见 §102.7）。
+
+### 102.2 再补的 3 个点（消防 11→14）
+
+| 点名 | 语义 | zone | 类型 | 联动方式 |
+|---|---|---|---|---|
+| `STA.FIRE.MANUAL_ALARM` | 手动报警按钮 | sta | digital（默认 0） | 随 `manual_alarm_detected` 注入，**不**随火警态自动翻转（人按的，不是探测器触发的） |
+| `STA.FIRE.LOUVER` | 电动百叶（通风排烟联动） | sta | digital（默认 0） | 随 `active`（系统联动态）翻转 |
+| `STA.FIRE.AUTO_MANUAL` | 手自动转换（0 手动 / 1 自动） | sta | digital（默认 1） | 随配置 `auto_mode`，**不**随火警翻转（安全相关，模式量是独立管理量） |
+
+★ 语义坑（与 §101.2 同类）：`AUTO_MANUAL` 是**模式量**，不是火警联动量。若让它随 `alarm` 翻转，
+会误导运维以为「着火了模式自己切了」——其实模式是独立设定的。所以 `FireSim::step` 里它读 `cfg_.auto_mode`，
+不进 `const bool alarm` 那条链。
+
+### 102.3 改动清单（两层 + 测试 + 文档，纯前端拆分不动点表逻辑）
+
+| 层 | 文件 | 改动 |
+|---|---|---|
+| 17/ 运行时点表 | `17/data/mod_fire.json` | 消防 11 → **14 点**；3 个新点插在 `CFG.FIRE.CYL_N`（索引 121）**之后**，索引 111..124 |
+| 17/ 模拟器 | `17/src/aux_sim.h` | `auxpt` 补 3 个常量；`FireSimConfig` 加 `manual_alarm_detected` / `auto_mode`；`step` 发布 3 点（AUTO_MANUAL 随配置不随火警翻转） |
+| 17/ 测试 | `17/tests/test_point_config.cpp` | T17 整表 134 → **137**、选配 23 → **26** 点；索引断言（CYL_N 守 121，hvac 125..131，sec 132..133，switch 134..136） |
+| 17/ 测试 | `17/tests/test_sim_aux.cpp` | T11 计数 134 → **137**、26 点；T12 注入 `manual_alarm` 并补 2 个在动断言（MANUAL_ALARM / LOUVER；AUTO_MANUAL / CYL_N 静态点不列 req） |
+| 前端装配视图 | `docs/规划/部件测点映射表.csv` | 消防 11 → 14 行，拆为 5 子部件：消防主机（主机状态+手自动转换）/ 消防·探测（烟感+温感+气体）/ 消防·报警指示（声光+放气灯+手动报警按钮）/ 消防·灭火执行（喷洒+压力+钢瓶）/ 消防·通风排烟（泄压窗+防爆风机+电动百叶）；来源区间全改 `data/mod_fire.json（111..124）` |
+| 前端装配视图 | `15/scripts/gen_assembly.py` | BIND 把 `('消防主机', 'fire', ...)` 一条拆成 5 条子部件绑定（均 `(None, None, '', 1)`，不绑实时设备）；注释 14→18 部件、其余 9→13 |
+| 前端 | `15/assets/assembly.js` | 由 `gen_assembly.py` 重生：消防段 5 子部件、14 点，全表 **87 测点 / 18 部件** |
+| 前端自检 | `15/tests/selftest.js` | J 段 14 → **18** 部件、84 → **87** 测点（3 处断言） |
+| 文档 | `17/docs/README.md` | 选配模块 23 → **26** 点、全加载 134 → **137** 点、消防 11 → 14（111..124）、hvac 122..128 → 125..131、`--mod` 111..133 → 111..136 |
+
+### 102.4 索引纪律（为什么是 137，且 CYL_N 守 121）
+
+追加点只能落**末尾**。3 个新点塞进 `mod_fire.json`（加载顺序的第一个选配模块）的 `CYL_N` **之后**：
+
+```
+内置 107 → append 107..110 → mod_fire 111..124（14 点，原 11，CYL_N 守 121）
+        → mod_hvac 125..131 → mod_sec 132..133 → mod_switch 134..136
+共 107 + 4 + 14 + 7 + 2 + 3 = 137 点
+```
+
+★ 踩过的坑（已抓出）：第一版测试断言把 CYL_N 写成索引 124（误以为新点插在它**前面**会把它往后推）。
+实际新点插在 CYL_N **后面**，CYL_N 仍是 121。是测试断言写错，不是实现错 —— 重编重跑后
+`test_point_config` **PASS=202 FAIL=0**。这条反证值得记：索引分配定稿后，**测试断言的索引要与 JSON 实际位置逐条对**，不能凭「先加后加」推。
+
+### 102.5 前端「消防主机拆 5 子部件」的安全性论证（拆的是 CSV 子部件，不是数据结构）
+
+1. `selftest.js` 分组比对用**动态键** `部位||部件`，部件计数由 `ASSEMBLY.reduce` **现算**（见 §101 日志 J 段）：
+   拆子部件只是让 reduce 多几组，不破坏既有 14 组的断言。
+2. `pages.js` 一次接线图 `node('fire', ...)` / `edge bus→fire` 是**静态布局**，只认 id `'fire'`：
+   本轮保留 `id='fire'` 这个子部件（消防主机本体），其余 4 个是新增子部件 ⇒ 接线图不破。
+   （`grep` 确认全仓仅 `pages.js` 两处用 id `fire`，且均为布局常量。）
+3. `check_moving`（`point_sink.h:153-167`）**只遍历 req 列表**：未列入 req 的静态点
+   （CYL_N、AUTO_MANUAL）不会被判 frozen —— AUTO_MANUAL 放进 FireSim 但不列入 T12 req，
+   不会误判「该动却冻住」。
+
+### 102.6 验证（实测，退出码为准，本会话重跑）
+
+- `17/scripts/build_test.bat`：**7 个 exe 全过，PASS=819 FAIL=0 SKIPPED=0**
+  - `test_point_config.exe`：202/0（T17 索引断言过，**137 点**验证）
+  - `test_sim_aux.exe`：56/0（T11 **26 点**、T12 在动断言过）
+  - `test_scale_rtdb.exe`：202/0（无 SKIP，说明段建得出来）
+- `15/tests/selftest.js`：**通过 614 / 失败 0**
+  - 装配视图 **18 部件 / 87 测点**；消防 5 子部件（fire / fire_det / fire_sup / fire_alarm / fire_vent）逐组一致
+  - 「87 个测点逐行对齐 CSV」0 处不符
+- **17/ 全量基线 819 不变**：本轮改的是断言**期望值**（134→137、23→26、11→14），
+  未增删断言条数，故 `test_point_config` 仍 202、`test_sim_aux` 仍 56。
+
+### 102.7 未做 / 仍挂的账
+
+1. **后端那半边没动**（用户拍板本轮只做 UI）：接联安消防主机协议 + 真实 DI/DO/AI 通道，
+   硬前置 = 联安协议手册，待文档对齐后再排期。本轮只在 `17/` 点表配置层加了 3 个点的**定义**，
+   没接任何新通信链路，也没改 `13/`/`21/` 的采集。
+2. **§101.6 ②（前端消防主机未展开）本轮已闭合** —— 5 子部件落地，J 段 14→18 部件验证通过。
+3. **43 步全量未跑**（同 §101.6 ③）：只跑了 17/ build_test + 15/ selftest。
+   本轮只动 17/ 点表配置与 15/ 前端数据，C++ 侧其余模块、14/ 后端不受影响；
+   下次全量基线请以实测为准（当前基线口径见 §75 / §88 系列，本仓库 43 步 / 计数见 `scripts/baseline.py`）。
+
+## §103 装配视图改版：2×2 逻辑托盘 → 真实柜体排布（2026-10-25）
+
+### 103.1 触发与范围
+
+用户再拿那三张实物爆炸图（联安消防 / 电气设计狄老师 / 消防配置）要求「按图改爆炸图」。
+§101/§102 已把消防点表补到 14 点、拆成 5 子部件（**数据层**），但**渲染层**仍是 §60 的
+「①电池舱 ②PCS舱 ③辅助舱 ④站级」2×2 逻辑托盘 —— 那只是「测点归属结构」的可视化，
+不是三张图要的**真实柜体排布**。
+
+本轮**只改渲染层**（`15/assets/ui.js` 的 `assemblyView`），数据层 `assembly.js` 不动。
+
+### 103.2 为什么没法照图硬画
+
+当前模型**不支持读图**，三张图的精确物理坐标拿不到；工程里也没有厂家机械图
+（`docs/规划/柜体装配视图.md` §5.3 早已诚实记录「部件几何位置本文档没有定义」）。
+故按**工商业储能一体柜的行业通用形态**落位，全部假设集中在 `assemblyView` 一个函数里，
+要调某器件位置改 `px/py` 一处即可。
+
+### 103.3 新排布
+
+| 分区 | 部件 | 依据 |
+|---|---|---|
+| 设备层（柜顶·壁挂） | 消防主机 / 探测 / 灭火执行 / 报警指示 / 通风排烟 + 空调液冷 / 门禁安防 / 配电开关 | 图一·图三消防器件 + 图二空调/环控 |
+| 柜体·电池舱（左） | 电池簇 / 电芯 / BMS主控 / 直流接触器 / 绝缘监测 | 图二磷酸铁锂电池柜 |
+| 柜体·电气舱（右） | PCS变流器 / PCS指令 + 汇流柜·控制柜（结构件） | 图二 PCS / 控制柜 / 汇流柜（对照表 C 档：结构件不立点） |
+| 站级（柜外） | 关口电表 / 变压器 / 光伏逆变器 | 图二站内一次 |
+
+### 103.4 实现（纯前端，不动数据层）
+
+| 文件 | 改动 |
+|---|---|
+| `15/assets/ui.js` | 重写 `assemblyView`：拆出 `asmCube()` 画等轴测立方体（名字/状态标在立方体下方，长名放得下）；分区标题「设备层/储能柜体/站级」；正视角柜体框 + 电池/电气左右分舱；汇流柜/控制柜虚线结构件；`ASM_H` 560→760 |
+| `15/assets/pages.js` | 副标题「等轴测展开」→「柜体物理排布」；§102 遗留过时注释 14→18 部件、78→87 测点、9→13 个无实时源 |
+
+★ 安全边界：`pages.js` 一次接线图 `node('fire', ...)` 认 id `'fire'`，本轮只改装配视图、
+不动 `ASSEMBLY` 结构，`fire` 子部件仍在 ⇒ 接线图不破（同 §102.5 论证）。
+
+### 103.5 验证（实测，退出码为准）
+
+- `15/tests/selftest.js`：**通过 614 / 失败 0**（含 [L] 语法守卫 ui.js/pages.js 可解析、
+  [E] 16 个 CSS 变量全有定义、[J] 数据层 18 部件/87 测点未动）。
+- 运行时冒烟（临时脚本，已删）：`assemblyView` 用真实 `ASSEMBLY` 跑通，SVG 13384 字节、
+  18 个 `data-pid`、3 个分区标题齐全。
+
+### 103.6 未做 / 待用户核对
+
+1. **精确物理坐标待定**：排布是行业通用默认，非三张图的逐器件实测坐标。用户拿到
+   厂家机械图或能文字描述三张图后，改 `assemblyView` 里对应 `px/py` 即可。
+2. **未跑 43 步全量**：本轮只动 15/ 前端渲染，C++ 侧与 14/ 后端不受影响（同 §102.7 ③）。
+
+## §104 装配视图再升级：统一立方体 → 真 3D 等轴测 + 部件差异化造型（2026-10-25）
+
+### 104.1 触发与范围
+
+用户在前一轮（§103 物理排布）基础上追问：「能不能做成 3D 的，并且各个部件的形态都要跟此
+部件相配，而不是所有的都长一个样」。即：在 §103 的柜体物理排布之上，再叠加 (a) 更立体的
+等轴测观感、(b) 按物理功能区分的差异化轮廓。
+
+**约束（硬）**：纯 SVG 手绘，不引图表库（受 selftest [E] 段 `不引图表库` 约束、仅 CDN 白名单），
+故「3D」= 多面着色等轴测 + 差异化轮廓，不是 WebGL/Three.js 真三维引擎。
+
+**本轮仍只改渲染层**（`15/assets/ui.js` 的 `assemblyView` 及其下方新增的等轴测基元与造型函数），
+数据层 `assembly.js`（4 部位 / 18 部件 / 87 测点）一字未动。
+
+### 104.2 实现结构
+
+| 层 | 内容 |
+|---|---|
+| 等轴测基元 | `asmBox()`（三可见面着色：顶×1.0 / 左前×0.72 / 右前×0.52，光来自左上前）、`asmCyl()`（等轴椭圆顶+前弧曲面，h 可负表向上）、`facePt()/faceRect()`（在面上取点画屏/百叶/表盘）、`_poly/_ell/_line` |
+| 颜色语义 | `asmKind()` 沿用 §103 三色：live=绿(`--c-bat`) / cfg=灰(`--text-3`,整体降透明度) / alarm=红(`--bad`)，绝不把无源部件涂成"在线" |
+| 14 种造型 | `shpRack/shpModule/shpPanel/shpInverter/shpRelay/shpCylinder/shpDetector/shpBeacon/shpLouver/shpAc/shpDoor/shpBreaker/shpMeter/shpXfmr`，由 `PART_SHAPE`（`id→函数`，18 部件全覆盖，无匹配回落 `shpPanel`）经 `asmPart()` 分发 |
+| 装配骨架 | `assemblyView()` 仅做分区布局 + 调用 `asmPart` + 结构件虚线框（汇流柜/控制柜），几何全在造型函数内 |
+
+造型↔部件映射（差异化证据）：
+
+| 部件 id | 造型 | 物理特征 |
+|---|---|---|
+| cluster | 机架 | 堆叠模组分层线 + 顶状态灯 |
+| cell | 模组 | 矮模组 + 双极柱 |
+| insul/bms/cmdp/fire | 控制箱 | 屏 + 双指示灯 |
+| conv/pv | 变流器 | 右前散热片 + 左前风扇 |
+| contactor | 接触器 | 顶双端子柱 |
+| fire_sup | 钢瓶 | 圆柱 + 喷头（后排示意分组） |
+| fire_det | 探测器 | 扁平吸顶盘 + 传感点 |
+| fire_alarm | 报警 | 箱体 + 旋转警示灯 |
+| fire_vent | 通风 | 百叶横条 |
+| hvac | 空调 | 送风格栅（十字辐） |
+| sec | 门禁 | 薄门板 + 读卡器 |
+| sw | 配电 | 断路器 + 操作柄 + 母排 |
+| meter | 电表 | 表盘 + 指针 |
+| tr | 变压器 | 油箱 + 双套管 + 散热片 |
+
+### 104.3 验证
+
+- `15/tests/selftest.js`：**通过 614 / 失败 0**（[L] 语法守卫通过、[E] 16 个 CSS 变量全有定义、
+  [J] 数据层 18 部件/87 测点未动；未引入任何新 CSS 变量）。
+- 运行时冒烟（临时脚本，已删）：`assemblyView` 用真实 `ASSEMBLY` 跑通，SVG 23249 字节、
+  18 个 `data-pid`、23 `<ellipse>` + 37 `<path>` + 37 `<line>`（造型未退化），无 `undefined`/`NaN`，
+  live(绿,含示例值) 与 cfg(灰,"无实时源") 两类均正确渲染。
+- 预览件：`output/assembly_3d_preview.html`（内联真实 SVG + 前端浅色主题变量），可独立打开核对造型。
+
+### 104.4 未做 / 待用户核对
+
+1. **精确物理坐标仍待定**：同 §103.6①，排布是行业通用默认；造型本身（尺寸/比例）也按
+   通用形态，非三张图逐器件实测。拿到机械图/文字描述后调 `assemblyView` 内 `px/py` 与各
+   `shp*` 函数的 `w/d/h` 即可。
+2. **未跑 43 步全量**：同 §103.6②。
+
+### 104.5 重叠修复：接触器端子扎入电池簇数值（2026-10-25 续）
+
+**现象**（用户截图）：电池簇数值文字「23.8 %」正下方出现两个小圆点，与数据标签视觉重叠。
+
+**根因（几何定位，非猜测）**：bat 区部件顺序 `[cluster, cell, insul, contactor, bms]`，布局 `col=j%3, row=floor(j/3)`，行距 108。
+`cluster`(j=0)→row0/col0→py=365；`contactor`(j=3)→row1/col0→py=365+108=**473**，正下方。
+`shpRack` 把数值画在 `ly+27`：cluster `ly=365+40×0.55+52=439` → 数值基线 **y=466**。
+旧 `shpRelay` 用 `asmCyl(..., P0[1]=473, 3, **-8**, ...)` 把两枚端子**向上伸 8px** → 顶端到 **y=465**，
+正好压在 cluster 数值（466）上。两个小圆点即这两枚端子顶。全图**仅** `shpRelay` 用了负向 h（向上），
+其余造型均无上伸，故它是唯一肇事者。
+
+**修法**（两处，`15/assets/ui.js`）：
+1. `shpRelay` 端子由「向上伸 8px 的圆柱」改为「顶面扁平椭圆」：`_ell(s, cx±6, py + d*0.55*0.5, 3, 1.3, ...)`，
+   落在盒顶，不再上伸（cy≈**489**，高于 cluster 数值 466，间距 23.3px）。
+2. bat 区行距 `108 → 116`，让 row1 整体下移、与 row0 标签再留余量（接触器数值基线约 550，仍在柜体区 580 内）。
+
+**验证**：
+- 几何校验（渲染真实 `ASSEMBLY`）：接触器端子椭圆 `cy=489.3` ＞ 电池簇数值 `y=466`，间距 **23.3px > 0**，重叠消除。
+- `15/tests/selftest.js`：**通过 614 / 失败 0**（[L] 语法、[E] CSS、[J] 数据层均未破）。
+- 预览件 `output/assembly_3d_preview.html` 已重建，可见接触器端子贴顶、与上行簇数值分离。
+
+---
+
+## §105 平台层 14/15 首次部署 SBC3562 + Python 3.8 兼容修复（2026-10-29）
+
+触发：用户五点需求（①仿真系统+网站 ②UI 放工控机 ③指示灯映射 ④完善点清单 ⑤RTLinux 分层）。
+本节只记录**代码改动与设备部署事实**；③⑤的方案文档在 `docs/规划/` 两份（《实时操作系统与工控机部署方案》《工控机指示灯映射方案》，均含"实测修正"节）。
+
+### 105.1 代码改动：`14/src/api.py` 一处 Python 3.8 兼容修复
+
+- **现象**：设备（Ubuntu 20.04 / Python 3.8.10）上 `python3 14/src/server.py` 启动即崩：
+  `File "14/src/api.py", line 2398 ... Route = tuple[str, ...]` → `TypeError: 'type' object is not subscriptable`。
+- **根因**：`Route = tuple[str, re.Pattern, Callable, Optional[str]]` 是**模块级运行时类型别名**（真实赋值），
+  **不在 `from __future__ import annotations` 的保护范围**（该 future 只惰性化注解，不管真实赋值）。
+  `tuple[...]` 下标是 Python 3.9 语法，3.8 直接炸。此前排查 3.8 兼容时只搜了 `list[`/`dict[`，漏了 `tuple[`。
+- **修法**（两处，向后兼容 3.8，3.9+ 无行为变化）：
+  `from typing import Any, Callable, Optional` → 补 `Tuple`；
+  `Route = tuple[...]` → `Route = Tuple[str, re.Pattern, Callable, Optional[str]]`。
+- **验证**：设备 `python3 -m py_compile 14/src/*.py` 全过 → server 启动横幅完整、数据库建表、
+  `/api/health`=200、`/api/login`(admin)=200 带 token。本地（3.13）`Tuple` 与 `tuple` 语义等价，零行为变化。
+
+### 105.2 部署事实：14/15 平台层上板（补 §100 未覆盖的一半）
+
+§100（2026-10-22）只部署了**运行时**（rtdb_initializer / device_side / ems_side / iec104_gateway 四进程，
+systemd `ems_site`，IEC104 监听 2404），**没有 14/ 平台层与 15/ 前端**。本次补上"让运行人员看得见"的另一半：
+
+| 项 | 值 |
+|---|---|
+| 部署路径 | `/opt/ems/` 下 `14/`（schema.sql + src/14 py）+ `15/`（index.html + assets/6）|
+| 目录约束 | 14 与 15 **平级**（`server.py` 里 `PROJECT_ROOT = dirname(MODULE_ROOT)`，静态默认 `../15`）|
+| 托管 | systemd `ems-platform.service`（`Restart=always` + `enable`，`--host 0.0.0.0 --port 8765`）|
+| 验证 | 板上与**笔记本浏览器**均 `http://172.20.10.3:8765` → health 200 / 首页 200 / 登录 200 |
+| 进程 | `ems_site`（运行时）与 `ems-platform`（网站）两单元并存、互不冲突；2404 与 8765 双监听 |
+
+### 105.3 事实纠正：设备内核是 PREEMPT_VOLUNTARY，不是 PREEMPT_RT
+
+§100 标题写"内核 5.10.209-rt89 **PREEMPT_RT**"。实测 `/proc/config.gz`（2026-10-29 两次复核）：
+
+```
+CONFIG_PREEMPT_VOLUNTARY=y      ← 实际跑的通用档
+# CONFIG_PREEMPT_RT is not set  ← RT 补丁在源码树（-rt89），但配置没开
+```
+
+**结论**：§100 的"PREEMPT_RT"是被 `-rt89` 版本串误导的误记（补丁在源码 ≠ 配置启用）。
+cyclictest 实测 `Min 6 / Avg 8 / Max 53 µs`（FIFO 98、~5000 周期）——对 10 Hz 节拍余量近 2000 倍，
+**当前 VOLUNTARY 档也够 EMS 用**；开 RT 需创龙 BSP 源码改 `CONFIG_PREEMPT_RT=y` 重编（板 1GB RAM 编不动内核）。
+
+### 105.4 遗留（下一轮）
+
+1. **14/ 库为空**（`"scenarios":[]`、`device:0`）：网站能开能登录，但看不到数据。
+   设备上 `ems_site` 的仿真数据走 RT_DB 共享内存 ↔ `ems_side`，**不经 14/ SQLite**；
+   需接实时通道（`main_field --record` + `importer --live` 或 RT_DB→库桥接）才能见真值 —— 任务 2 核心。
+2. 指示灯代码落地（`19/` 加 `panel_led.h`，led1=告警/led2=数据通道/sys-led=心跳）—— 任务 6。
+3. 开 `CONFIG_PREEMPT_RT` 重编内核 —— 待创龙 BSP 源码，任务 7。
+
+---
+
+## §106 指示灯驱动落地 + 仿真数据进网站（2026-10-29）
+
+承接 §105 的两条遗留，本节把「第 3 点指示灯」从文档推进到**部署实测**，并把「第 1 点仿真+网站」补上数据。
+
+### 106.1 仿真数据进网站（§105.4① 收口）
+
+- 本地 `10/build` 三场景产物（`summary.json` / `timeseries.csv` / `alarms.csv` × normal/fault/stress，
+  9 文件）SFTP 上传设备 `/opt/ems/10/build/`，`python3 14/src/importer.py /opt/ems/10/build` 导入。
+- 结果：6 台设备 / 9 策略 / 3 场景 / `step_record` **25920 行** / `control_command` 25920 /
+  `alarm` **39 条**（normal 7 + fault 19 + stress 13）/ 净收益 574.07·574.06·695.66 元 /
+  不变量 normal·fault=True、stress=False（压力工况预期）。
+- 验证（带 token + `?scenario=normal`）：`/api/overview`=200（grid=400kW、soc=23.8%）/
+  `/api/series`=200（3 曲线）/ `/api/steps`=200（total=8640）/ `/api/devices`=200 / `/api/alarms/summary`=200。
+- 关键机制（非 bug）：`api.py:87 resolve_scenario` —— 不带 `?scenario=` 时默认走 `engine.default_scenario`
+  （运行模式=live，无数据 → 404），前端显式带 scenario。验证接口必须带 `?scenario=normal`。
+
+### 106.2 指示灯驱动 `19/src/panel_led.py`（§105.4② 收口，Python 非 .h）
+
+> 原计划写 `panel_led.h`（C++），落地时改 **Python**：`19/` 守护器 `ems_supervisor.py` 本就是
+> Python 标准库（零第三方依赖的约定），且指示灯要同时看「运行时 + 平台层」两侧
+> （systemd + SQLite + `/sys/class/leds`），Python 标准库零编译、部署即用。判断修正，记录在案。
+
+**三灯语义**（判据 `docs/规划/工控机指示灯映射方案-2026-10-29.md` 实测修正节）：
+
+| LED | 绑定 | 灭 | 常亮 | 闪 |
+|---|---|---|---|---|
+| led1（gpio-6） | 告警（14/ 库 alarm 表 live 场景） | 无告警 | 有 active 告警 | FAULT/EMERGENCY 快闪 |
+| led2（gpio-110） | 数据通道（systemd `ems_site`+`ems-platform`） | 全挂 | 全健康 | 部分异常慢闪 |
+| sys-led（gpio-5） | **不接管**（内核心跳 = 系统存活的底线证据） | — | — | — |
+
+**关键决策**：led1 **只查 `scenario_id='live'`**。首版查全表，结果把离线导入的 39 条历史告警快照
+（全 `active`、含 fault 场景 FAULT 级）当成了"当前告警" → 灯永远快闪。面板灯是「现场当前状态」指示，
+反映**实时**告警，不是离线回放档案。接上运行时告警通道（任务 C3）后 SET/CLEAR 写 live 场景，本函数不改。
+
+**部署**：独立 systemd `ems-led.service`（`Restart=always` + `enable`），与 `ems_site`/`ems-platform` 平级互不干扰。
+
+**端到端实测**（设备上，非模拟）：
+
+```
+led1 基线 = 0                                    # 无告警，灭
+注入 WARNING 告警到 live 场景 → INSERTED
+注入后 led1 = 255                                # 告警触发，常亮
+删除告警 → DELETED
+删除后 led1 = 0                                  # 恢复，灭
+```
+
+led2 恒 255（两服务 active）。判定周期 2s、闪烁 tick 0.25s（慢闪 1Hz / 快闪 5Hz）。
+
+### 106.3 遗留
+
+1. `panel_led.py` 的 `decide`/`_on_for`/`alarm_state` 是纯函数，未挂进 19/ 的 `build_all` 步号单测
+   （靠设备端到端实测兜底）。要补单元测试需扩 19/ 的 Python 测试并计基线 —— 归入任务 G 类。
+2. 实时数据通道（设备上 `ems_site` 正在跑的仿真 → 14/ 库）仍未接：当前网站看的是离线导入的
+   三场景；`realtime_data` 表仍 0。接法 `main_field --record` + `importer --live`（需 aarch64 编 main_field）或 RT_DB→库桥接。
+
+### 106.4 指示灯物理验收失败的排查结论（2026-10-29 夜）
+
+用户物理验收：注入告警后 led1 无变化、sys-led 不闪，常亮的只有 **led2 + PWR**。追查证据链如下——
+
+**软件链已证明 100% 通到 GPIO 引脚**（不是软件问题）：
+
+| 层 | 证据 |
+|---|---|
+| 设备树 | `/proc/device-tree/leds/`：led1=gpio0-6、led2=gpio3-14、sys_led=gpio0-5，default-state=off |
+| pinmux | `pinctrl-rockchip-pinctrl/pinmux-pins`：pin5/6/110 全是 `function gpio-leds`，复用无冲突 |
+| GPIO 电平 | 停 ems-led 手动写：brightness 0→`out lo`、255→`out hi`，三引脚一致切换（`/sys/kernel/debug/gpio`）|
+| 物理 | gpio3-14(led2) 写 hi → **LED2 灯亮** ✅ —— 证明「软件→引脚→灯」整链真实有效 |
+
+**定性**：gpio0-5(SYS)、gpio0-6(LED1) 电平正常输出 hi，但对应面板灯不亮；且 active-low 反接假设也不成立
+（写 lo 同样不亮）。故这两个 GPIO **未接到用户看到的面板 SYS/LED1 灯**（或灯硬件缺供电/损坏）——
+这是**底板布线 vs 核心板 dts 的硬件对应问题**，软件侧已到头，需创龙底板原理图/技术支持确认。
+
+> ★ **上述定性已被用户物理实测推翻（2026-10-29 夜）**：用户直接写 `brightness` 实测——
+> LED2 可控、**LED1 会亮**、**SYS 一直闪（heartbeat 正常）** → **三盏灯硬件全是好的**。
+> 我先前「gpio0-5/0-6 没接灯」是错误判断。
+>
+> **最终结论（告警链路验证通过）**：三盏灯硬件全好 + panel_led 告警检测链路正常。实测：
+> 注入 live 告警 → 3 秒内 `led1_brightness` 自动 0→**255**（点亮）→ 删除 → 3 秒内自动 **0**（熄灭）。
+> 第一次（21:50）led1 没亮是**软件链路的临时问题**（SQL 终端转义失败 / 未等 2s 判定周期），非硬件。
+> 教训不变但更进一层：不仅 `brightness` 值是夹具，「GPIO 电平 out hi」也是夹具——
+> **只有用户的物理灯才是真相源**，而中间任何一层推断都可能被更上游的事实推翻。
+
+**教训（SOUL.md 纪律应验）**：§106.2 的"端到端实测"只验证了 `brightness` 文件值与 GPIO 电平，
+**没验证物理灯**——那是"夹具级"验证，物理灯才是真相。用户物理验收戳穿了它。
+
+**厂商线索**：创龙 SBC-TL3562 规格书（官方 PDF）LED 一栏 = 电源灯 + 系统运行状态/用户可编程灯 +
+2×用户可编程灯 + SSD 灯 + 4G/5G 灯（对应面板丝印 PWR/SYS/LED2/LED1/SSD/4G5G）。
+创龙标准 dts 用户灯名 `user-led0~3`，本机是自定义 `led1/led2/sys-led`。需底板原理图确认 LED1/SYS 实际引脚。
+技术邮箱 support@tronlong.com / 热线 020-3893-9734。
+
+### 107.10 G5 分支卫生调研结论（2026-10-30，**尚未处置，需 A7 拍板**）
+
+清单 G5 把 `p3-dual-adapter-0915` 的归宿写成「合或弃」二选一。实测下来**两个都不该现在做**：
+
+| 事实 | 证据（实测，非推断） |
+|---|---|
+| 分支仍在远端 | `git ls-remote`：`5016cce622db…` |
+| 它是 main 的**祖先**，无独有提交 | `rev-list --left-right --count main...5016cce` = **`26  0`** |
+| 分支上是**自研协议栈** | `P3/src/iec104_codec.h`(599 行) / `modbus_codec.h` / `tcp_transport.h` / `iec104_device_io.h` |
+| 主线已**主动改走 lib60870** | main 的 `P3/src/` 只有 `iec104_server.h` 等 10 个文件，**不含** `iec104_codec.h`；两版 `P3/` 差异 34 行 diffstat，近乎两套实现 |
+| 分支最后提交 | `5016cce`，2026-09-15（挂 45 天） |
+
+**因此**：
+- **「合」是空操作** —— 分支没有 main 缺的提交，merge 无内容。
+- **「弃」有前置依赖** —— 这分支上的自研 104 正是 `docs/规划/GPL-3.0-授权决策说明.md` §4
+  **路径 C（换自研实现避开 GPL）的唯一现成素材**（原话："这条路走通过一次"）。
+  A7 尚未拍板，**现在删 = 在法务决定前销毁路径 C 的素材**（远端能找回，但那是把活路寄托在"远端没被清理"上）。
+
+**当前处置**：**既不删也不合，标为「A7 路径 C 的待定资产」**，等 §107.7 的法务结论。
+- 若法务选 **C** → 分支是起点，省掉重攒协议栈验证的成本；
+- 若法务选 **A（买商业授权）/ E（整体开源）** → 分支无用，再删不迟。
+- 验证判据不变：决策落 CHANGES + 处置后主干基线不变（本次未动分支，基线已实测 17852）。
+
+---
+
+## §107 安全合规 A 类完善点落地（A1/A2/A3/A4/A5/A6/A8/A9，2026-10-30）
+
+触发：用户按 `docs/完善点任务清单-2026-10-25.md` 推进，先做 **P0 安全合规（A 类）**——上现场硬门槛。
+本节是 A 类里**纯代码可做**的 8 项（A7 法务项除外，仍挂账，见 §107.7）。
+
+> 全部改动**兼容 Python 3.8**（设备 Ubuntu 20.04 / 3.8.10，见 §105）：新代码未引入
+> `tuple[...]`/`list[...]`/`dict[...]` 等 3.9+ 运行时语法；类型注解都在
+> `from __future__ import annotations` 保护范围内。
+
+### 107.1 A1 改口令入口（`set_password` 死代码 → 真入口）
+
+- **现状**（清单 A1）：`14/src/auth.py` 的 `set_password()` 无端点、无 UI、无脚本，
+  而 `14/docs/README.md §5` 要求「现场部署前必须改三个默认口令」——**做不到**（只能手工算 PBKDF2）。
+- **改**：
+  - `api.py` 加两个端点：`POST /api/me/password`（自己改自己，验旧口令，改后旧 token 全失效）、
+    `PUT /api/users/{id}/password`（管理员重置他人，可强制下次改密）。
+  - `scripts/set_password.py` CLI（交互式 getpass，与后端同一条强度规则）。
+  - `auth.set_password()` 改为：弱口令抛 `ValueError`、改完清 `must_change`、记 `password_changed_at`、
+    **作废该用户所有已签发 token**（口令一改旧会话立即失效）。
+- **验证**：selftest [E2]/[F] 段补断言——改完 admin123 失效、新口令生效、旧 token 失效、
+  审计留 `change_password`/`user_reset_password`。
+
+### 107.2 A2 登录失败锁定
+
+- **现状**：`h_login` 失败只写一条审计，不限次数、不锁定、不延迟，可离线字典爆破。
+- **改**：`auth.py` 加 `LOGIN_MAX_FAILURES=5` / `LOGIN_LOCK_MINUTES=5`；
+  `app_user` 加 `failed_attempts` / `locked_until` 两列（`emsdb.MIGRATIONS` 幂等补）。
+  连续错 5 次 → 锁 5 分钟（`423`），锁定期内口令正确也拒；登录成功清零计数 + 解除锁定。
+- **验证**：selftest [E2] 连错 4 次不锁、第 5 次 `423`、锁定期内正确口令也 `423`、
+  解锁定后正确登录清零计数。审计留 `login_failed` / `login_locked`。
+
+### 107.3 A3 口令策略
+
+- **现状**：`auth.py` 只校验 `len >= 6`，无复杂度、无首次登录强制改。
+- **改**：`auth.password_strength_ok()` —— ≥8 位 + 大写/小写/数字/特殊四类至少三类。
+  `create_user` 默认强校验；`ensure_default_users` 建默认账号时**弱初始口令 + `must_change=1`**
+  （首次登录强制改密的天然载体）。`app_user` 加 `must_change` / `password_changed_at` 列。
+  `h_login` 返回 `must_change` 标记。
+- **验证**：selftest [E2] —— `abc`/`admin123` 被拒、`A1b2C3d!` 通过；弱口令被拒后不改库。
+
+### 107.4 A4 通信加密 TLS
+
+- **现状**：`server.py` 裸 `ThreadingHTTPServer`，口令/token 明文；16/ 有 SChannel 客户端但服务端未启 TLS。
+- **改**：`server.py` 加 `enable_tls(srv, cert, key)`（`ssl.PROTOCOL_TLS_SERVER` + `wrap_socket`），
+  `--cert`/`--key` 成对启用 HTTPS，横幅标注「TLS 已启用 / 明文 http 已拒绝」；**不做 http 两可回退**
+  （留明文回退等于没做 TLS）。测试自签证书预置 `14/tests/certs/`（仅测试用，明文标注）。
+- **验证**：selftest [L] 段补 TLS 端到端——HTTPS 握手成功回 200、明文 http 请求被 TLS 层拒绝。
+
+### 107.5 A5 审计日志防篡改（哈希链）
+
+- **现状**：`audit_log` 可被任何拿到库文件的人改，无轮转/归档。
+- **改**：`audit_log` 加 `chain_hash` 列；`auth.audit()` 写链式摘要
+  `sha256(prev_hash || ts || username || action || target || detail)`；
+  `auth.verify_audit_chain()` 逐条重算校验；`GET /api/audit/verify`（admin）返回 intact/断链 id。
+  老库迁移前记录 `chain_hash=NULL`（「无链」不参与校验，不是「断链」）。
+- **验证**：selftest [E2]/[F] —— 未篡改 intact=True、手工 UPDATE 后 verify 检出断链、还原后恢复。
+
+### 107.6 A6 备份 / live 裁剪 / 审计归档（`scripts/backup.py`）
+
+- **现状**：只有 CSV 导出，无保留策略；库 38 MB、live CSV 一直长（260 万行/年）。
+- **改**：`scripts/backup.py` 三子命令——`backup`（sqlite3 在线 backup + 全表 COUNT 对账）、
+  `prune-live --days N --dry-run`（裁 N 天前 live CSV，**保护当天活动文件**，解析不了的保守保留）、
+  `audit`（导出审计 CSV 留存）。
+- **验证**：selftest [M3] 测 `_parse_live_ts` 解析 + 当天活动文件保护；脚本端到端已手工跑通
+  （backup 11.5 MB 对账一致、prune-live dry-run 正确识别 7 个旧文件）。
+
+### 107.7 A7 GPL-3.0 授权（法务，**仍挂账**）
+
+- `docs/规划/GPL-3.0-授权决策说明.md`（2026-10-16）已备，五条路径 + 三问法务。
+- **本项不是代码能验证的项**：验收物是「商务/法务签字的决策记录」，当前**未拍板**。
+- 在授权未定前不再加深对 lib60870 C API 的依赖（依赖越浅，四条路成本都越低）。
+
+### 107.8 A8 token 走 Bearer + A9 静态排除 tests
+
+- **A8**：`15/assets/api.js` 去掉 `?token=` 查询串（CWE-598，进历史/代理日志/Referer），
+  统一 `Authorization: Bearer` 头；CSV 下载改 `fetch + Blob`（`API.downloadFile` + `pages.js downloadFile`）。
+  `15/tests/selftest.js` 补断言「不再有 `searchParams.set('token')` + 请求头带 Bearer」。
+- **A9**：`server.py` 静态服务生产态排除 `tests/` 目录（e2e 探针页能读写 token，登录 CSRF 跳板），
+  `--allow-tests` 显式放行（开关打横幅）。selftest [M2] 段补断言：`GET /tests/xxx` 404、`--allow-tests` 后 200。
+
+### 107.9 基线收口
+
+- 后端 `14/tests/selftest.py`：**1113 → 1135**（+22），FAIL=0，SKIP=0。
+- 前端 `15/tests/selftest.js`：**615 → 616**（+1，A8 Bearer 断言），失败 0。
+### 107.9 G1 基线收口 + 一个「本地绿、现场崩」缺陷（2026-10-30 全量实跑）
+
+按清单 G1 跑了两轮 43 步全量（`python scripts/run_build_all.py`），把 README 里
+积压的"最后一次实测"数字换成本轮实测值。**第一轮 BUILD_RC=1，抓到一个真缺陷。**
+
+#### ① G3 先修：`run_build_all.py` 不再硬编码个人路径
+
+原脚本把 `EMS_NODE` 钉成 `C:/Users/31857/.../node.exe`，换台机器必 assert 失败
+（记忆里一直靠"临时包装脚本"绕）。改为**环境探测**：`EMS_NODE` 环境变量 → managed node →
+PATH 里的 node；都找不到才报错，且报错说清"该怎么办"。本轮全量就是直接用它跑的。
+
+#### ② 缺陷：迁移列的索引不能写在 `schema.sql` 里（本地 selftest 永远测不到）
+
+- **现象**：第一轮全量 `14/ 导入失败` —— `sqlite3.OperationalError: no such column: chain_hash`，
+  炸点 `emsdb.py:133 conn.executescript(f.read())`。
+- **根因**：上一轮给 `audit_log` 加 `chain_hash` 列时，我顺手把配套索引
+  `CREATE INDEX idx_audit_chain ON audit_log(chain_hash)` 写进了 `schema.sql`。
+  两条执行路径因此分叉：
+  - **新库**（selftest 的 tmpdir）：`CREATE TABLE IF NOT EXISTS` 建表带上这列 → 索引能建 ✅
+  - **老库**（本机 `14/data/ems.db`，**设备现场就是这种**）：建表被 `IF NOT EXISTS`
+    跳过 → 列还没补 → 建索引立刻报 `no such column` → **整份 schema 脚本炸掉**，
+    连后面的 `migrate()` 都没机会执行（顺序是 executescript → migrate）。
+- **为什么 selftest 全绿却炸**：selftest 用临时新库，**这条路径它一条都覆盖不到**。
+  又一次应验「跨内存边界 + 夹具注入 = 测试盲区」这条纪律 —— 跑全量才抓得到。
+- **修**：索引从 `schema.sql` 移到 `emsdb.migrate()`，补完列之后再建（幂等）；
+  schema.sql 留注释说明"为什么这里不许建"。
+- **守卫**（selftest [A] 段 +3 条）：
+  ① `schema.sql` 里不许出现 `idx_audit_chain`；② `audit_log` 确实有 `chain_hash` 列；
+  ③ 对**已存在的库**重复 `init_db` 不抛（老库迁移路径的复现用例）。
+
+#### ③ 实测基线（本轮，43 步 / `counted=24` / consistent=true）
+
+本机实测为**缺 pymodbus 口径**（步 33 `13/` = **756**，非齐备的 834）——
+已确认本机无 `13/.venv`、两种 Python 都没装 pymodbus。
+⚠️ README 原先写"本机 pymodbus 齐备"，**该描述已失效，本轮一并纠正**。
+
+**第二轮重跑 `BUILD_RC=0`**（10m25s），此时才是最终实测值：
+
+| 项 | 值 |
+|---|---|
+| `{"steps": 43, "denom": 43, "counted": 24, "total": …, "consistent": true}` | **17852** |
+| 步 34 `14/` | **1138**（含本轮 +3 守卫） |
+| 步 35 `15/` | **616** |
+| 步 33 `13/` | **756**（缺 pymodbus 口径） |
+| 四口径 | 齐备 **17930** / 缺 pymodbus **17852** / 缺 Node **17324** / 两者都缺 **17246** |
+
+（第一轮 `BUILD_RC=1` 时合计为 17849 —— 那轮 `14/` 导入失败了、数为残缺值，**不作准**。
+上面四口径按 `-78 / -528 / -606` 推算，与 README 既有口径换算规则一致。）
+
+（G1 已收口：第二轮 `BUILD_RC=0`，数字即上表。此前的"尚未重跑"提醒已作废。）
+
+---
+
+## §108 控闭环**跨进程**实测：指令真的落到设备了吗（C1，2026-10-30）
+
+### 缺口
+
+§63 只实测了「录」—— `--record` 能把设备数据采回来、进平台可见。
+但反方向那条链：
+
+```
+平台/07/ 决策 → write_command → Modbus FC16 写 → 从站寄存器 → 设备动作
+```
+
+**此前没有任何实测记录**。界面下发指令走 `api.py` 的 `h_command_send`，
+返回 `accepted=False, executor="none"`，只记审计不执行 —— 也就是说
+「平台上点一下，设备动没动」这件事，全仓库没人能回答。
+
+### 先核实：缺口到底在哪一段
+
+别重复造轮子。查 `13/tests/test_modbus_device_io.cpp` 的 T24：
+
+```cpp
+EXPECT(f.io->write_command(cmd));      // 下发
+for (...) hr[i] = f.slave.hr(i);       // 从从站读回真实寄存器
+EXPECT_NEAR(v, -120.0, 1e-4);          // 回读值 == 下发值
+```
+
+**后三段已经是量测级证据**（实测 T24 绿：`PASS=133 FAIL=0`）。所以 C1 的缺口
+不在"Modbus 写有没有生效"，而在**最前段**（平台 → 07/）以及
+"整条链真实跑起来时是否仍然成立"—— T24 是**进程内**单测，从站跑在被测进程里，
+它自己报的寄存器值**不算独立证据**。
+
+### 实测设计：三个独立进程，谁都不能自证
+
+| 进程 | 角色 | 为什么必须独立 |
+|---|---|---|
+| ① `13/build/fake_slave.exe` | 被写的一方 | 从站若在主站进程内，它报的值不是"对端真值" |
+| ② `07/build/main_field.exe --control` | 下发的一方，记 CSV | 主站自述的指令值，不能拿来证明自己写成功了 |
+| ③ `modbus_read.py` + 本脚本 | 观测者，独立连接去读 | 判据原话：**以量测为准，非 execute 返回值** |
+
+证据链：① 从站寄存器（观测者真读） == ② CSV 末拍 `p_cmd/p_upper/p_lower`（主站自述）
+—— 一方自述、一方实测，对上才叫"指令真的落到了设备"。
+
+`realtime_loop.h:643-644` 的注释正是这么设计的：
+> 返回值在仿真下即本拍实际功率；真实适配器下只是"尽力反馈"，
+> **闭环不依赖它** —— 闭环走下一拍的 ① 量测。
+
+### 新增文件
+
+| 文件 | 作用 |
+|---|---|
+| `13/src/fake_slave_main.cpp` | 独立进程假从站（复用 `FakeModbusSlave`，与 T24 同口径 `fill_nominal`） |
+| `13/scripts/modbus_read.py` | 最小 Modbus TCP 读寄存器（FC03 保持 / FC04 输入），零第三方依赖 |
+| `13/scripts/control_loop_test.py` | 闭环实测驱动脚本（起从站 → 跑主站 → 第三方回读 → 断言） |
+
+★ **没改 `fake_modbus_slave.h`**：它是 13/ 三个测试共用的夹具，改它会动既有基线。
+  `--follow`（设备跟随）用**主线程轮询**实现，夹具一行未动 ——
+  代价是最多一个轮询周期（20 ms）的滞后，可接受。
+★ 字序一律走 `kBindings[]` **不写死**：点表里 `MEAS.P_BAT` 刻意用低字在前、
+  `CMD.*` 高字在前（见 `modbus_point_map.h` 顶部）。写死就等于绕过这个陷阱，
+  测出来的"绿"是假的。实测解码 7 个量测点全部对上（含 `P_BAT` 低字在前）。
+
+### 实测结果：13 断言，失败 0
+
+两组场景，**差一个变量**（从站动不动）：
+
+| 场景 | `CMD.P_BAT` 回读 | `MEAS.P_BAT` 回读 | 说明 |
+|---|---|---|---|
+| static（从站静态） | **32.700** | −50.000 | 指令写进去了，设备不动 |
+| follow（从站跟随） | **32.700** | **32.700** | 指令写进去，且设备跟着动了 |
+
+两组都断言：`CMD.P_BAT/P_UPPER/P_LOWER` 三个寄存器 == CSV 末拍 `p_cmd/p_upper/p_lower`
+（实测 32.700 / 190.000 / 32.700，全等），外加：
+
+- 指令值非零 —— 排除"两边都是 0"的假通过
+- **硬不变量** `p_cmd ∈ [p_lower, p_upper]`（32.700 ∈ [32.700, 190.000]）
+
+★ 为什么要 `--follow`：从站静态时 `mean_err` 必然很大（设备不动），
+  和"闭环没收敛"**长得几乎一样**。不加这个开关，两种失败无法区分，
+  就会把"从站不动"误判成"算法不行"。
+
+### 顺带发现：`P_load` 两个口径差一个站用电（**未修，留证据**）
+
+同一台设备、同一时刻，两个数字：
+
+| 路径 | 代码 | 实测 |
+|---|---|---|
+| 只读巡检（用 `read_snapshot()`） | `modbus_device_io.h:116` `max(0, P_LOAD + CFG_STANDBY)` | **382** |
+| 闭环实录（用 `read_actuals()`） | `modbus_device_io.h:197` `value(EMS_P_LOAD)` | **380** |
+
+`read_snapshot` 加站用电是有注释交代的**设计内**行为（"与四个适配器同一口径"）。
+问题在另一边：`read_actuals()` 的注释写着
+
+> ④ 读实际运行值（记录/展示；**非闭环回路** —— 闭环用 ①）
+
+但 `realtime_loop.h:649` **每拍都在闭环里调它**，把结果写进 `StepRecord`。
+**注释声称的行为与代码实际行为不一致**，于是同一进程两个函数对同一个量给出两个口径，
+差一个 standby（实测 2 kW）。
+
+**本次不修**：改 `read_actuals` 会动闭环记录值、牵动 13/ 既有断言基线，
+风险高于收益。按纪律"不修也是一个决定 —— 但必须留证据"：
+此处记明现象、根因（注释与代码不符）、建议修法（统一口径，或在两处显式注释差异并加交叉校验断言），
+待与既有基线一并处置。
+
+### 未做
+
+- **未挂进 `build_all`**：本实测跨三进程、占端口、约 23 s，属集成实测而非单测；
+  放进每次全量构建会让构建时间与端口占用变得脆弱。现为独立可复跑脚本：
+  `python 13/scripts/control_loop_test.py`。若要并入基线（13/ 步 `756 → 769`），需另议。
+- 平台侧（`api.py` 的 `h_command_send`）仍是 `accepted=False` —— 本轮证明的是
+  **07/ 主站链路**能真正下发，**平台 → 07/ 那一段仍未接通**（属 C1 的另一半，未做）。
+
+---
+
+## §109 SLA 门禁负载假红：真凶是 S3 / C5，不是 L2（D1+D3，2026-10-30）
+
+### 先把「机器忙」变成可控变量
+
+清单记录「18/ 步 38 在全量构建时 PASS=90、空闲 91」，但在空闲机器上反复单跑
+**永远复现不出来** —— 于是这条缺陷只能等"下次全量又红了"被动确认，无法验证修没修好。
+
+新增 `18/scripts/load_gen.py`（起 N 个纯 CPU 忙等进程）与
+`collect_l2_dist.py --load N`，把负载变成可按需复现的变量。
+★ 用忙等而不是真计算：目的是占 CPU 时间片、制造**调度竞争**，不引入内存带宽/IO
+  噪声 —— 后者会改变被测代码性质（缓存、缺页），那就不是复现"构建时的负载"了。
+
+对照实测（本机 16 核，`--load 12` ≈ 75% CPU，各 8 轮）：
+
+| 判据 | 空闲中位 | 负载中位 | 负载 max | 阈值 | 负载下红 |
+|---|---|---|---|---|---|
+| **SLA-S3** AlarmAssembler::update p99 | 7.85 | 17.35 | 27.2 | 20 µs | **3/8** ❌ |
+| **SLA-C5** 单拍含冷启动 max | 0.75 | 3.60 | 61.0 | 50 ms | **1/8** ❌ |
+| SLA-L2 末段/头段 p99 比值 | 1.12 | 1.03 | 1.17 | 2.0 | 0/8 ✅ |
+| SLA-L1 长跑加速比 | 13970 | 7601 | 7823 | 1000 | 0/8 ✅ |
+| SLA-C1 单拍闭环 p99 | 0.0125 | 0.0365 | 0.0535 | 10 ms | 0/8 ✅ |
+
+### ★ 结论一：清单的判断被实测推翻了两条
+
+| 清单原判断 | 实测 |
+|---|---|
+| D1 = SLA-L2 假红（"13 次 0.765~2.435"） | **24 轮无一超过 2.0**（max 1.432）。2.435 落在旧**单窗**口径区间（0.20~3.42，见 `sla.h` 注释）内 ⇒ 判定为 2026-10-16 换稳健口径**之前**的遗留数据 |
+| D3 = R13 反向守卫 | 红的**不是** R13，是 **S3**（后修 S3 后 C5 又冒出来）。"R13 读 90/91"应是误传 |
+
+L2 抗负载的设计本身是成功的：它比的是同一次运行内的头尾，机器整体变慢会被约掉
+（负载下中位数**反而更低**）。故 **L2 阈值保持 2.0 不动**，只把实测分布写进 `sla.h` 来源。
+
+### ★ 结论二：真凶是「绝对阈值 + 不抗抖动的统计量」
+
+**SLA-S3**：阈值 20 µs 是纯设计推导（机制值 5 µs × 4 倍裕度），只覆盖代码自身代价，
+不含"机器忙时墙钟整体抬升"。负载抬升 2.2× 后正常代码也越线。
+→ 阈值改 **50 µs**（对负载实测 max 27.2 留 ~1.8× 余量）。
+
+**SLA-C5**：用 `worst_of(3)` 取 **3 次里最差的含首拍 max** —— 最差中的最差。
+冷启动首拍含惰性分配与页错误，方差本就极大（模块 README 自述"只能当量级参考"），
+于是 3 次里只要有一次首拍被 OS 挂起就爆表（61 ms，同组中位仅 3.6 ms）。
+→ 统计量 **worst → median**（阈值 50 ms 语义不变）。单次抖动不再决定结果，
+  而代码真的冷启动变慢会让 3 次一起变慢、中位数同步抬高 ⇒ 区分度保留。
+
+### ★★ 最关键的一条：放宽阈值必须同步改注入量
+
+R7（S3 的反向验证）原写法是**写死 `30 µs/次`**。阈值放宽到 50 后：
+基线 8 µs + 30 = 38 < 50 ⇒ **注入跑也判绿** ⇒ 反向验证被**静默关掉**
+—— 门禁还在、但已经抓不到任何退化。这正是"调大魔数"的陷阱。
+
+修法（与 R13 2026-10-16 同源）：**注入量随基线标定** ——
+① 零注入跑一次量基线 p99；② 按「注入后 ≈ 1.5× 阈值」反推注入量；
+③ 注入后必然越线，与机器快慢、背景负载、阈值大小**全部解耦**。
+实测：基线 8.80 µs → 自动注入 66.20 µs → 实测 89.40 > 50 ⇒ 逼红成功。
+
+### 顺带排除的一条死路（留证据，省得后来人再走）
+
+候选方案「改用进程 CPU 时间口径」（`process_cpu_us()` 能剔除被 OS 挂起的等待）。
+新增探针 `18/tests/probe_cpuclock.cpp` 实测分辨率：
+
+```
+① 空转相邻调用差值: 最小非零 = 15625.000 us
+② 20 万次浮点乘加（墙钟 265~783 us）: cpu 读数只有 0 或 15625
+结论: 分辨率 ≈ 15625 us（= Windows 15.6 ms tick）→ **不可用**
+```
+
+逐拍口径**不能**用 `process_cpu_us()`。它目前只用于包住**整循环**（秒级，`bench_publish.h`），
+那里 15.6 ms 粒度的相对误差约 1%，是安全的 —— 不是缺陷，但边界必须知道。
+
+### 验收
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 空闲 8 轮 | 全绿 | 全绿（C5 余量 84×、S3 余量 6.6×） |
+| **负载 12 进程 8 轮** | **3 轮红**（S3） | **PASS=31 FAIL=0，0 轮红** |
+| 负载中间态（只修 S3） | 1 轮红（C5） | 同上 |
+
+`18/` 步：`PASS=92 → 94`（perf_stats 63 + perf_bench 31；R7 新增 2 条标定断言）。
+
+**全量复核**（43 步，`scripts/run_build_all.py`）：`BUILD_RC=0`，10m15s；
+`baseline.py` = `{"steps": 43, "denom": 43, "counted": 24, "total": **17854**, "consistent": true}`
+—— 较 G1 收口时的 **17852** 正好 **+2**，即 R7 那两条标定断言，逐项可对账。
+README 四口径同步为 **齐备 17932 / 缺 pymodbus 17854 / 缺 Node 17326 / 两者都缺 17248**。
+
+### 新增文件
+| 文件 | 作用 |
+|---|---|
+| `18/scripts/load_gen.py` | 起 N 个忙等进程，把"机器忙"变成可控变量 |
+| `18/scripts/collect_l2_dist.py` | 连跑 N 轮收集各 SLA 实测分布（`--load N` 制造负载） |
+| `18/tests/probe_cpuclock.cpp` | 实测 `process_cpu_us()` 分辨率（结论：15625 µs，逐拍不可用） |
+
+## §110 sim_indep 升级 A/B 档：真实曲线 + 9 策略调度 + 故障注入（2026-11-01）
+
+### 背景与定位
+
+`sim_indep/sim.py` 是 2026-10-30 新建的独立储能仿真（Python 纯 stdlib，零第三方依赖），
+定位「被调度对象 + 数据源」，输出对齐 `07/src/record_csv.h` 的 20 列契约、由 `14/src/importer.py` 入库。
+当时只实现了 S07 峰谷套利的简化版（单一 if/elif）。本轮按「达标差距清单」升级 A/B 两档：
+A 档补真实数据，B 档补全 9 策略 + 故障注入 + 反向验证（C 档物理保真对标未做，见诚实边界）。
+
+### A 档：真实负荷/PV/电价 CSV 接入
+
+- 新增 `sim_indep/profiles.py`：`Curves` 类 + `load_day_curves_csv()` + `make_builtin_curves()`，
+  对齐 `10/src/day_curves.h` 的曲线 CSV 格式（`idx,time_h,price,load,pv`，四档电价谷 0.30/平 0.60/峰 1.00/尖 1.20）。
+- `sim.py --curves <csv>` 加载真实曲线，缺省回退内置典型日（向后兼容）。
+- 示例数据 `sim_indep/data/sample_day_curves.csv`（96 点，早晚双峰 + 午间低谷）。
+
+### B 档：9 策略 + 分层区间仲裁（同构移植 04/）
+
+- 新增 `sim_indep/dispatch.py`：`Rt`/`Limits`/`Result`/`Cmd` 数据结构 + 9 个策略
+  （S01~S09，同构移植 `04/src/strategies_9.h`）+ `Arbiter`（L0→L3 逐层收区间 + 仅 L3 desired
+  加权 + 裁剪 + 死区 0.5kW/滞环 3 拍，同构 `04/src/strategy_arbiter.h`）。
+- `sim.py` 主循环：每拍构造 Rt/Limits → 9 策略 evaluate → 仲裁 → p_bat_cmd → 电池物理层（SOC 积分）。
+  默认 `--mode timed`（S07 独占，对齐原定位），可切 `mpc`/`custom`。
+- ★ 分层不破：安全层（S01/S02/S03）与经济层（S04/S05/S06）始终参与收区间，L3 只决定 desired；
+  电池物理层（SOC 越界 clamp）在策略层之后 —— 两层职责不重叠（SOUL：分层破了比 bug 更严重）。
+
+### B 档：故障注入 + 反向验证
+
+- `dispatch.py` 移植 `FaultWindow{t_begin,t_end,kind}`（7 种 kind）+ `fault_bits_of()`
+  （位序真相源 `06/FaultFlags::bits()`，bit0=bms_comm … bit6=temp_fault）。
+- `sim.py --fault` 注入预设故障窗：谷段/峰段 BMS 失联（S01 禁充放）+ 散热失效（抬温 50℃）。
+- `sim_indep/test_dispatch.py`：**19 条反向验证断言**（注入已知输入 → 断言策略/仲裁输出），
+  覆盖 S01 禁充放 / S03 过载限充 / S05 防逆流 / S07 套利 + SOC 保护 / 仲裁区间矛盾 /
+  L3 独占 weight / 故障位掩码。
+
+### 验证
+
+- `test_dispatch.py`：`PASS=19 FAIL=0`。
+- 端到端：`--kind day --fault --import` → 场景 `indep_day` 入库，时序/指令各 8640 行，**告警 6 条**
+  （3 故障窗 × 置位/恢复）成功入库 —— 之前 sim_indep 告警恒 0，这是首次非零。
+- 故障期间 CSV 实测：BMS 失联窗内 `P_actual` 恒 0（S01 禁充放生效，reason=`desired_clip`）；
+  散热失效窗内 `T_C=50`、放电继续（温度降额在 05/ 安全层，9 策略层无响应 —— 设计内边界）。
+- 三档时长稳定：day 1.4s / week 10s / month 39s，不变量 `all_ok` 恒 True。
+
+### 诚实边界（未做，汇报前必读）
+
+1. 电池仍是无电压/内阻/热的 **0 阶 SOC 积分**模型（C 档物理保真未做，需实测标定）；
+2. `cooling_loss` 只抬温，温度降额策略在 05/ 安全层，本仿真 9 策略层不响应；
+3. fault kind 2/3/4/5/6（电表/PCS 通信、PCS 故障、离线、数据无效）走 06/ 状态机 + 05/ 安全层，本层未映射；
+4. 未实现 BMS 28% 禁放固件层（SOC 窗口仍 10%~90%）。
+
+### 说明
+
+- `sim_indep/` 是独立 Python 工具，**不参与 build_all 43 步、不占断言基线**，改动不影响全量基线。
+
+---
+
+## §111 远程 OTA 阶段 0：可变数据外置（EMS_DATA_DIR，2026-11-01）
+
+按《远程OTA实施方案-2026-11-01.md》阶段 0 落地，把「升级时 `cp -r` 合并式覆盖」的第一块地基打掉：
+让所有可变数据收口到一个环境变量 `EMS_DATA_DIR`，默认行为逐字节不变，设了就把库/live/simruns/
+critical.log/backup 整体外置。**阶段 1~5（版本号/升级器/健康门回滚/区内拉取/灰度）未动。**
+
+### 改动（8 处 = 方案 7 处 + 排查补充 1 处）
+
+- `14/src/emsdb.py`：新增 `data_dir()`（读 `EMS_DATA_DIR`，默认 `<repo>/14/data`），
+  `DEFAULT_DB_PATH` 改走它。**风格对齐 `pointmap.map_dir()`（函数级读 env，非模块级缓存）**
+  —— 这是对方案 1.2 模块级 `EMS_DATA_DIR = os.environ.get(...)` 的微调，避免 import 时 env 未设的隐患。
+- `14/src/engine.py`：`critical.log`（:96）、`_live_dir()`（:391）改走 `data_dir()`。
+- `14/src/simproc.py`：`_log_dir()`（sim 采集子目录）改走 `data_dir()`。
+- `14/src/simrun.py`：`RUNS_DIR` 改走 `data_dir()`。
+- `scripts/backup.py`：`BACKUP_DIR`/`LIVE_DIR`/audit 归档三处改走 `data_dir()`。
+- `scripts/set_password.py`：`--db` help 文案改「默认走 emsdb 数据目录」。
+- `19/src/panel_led.py`（**方案排查遗漏，主动补**）：`--db` 默认值原硬编码 `/opt/ems/14/data/ems.db`，
+  改为 `_default_db()` 读 `EMS_DATA_DIR`、不设时保持旧默认。理由：它是「读」库（led1 告警源），
+  数据外置后若不跟则**静默读旧库**（读旧库不报错、告警灯永远灭）。
+
+### 验证（M1 判据全绿）
+
+- 判据 1：`14/tests/selftest.py` `PASS=1138 FAIL=0`；`build_all` `BUILD_RC=0`，
+  baseline `{"steps":43,"denom":43,"counted":24,"total":17854,"consistent":true}` —— 与改动前逐项相等。
+- 判据 2：`EMS_DATA_DIR=<tmp>` 下 `DEFAULT_DB_PATH`/`init_db`/`_live_dir`/`_log_dir`/`RUNS_DIR` 全落外置。
+- 判据 3（反证）：设 env 后触发 init_db + live + critical，`<repo>/14/data` **新增文件 = 无**。
+- 判据 4（反证）：`EMS_DATA_DIR=<父是文件的路径>` 起库抛 `FileNotFoundError`、退出非 0，未静默回退。
+- 判据 5：`EMS_POINT_MAP_DIR` 就绪（`pointmap.map_dir()` 返回该目录）。
+
+### 部署约定（阶段 2 生效）+ 未决
+
+- `EMS_DATA_DIR=/opt/ems/shared/data`、`EMS_POINT_MAP_DIR=/opt/ems/shared/config/point-map`
+  （现场 `<install>` = `/opt/ems`，实测）。
+- `ems-led` 外置后要么设 `EMS_DATA_DIR`、要么传 `--db /opt/ems/shared/data/ems.db`。
+- ⚠️ `scripts/backup.py`、`scripts/set_password.py` 是 **untracked** 文件，`git revert` 管不到，回滚需手动。
+
+---
+
+## §112 远程 OTA 阶段 1：版本号 VERSION + --selfcheck（2026-11-01）
+
+按实施方案 §2 落地版本号。产出两个脚本，`VERSION` 是构建产物、不入库（`.gitignore`）。
+
+### 产出
+
+- `scripts/make_version.py`：生成 `<repo>/VERSION`（JSON），含 `git_commit`（HEAD 40 位 hex）+
+  `build_time` + 关键产物 sha256 清单（`files`）。
+- `scripts/check_version.py --selfcheck`：**零依赖**（标准库 + 文件系统），重算关键产物哈希与
+  VERSION 对账，任一缺失/不符/结构问题 → 退出非 0。现场无 git 也能验货。
+
+### 关键产物范围（阶段 1 = 粗粒度内容指纹，非阶段 2 逐文件 MANIFEST）
+
+- `14/schema.sql` + `14/src/*.py` + `15/*.html` + `15/assets/*.{js,css}`（排除 `15/tests/`）。
+- 不含 C++ 模块源码/二进制（由 `git_commit` 兜底，阶段 2 覆盖）；不含 exe（非确定性，重编译即变）。
+
+### 验收（判据 ①②③ 全绿）
+
+- ① `VERSION.git_commit` == `git rev-parse HEAD`。
+- ② `check_version.py --selfcheck` rc=0（22 个关键文件哈希全一致）。
+- ③ 反证：手改 `VERSION.files` 任一哈希 → 报「哈希不符」退出非 0；恢复后回到 rc=0。
+
+### 设计决策
+
+- `VERSION` 入 `.gitignore`：含 build_time 每次构建变，入库必 dirty；「跟 release 走」= 打包时包含。
+- `make_version.py` 依赖 git；`check_version.py` 零依赖（现场无 git）。
+- 一处修正：首版 glob 误纳入 `15/tests/`，收紧为「根 index.html + assets/*」。
+
+---
+
+## §113 远程 OTA 阶段 2：离线升级器 22/（2026-11-01）
+
+新增 `22/` 模块：离线升级器 CLI（prepare/verify/activate/rollback/status），**零网络代码**、
+零第三方依赖（标准库 tarfile + hmac）。
+
+### 产出
+
+- `22/src/ota.py`：现场 CLI（5 子命令）。
+- `22/src/pack.py`：构建机打包（目录 → tar：MANIFEST.json + MANIFEST.sig + payload/）。
+- `22/src/manifest.py`：MANIFEST 读写 + 逐文件 sha256 **双向**对账（多文件/缺文件都报）。
+- `22/src/sig.py`：验签 HMAC-SHA256 占位（替换点 = sign/verify，涉网后换 X.509/SM2）。
+- `22/src/switcher.py`：current 指针跨平台（Linux 软链 / Windows 文件指针）+ 版本发现。
+- `22/src/state.py`：状态机持久化（IDLE→PREPARED→VERIFIED→DONE），幂等可重入。
+- `22/tests/test_ota.py`：`PASS=29 FAIL=0`。
+
+### 验收（判据 ①②③④ 全绿）
+
+- ① 全流程 current 指新版本 + `shared/ems.db` 字节不变。
+- ② rollback 回旧版 + 库字节不变。
+- ③ 反证：坏签名 → verify 失败 → activate 拒绝 → current 不变。
+- ④ 反证：payload 已移、current 未切的中间态 → 重入 activate 续完（kill -9 不卡半切换）。
+
+### 关键设计
+
+- **原子性**：current 切换与目录搬移（staging→incoming、incoming/payload→releases/vX）全是
+  「tmp + os.replace」/ 原子 rename，配状态机落盘 ⇒ kill -9 可重入。
+- **数据永不碰**：CLI 只动 releases/ + current + ota/，打包侧只收不可变文件。
+- **降级防护**：默认拒绝降到更低版本，`--allow-downgrade --reason` 才放行；`from_version` 前提校验。
+
+### 待办（诚实边界）
+
+- **未挂进 build_all**（约定 §6 集成方统一执行）：挂载后 baseline `steps 43→44`、`total 17854→17883`。
+- 健康门（阶段 3）、真公钥验签、完整审计导出（阶段 5）未做。
+
+---
+
+## §114 远程 OTA 阶段 3：健康门联动自动回滚（2026-11-01）
+
+`22/src/ota.py` 的 `activate` 接健康门（复用 19/ 守护器，不另写判据）。
+
+### 产出
+
+- 新增 `_health_check(root, version, duration)`：在新版本目录跑 `19/src/ems_supervisor.py run --duration`，
+  判据 = supervisor 退出码（0=健康 / 1=preflight 失败 / 2=启动即崩）。
+- `activate` 切软链后跑健康门：rc=0 → mark good（DONE）；rc≠0 → 自动切回上一版 + 审计 `activate-rollback` + 退出非 0。
+- 健康门可注入（测试用）；CLI 加 `--health-duration`。
+
+### 验收（判据 ①②③ 全绿）
+
+- ① 正常 rc=0 → good（state=DONE）。
+- ② 启动即崩（rc=2）→ 自动回退上一版 + 审计 + state=FAILED。
+- ③ 反向守卫：**真实 supervisor** 抓「启动即崩」返回 2，证明健康门不是「pid 在就算成功」。
+
+自测 `PASS=29 → 37`（阶段 3 新增 8 条断言）。
+
+### 设计
+
+- **复用而非另写**：健康门直接消费 `ems_supervisor run` 的退出码，这正是「就绪判定」的现成实现；
+  supervisor 缺失 = 判不健康（保守回退，不冒险 mark good）。
+
+---
+
+## §115 远程 OTA 阶段 4 + 5：区内拉取 + 灰度窗口（2026-11-01）
+
+22/ 补上联网段的两块装置侧逻辑。
+
+### 阶段 4：`22/src/fetch.py`（ota fetch）
+
+- 从**区内源**（本地目录 / 内网 HTTP）拉包到 staging，分块（1MB）+ HTTP Range 断点续传 + 整包 sha256 校验。
+- **出网反向断言** `is_internal_source`：公网 IP/域名拒绝，本地/回环/私有网段允许。
+- 验收 ①断点续传（本地+HTTP Range）②坏包重下 ③缺文件对账（复用 MANIFEST）④出网拒绝。
+
+### 阶段 5：`22/src/task.py`（ota issue/audit）
+
+- 升级任务（灰度白名单 `allow_stations` + 审批窗口 `window_start/end`），activate 前校验。
+- 签发权限：`issue --role` 非 admin 拒绝（403 语义）；审计导出 `audit export`（CSV）。
+- 验收 ①名单外 ②审计导出 ③普通账号 403 ④窗口外。
+
+自测 `PASS=37 → 68`（阶段 4/5 新增 31 条断言）。
+
+### 端到端上线仍需两个外部条件（诚实）
+
+1. 甲方「区内只读目录」协议（fetch 源已可配置，实际协议未拿到）。
+2. 签名算法 X.509/国密 SM2（sig.py 仍 HMAC 占位）。
+3. 「普通账号 403」是 CLI 级角色校验，挂 14/ 平台需接 auth.py。
+
+# 103. 系统完善点收口（2026-11-01，对照 `docs/完善点任务清单-2026-10-25.md`）
+
+> 触发：用户要求按 47 项完善点清单收口"剩下的部分"。先对真相源重审计（见下"重审结论"），
+> 再动手**代码可测、无需外部资源**的项。本批次完成两项：A9（104 IP 白名单）、E1（功率口径钉死）。
+> 审计发现：A2/A3/A4/A5/A6/A8、D1/D2、F1、G1/G3 等后端机制此前已落地，清单旧状态已过时。
+
+## 103.1 A9 · IEC104 对端 IP 白名单（P1，安全合规）— ✅ 完成
+- **现状（审计）**：`P3/src/iec104_server.h` 的 `on_conn_request` 原 `return true;` 全放行，源码留 TODO（`P3/docs/README.md` §6.1）。
+- **完善**：
+  - `ServerConfig` 新增 `allowed_peers`（精确 IPv4/IPv6 或 IPv4 CIDR，如 `192.168.1.0/24`）；**空名单 = 默认拒绝，不静默放行**（A9 反向判据）。
+  - `peer_allowed()` 抽成可单测的 `static` 方法：兼容 IPv4-mapped IPv6（`::ffff:a.b.c.d`）、大小写/空白归一化、非法 CIDR 规则跳过不误放。
+  - 网关 `P3/src/main_gateway.cpp` 新增 `--allow <ip,ip/24,...>`；启动横幅显式打印白名单状态（未配置即提示默认拒绝）。
+- **验证**：`P3/tests/test_iec104.cpp` 新增 `A9 peer IP whitelist` 段（空名单拒绝 / 精确 / CIDR / 映射归一化 / 非法规则）；T61~T68 仍过 = localhost 放行正确。`P3\scripts\build_test.bat` 重跑 **PASS=442 FAIL=0**，`build.bat` 网关编译通过（**基线只增不减**）。
+
+## 103.2 E1 · 台账额定功率 250 vs 模型 200 口径钉死（P1，数据一致性）— ✅ 完成
+- **现状（审计）**：台账 `device.rated_power_kw=250` 与 `07/src/plant_model.h:43-44` `pcs_max_chg/dis=200` 并排，易误读为漂移。
+- **结论（核对）**：两者是**不同物理量**——250 是变压器物理容量 / 契约需量（`04/src/data_models.h:81,83`），200 是 PCS 硬件额定；实际放电约束由 `04/` 仲裁器取 `min(PCS 200, BMS 250, 变压器 250, 需量 250)=200`（见 `04/tests/test_arbiter.cpp:359`）。
+- **完善**：`07/src/plant_model.h` 在 `pcs_max_chg/dis` 处加注释钉死口径 + 引用链，**未改任何数值**（避免制造漂移）。
+- **验证**：读 `07/tests`、`11/` 联调基准的 200 与注释引用一致；反向——若误把 250 当 PCS 额定改进 `plant_model.h`，注释明确指示需同步 07/tests 与 11/ 基准。
+
+## 103.3 重审结论：仍被外部阻塞 / 待决策（本批次未动，需用户拍板或真机）
+- **A7** GPL-3.0 授权（法务/商务）、**B3** 真实 RS485 电表（硬件）、**C5** NTP/北斗对时源（现场指导书）、**E3** 多柜（产品决策）、**E4/E5** 真实预测/市场信号（数据源）、**G7** 链路协议清单协作方对齐（对方回执）、**H1** 联安消防协议手册（硬前置文档）。
+- **代码可测但本批次未做（留给下一批）**：A1 前端"改我口令"页（唯一剩的 P0 安全缺口）、B1/B2/B4/B5/B6/B7/B8 协议补全、C1/C2/C3 集成接线、F2/F3/F4/F5/F6 前端、G4 远端 CI、G5/G6 分支归宿与 tag。
+
+
+

@@ -20,7 +20,20 @@ from typing import Any, Iterable, Optional, Sequence
 
 # 14/ 模块根目录（本文件在 14/src/ 下）
 MODULE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DB_PATH = os.path.join(MODULE_ROOT, "data", "ems.db")
+
+
+def data_dir() -> str:
+    """可变数据目录（库 / live CSV / simruns / critical.log / backup 的根）。
+
+    OTA 阶段 0：默认返回 <repo>/14/data，与旧行为逐字节一致；设环境变量
+    EMS_DATA_DIR 后整体外置到安装目录的 shared/data，让「代码升级」与
+    「数据保留」分离。只认目录、不认逐文件覆盖 —— 逐文件会散点化、回滚易漏。
+    风格对齐 pointmap.map_dir()：每次调用读 env，不模块级缓存。
+    """
+    return os.environ.get("EMS_DATA_DIR") or os.path.join(MODULE_ROOT, "data")
+
+
+DEFAULT_DB_PATH = os.path.join(data_dir(), "ems.db")
 SCHEMA_PATH = os.path.join(MODULE_ROOT, "schema.sql")
 
 # 导入器写入的元信息键
@@ -55,6 +68,15 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("device_conn", "source_kind", "TEXT NOT NULL DEFAULT 'real'"),
     ("device_conn", "sim_host", "TEXT"),
     ("device_conn", "sim_port", "INTEGER DEFAULT 1502"),
+    # 口令策略（v1.16，等保「身份鉴别 / 登录失败处理」）：首次登录强制改密、
+    # 上次改密时刻、连续失败计数、锁定截止。老库补列后 must_change 一律 0
+    # （已有账号不是"首次"，不回填成强制改密 —— 那会把现场正在用的账号锁在门外）。
+    ("app_user", "must_change", "INTEGER DEFAULT 0"),
+    ("app_user", "password_changed_at", "TEXT"),
+    ("app_user", "failed_attempts", "INTEGER DEFAULT 0"),
+    ("app_user", "locked_until", "TEXT"),
+    # 审计防篡改（A5）：哈希链列。老库补列后为 NULL，链从下一条新审计记录起算。
+    ("audit_log", "chain_hash", "TEXT"),
 ]
 
 
@@ -80,6 +102,15 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
         done.append(sql)
     if done:
         conn.commit()
+    # 补完列之后才能建相关索引 —— 见 schema.sql 末尾那句不能在脚本里建的原因。
+    # 幂等（IF NOT EXISTS），新库/老库都走这一条。
+    try:
+        if "chain_hash" in _table_columns(conn, "audit_log"):
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_chain"
+                         " ON audit_log(chain_hash)")
+            conn.commit()
+    except sqlite3.Error:
+        pass
     return done
 
 

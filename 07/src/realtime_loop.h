@@ -731,6 +731,10 @@ public:
     CoordinatorConfig& coordinator_config() { return coord_cfg_; }
     StateMachineConfig& fsm_config() { return fsm_cfg_; }
 
+    // 只读协同器视图：暴露计划目标 + 三条纠偏（soc/dev/energy），
+    // 供部署进程打策略审计日志（只读，不改变协同器状态）。
+    const DispatchCoordinator& coordinator() const { return coord_; }
+
     void apply_configs() {
         safety_.set_params(safety_params_);
         fsm_.set_config(fsm_cfg_);

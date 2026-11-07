@@ -76,6 +76,20 @@ set LNK=build\ems_point_table.o -lws2_32
 
 set FAIL=0
 
+REM ---------- [0/4] 独立进程假从站（C1 控闭环实测的**基础设施**） ----------
+REM  为什么必须在这里编：13\scripts\control_loop_test.py 要用 build\fake_slave.exe
+REM  起一个**独立进程**的从站。若只在某人本机手工编过、不进构建脚本，
+REM  换台机器（干净 clone / CI）就表现为"找不到 exe"，而脚本只在缺文件时 
+REM  报一句 —— 这是**静默失败**：看起来是环境没准备好，实际是构建漏了东西。 
+REM  编不出来就让本步直接 FAIL，而不是留个缺口。 
+REM
+REM  ★ 它**不是**测试、不产生断言计数，所以不影响 13\ 的基线（735 / 813）。 
+echo === [0/4] fake_slave.exe (独立进程从站, 供 control_loop_test.py 用) ===
+g++ -std=c++17 -Wall -O2 %INC% ^
+    src\fake_slave_main.cpp %LNK% -o build\fake_slave.exe
+if errorlevel 1 ( echo [FAIL] fake_slave compile error & exit /b 1 )
+echo     built build\fake_slave.exe
+
 REM ---------- [1/4] 协议层 ----------
 echo === [1/4] test_modbus_tcp.exe (T01~T15 协议层) ===
 g++ -std=c++17 -Wall -O2 %INC% ^
