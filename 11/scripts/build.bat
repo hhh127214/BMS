@@ -30,7 +30,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set INC=-I src -I ..\04\src -I ..\05\src -I ..\06\src -I ..\07\src -I ..\08\src -I ..\P2\src -I ..\07\src\rtdb -I ..\07\vendor\rt_db
+set INC=-I src -I ..\04\src -I ..\05\src -I ..\06\src -I ..\07\src -I ..\08\src -I ..\P2\src -I ..\07\src\rtdb -I ..\07\vendor\rt_db -I ..\13\src
 set RTDBOBJS=build\rt_db_api.o build\ems_point_table.o build\ems_rt_db_setup.o
 
 echo === [2/5] rtdb_initializer.exe ===
@@ -43,7 +43,7 @@ if errorlevel 1 (
 
 echo === [3/5] device_side.exe ===
 g++ -std=c++17 -Wall -O2 %INC% ^
-    src\main_device.cpp %RTDBOBJS% -o build\device_side.exe
+    src\main_device.cpp %RTDBOBJS% -o build\device_side.exe -lws2_32
 if errorlevel 1 (
     echo [FAIL] device_side compile error
     exit /b 1

@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<!-- =====================================================================
+  储能单站大屏（仿 iSolarCloud 工商业储能大屏，2026-11-08 定稿版式）
+  版式基准：用户提供的 iSolarCloud 截图（纯黑三栏 + 中央 2.5D 场景）
+  数据来源：/api/overview + /api/report（同源，登录后直接可读）。
+  ★ 诚实边界：安全运行天数 / 电站评分 / 社会贡献 折算系数在我们的后端
+    没有真相源 —— 取不到时显示「--」并标灰，不用假数充数。
+  零依赖（无 echarts CDN）：现场 1GB 离线工控机。
+===================================================================== -->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>储能电站大屏</title>
+<style>
+:root{
+  --bg:#0b0f1a; --panel:rgba(20,26,43,.72); --panel-line:rgba(78,140,255,.16);
+  --txt:#dbe6ff; --txt2:#7e8db0; --cyan:#3ee6ff; --blue:#4e8cff;
+  --green:#35e08c; --orange:#ffb03e; --purple:#a06bff; --red:#ff5e6a;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:radial-gradient(1200px 500px at 50% -10%, #131b30 0%, var(--bg) 60%);
+  color:var(--txt); font-family:"Microsoft YaHei",system-ui,sans-serif;
+  overflow:hidden; font-size:13px;
+}
+.glow-title{ letter-spacing:6px; }
+
+/* ---------------- 顶栏 ---------------- */
+.topbar{
+  height:52px; display:flex; align-items:center; padding:0 18px; gap:14px;
+  background:linear-gradient(180deg, rgba(24,32,54,.9), rgba(14,19,34,.6));
+  border-bottom:1px solid var(--panel-line);
+}
+.brand{ display:flex; align-items:center; gap:8px; font-weight:700; font-size:15px; color:#fff; }
+.brand svg{ width:22px; height:22px; }
+.proj{
+  flex:1; text-align:center; font-size:16px; font-weight:600; color:#eaf2ff;
+  text-shadow:0 0 14px rgba(78,140,255,.55); letter-spacing:3px;
+}
+.clock{ font-family:Consolas,monospace; color:var(--txt2); font-size:13px; }
+
+/* ---------------- 三栏 ---------------- */
+.stage{ display:grid; grid-template-columns:300px 1fr 300px; gap:12px;
+  height:calc(100vh - 52px); padding:12px; }
+.col{ display:flex; flex-direction:column; gap:12px; min-height:0; }
+.panel{
+  background:var(--panel); border:1px solid var(--panel-line); border-radius:10px;
+  padding:12px 14px; position:relative;
+}
+.panel::before{ content:''; position:absolute; left:0; top:10px; bottom:10px; width:3px;
+  border-radius:2px; background:linear-gradient(180deg,var(--cyan),transparent); }
+.ptitle{ font-size:13.5px; font-weight:600; color:#eaf2ff; margin-bottom:10px; }
+.phead{ display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+.seg{ display:inline-flex; border:1px solid var(--panel-line); border-radius:6px; overflow:hidden; }
+.seg button{ background:transparent; border:none; color:var(--txt2); font-size:11.5px;
+  padding:3px 10px; cursor:pointer; }
+.seg button.active{ background:rgba(78,140,255,.28); color:#fff; }
+
+/* 故障统计 donut */
+.fault-row{ display:flex; align-items:center; gap:14px; }
+.flegend{ display:flex; flex-direction:column; gap:6px; font-size:12px; color:var(--txt2); }
+.flegend b{ color:var(--txt); font-family:Consolas,monospace; margin-left:6px; }
+.dot{ display:inline-block; width:8px; height:8px; border-radius:2px; margin-right:6px; }
+
+/* 曲线/柱图容器 */
+.chart{ width:100%; }
+.chart svg{ display:block; width:100%; }
+.xaxis{ display:flex; justify-content:space-between; color:var(--txt2); font-size:10.5px;
+  padding:4px 2px 0; font-family:Consolas,monospace; }
+
+/* ---------------- 中央 ---------------- */
+.center{ display:flex; flex-direction:column; min-height:0; }
+.caprow{ display:flex; justify-content:center; gap:10px; margin-bottom:8px; }
+.cap{
+  display:flex; align-items:center; gap:9px; padding:8px 18px;
+  background:linear-gradient(180deg, rgba(30,40,66,.9), rgba(18,24,42,.9));
+  border:1px solid var(--panel-line); border-radius:8px;
+}
+.cap .ic{ width:26px; height:26px; border-radius:6px; display:flex; align-items:center;
+  justify-content:center; background:rgba(78,140,255,.18); color:var(--cyan); }
+.cap .l{ font-size:11px; color:var(--txt2); }
+.cap .v{ font-size:17px; font-weight:700; color:#fff; font-family:Consolas,monospace; }
+.cap .v small{ font-size:11px; color:var(--txt2); font-weight:400; margin-left:3px; }
+.scene{ flex:1; min-height:0; position:relative; }
+.scene svg{ width:100%; height:100%; }
+.scene .o3d-host{ min-height:320px; }
+.tabrow{ display:flex; justify-content:center; gap:10px; padding:6px 0 2px; }
+.tabrow button{ background:rgba(20,26,43,.8); border:1px solid var(--panel-line);
+  color:var(--txt2); border-radius:18px; padding:6px 26px; font-size:13px; cursor:pointer; }
+.tabrow button.active{ background:linear-gradient(180deg,#3f6fd8,#2a4fa8); color:#fff;
+  border-color:#5b8dff; box-shadow:0 0 12px rgba(78,140,255,.5); }
+
+/* ---------------- 右列 ---------------- */
+.score{ display:flex; align-items:center; justify-content:space-between; }
+.score .num{ font-size:30px; font-weight:800; color:var(--cyan);
+  text-shadow:0 0 16px rgba(62,230,255,.6); font-family:Consolas,monospace; }
+.score .num small{ font-size:12px; color:var(--txt2); font-weight:400; }
+.crow .v small{ font-size:11px; color:var(--txt2); font-weight:400; }
+.na{ color:var(--txt2) !important; text-shadow:none !important; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="#4e8cff" stroke-width="2"/><path d="M13 6l-5 7h4l-1 5 5-7h-4l1-5z" fill="#3ee6ff"/></svg>
+    储能 EMS
+  </div>
+  <div class="proj" id="proj">工商业储能电站监控大屏</div>
+  <div class="clock" id="clock">--</div>
+</div>
+
+<div class="stage">
+  <!-- ============ 左列 ============ -->
+  <div class="col">
+    <div class="panel">
+      <div class="ptitle">当日故障统计</div>
+      <div class="fault-row">
+        <svg id="faultDonut" width="86" height="86" viewBox="0 0 86 86"></svg>
+        <div class="flegend" id="faultLegend"></div>
+      </div>
+    </div>
+    <div class="panel" style="flex:1.2;display:flex;flex-direction:column;min-height:0">
+      <div class="phead">
+        <div class="ptitle" style="margin:0">功率曲线</div>
+        <div class="seg" id="pwSeg"><button class="active">日</button><button>周</button><button>月</button></div>
+      </div>
+      <div class="chart" id="pwChart" style="flex:1"></div>
+      <div class="xaxis" id="pwX"></div>
+      <div class="flegend" id="pwLegend" style="flex-direction:row;flex-wrap:wrap;gap:10px;margin-top:6px"></div>
+    </div>
+    <div class="panel" style="flex:1;display:flex;flex-direction:column;min-height:0">
+      <div class="phead">
+        <div class="ptitle" style="margin:0">收益统计</div>
+        <div class="seg" id="benSeg"><button>日</button><button class="active">月</button><button>年</button><button>总</button></div>
+      </div>
+      <div class="chart" id="benChart" style="flex:1"></div>
+      <div class="xaxis" id="benX"></div>
+    </div>
+  </div>
+
+  <!-- ============ 中央 ============ -->
+  <div class="center">
+    <div class="caprow">
+      <div class="cap">
+        <div class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none"><rect x="3" y="10" width="18" height="7" rx="1.5" stroke="currentColor" stroke-width="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3" stroke="currentColor" stroke-width="2"/></svg></div>
+        <div><div class="l">光伏装机容量</div><div class="v" id="capPv">--<small>kWp</small></div></div>
+      </div>
+      <div class="cap">
+        <div class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none"><rect x="4" y="7" width="16" height="13" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 7V4h8v3" stroke="currentColor" stroke-width="2"/></svg></div>
+        <div><div class="l">储能装机容量</div><div class="v" id="capBes">--<small>kWh</small></div></div>
+      </div>
+      <div class="cap">
+        <div class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7l7-4z" stroke="currentColor" stroke-width="2"/></svg></div>
+        <div><div class="l">安全运行天数</div><div class="v" id="safeDays">--<small>天</small></div></div>
+      </div>
+    </div>
+    <div class="scene" id="scene3d"></div>
+    <div class="tabrow">
+      <button class="active" id="overviewTab">概览</button>
+    </div>
+  </div>
+
+  <!-- ============ 右列 ============ -->
+  <div class="col">
+    <div class="panel">
+      <div class="phead">
+        <div class="ptitle" style="margin:0">电站评分</div>
+        <div class="score"><span class="num" id="scoreNum">--<small> 分</small></span></div>
+      </div>
+      <div class="chart" id="radar"></div>
+    </div>
+    <div class="panel" style="flex:1;display:flex;flex-direction:column;min-height:0">
+      <div class="phead">
+        <div class="ptitle" style="margin:0">电量统计</div>
+        <div class="seg" id="enSeg"><button class="active">月</button><button>年</button><button>总</button></div>
+      </div>
+      <div class="chart" id="enChart" style="flex:1"></div>
+      <div class="xaxis" id="enX"></div>
+      <div class="flegend" id="enLegend" style="flex-direction:row;flex-wrap:wrap;gap:10px;margin-top:6px"></div>
+    </div>
+  </div>
+</div>
+
+<script src="assets/api.js"></script>
+<script src="assets/orbit3d.js"></script>
+<script>
+/* ===================== 数据层 =====================
+   优先取真实 API（同源 /api/*，登录后可读）；失败时用 DEMO 兜底并标注。 */
+const DEMO = {
+  power: { grid_kw: 59.1, load_kw: 169.2, pv_kw: 0, battery_kw: -109.9 },
+  soc: 0.46,
+  pv_kwp: 232, bes_kwh: 229,
+  faults: [ ['逆变器', 0], ['储能系统', 1], ['其他', 0] ],
+};
+let live = null;
+async function boot(){
+  try{
+    /* ★ 2026-11-15：原先用裸 fetch('/api/overview')，不带登录态 ⇒ 401 ⇒ live=null，
+       三维能流图会永远显示「未接入」，而平台里明明有当前数据集。
+       改走接口客户端带上会话；单文件预览（缺 assets/）仍退回裸 fetch，
+       且必须显式判 ok —— 否则 401 的错误体会被当成数据解析成空壳 live。 */
+    let ov;
+    if (typeof API !== 'undefined') ov = await API.overview();
+    else {
+      const res = await fetch('/api/overview');
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      ov = await res.json();
+    }
+    live = {
+      power: ov.power || {}, soc: (ov.battery && ov.battery.soc) ?? null,
+      alarms: ov.alarms || {}, mode: ov.mode || null,
+      state: ov.state || null, time: ov.time || '—',
+      scenarioName: ov.scenario_name || ov.scenario || '平台当前数据集',
+    };
+  }catch(e){ /* 未登录或后端不可达：保持 DEMO */ }
+}
+const V = (liveVal, demoVal, nd=1) =>
+  (liveVal === null || liveVal === undefined || isNaN(liveVal)) ? demoVal : Number(liveVal).toFixed(nd);
+
+/* ===================== 时钟 ===================== */
+function tick(){
+  const d = new Date(), p = x => String(x).padStart(2,'0');
+  document.getElementById('clock').textContent =
+    `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+setInterval(tick, 1000); tick();
+
+/* ===================== 故障 donut ===================== */
+function donut(el, items){
+  const total = items.reduce((a,b)=>a+b[1],0) || 0;
+  const colors = ['var(--green)','var(--orange)','var(--red)'];
+  const R=32, C=2*Math.PI*R;
+  let off = 0, segs='';
+  items.forEach((it,i)=>{
+    const frac = total ? it[1]/total : 0;
+    segs += `<circle r="${R}" cx="43" cy="43" fill="none" stroke="${colors[i%3]}"
+      stroke-width="9" stroke-dasharray="${(frac*C).toFixed(1)} ${C.toFixed(1)}"
+      stroke-dashoffset="${(-off*C).toFixed(1)}" transform="rotate(-90 43 43)" stroke-linecap="butt"/>`;
+    off += frac;
+  });
+  el.innerHTML = segs + `<text x="43" y="40" text-anchor="middle" fill="#fff" font-size="17" font-weight="700" font-family="Consolas">${total}</text>
+    <text x="43" y="55" text-anchor="middle" fill="#7e8db0" font-size="10">合计</text>`;
+  document.getElementById('faultLegend').innerHTML = items.map((it,i)=>
+    `<div><span class="dot" style="background:${colors[i%3]}"></span>${it[0]}<b>${it[1]} 个</b></div>`).join('');
+}
+
+/* ===================== 通用 SVG 柱/面图 ===================== */
+function bars(el, xel, groups, series, W=270, H=150){
+  // groups: 标签数组；series: [{name,color,values[]}]
+  const n = groups.length, padB=6, padT=8;
+  const gw = W/n, bw = Math.min(9, gw/ (series.length+1.4));
+  const max = Math.max(1, ...series.flatMap(s=>s.values.map(Math.abs)));
+  const y0 = H-padB, hAvail = H-padB-padT;
+  let out='';
+  series.forEach((s,si)=>{
+    s.values.forEach((v,gi)=>{
+      const bh = Math.abs(v)/max*hAvail;
+      const x = gi*gw + gw/2 - (series.length*bw)/2 + si*bw;
+      const y = v>=0 ? y0-bh : y0;
+      out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(bw-1.5).toFixed(1)}" height="${Math.max(bh,1).toFixed(1)}" fill="${s.color}" rx="1" opacity=".92"/>`;
+    });
+  });
+  out += `<line x1="0" y1="${y0}" x2="${W}" y2="${y0}" stroke="rgba(126,141,176,.35)"/>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px">${out}</svg>`;
+  xel.innerHTML = groups.map(g=>`<span>${g}</span>`).join('');
+}
+function area(el, xel, labels, series, W=270, H=150){
+  const padL=4, padB=6, padT=8;
+  const max = Math.max(1, ...series.flatMap(s=>s.values.map(Math.abs)));
+  const y0=H-padB, hAvail=H-padB-padT, n=labels.length;
+  let out='';
+  series.forEach(s=>{
+    const pts = s.values.map((v,i)=>`${(padL+i*(W-8)/(n-1)).toFixed(1)},${(y0-Math.abs(v)/max*hAvail).toFixed(1)}`).join(' ');
+    out += `<polygon points="${padL},${y0} ${pts} ${W-4},${y0}" fill="${s.color}" opacity=".14"/>
+            <polyline points="${pts}" fill="none" stroke="${s.color}" stroke-width="1.6"/>`;
+  });
+  out += `<line x1="0" y1="${y0}" x2="${W}" y2="${y0}" stroke="rgba(126,141,176,.35)"/>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px">${out}</svg>`;
+  const step = Math.ceil(n/6);
+  xel.innerHTML = labels.filter((_,i)=>i%step===0).map(l=>`<span>${l}</span>`).join('');
+}
+function legend(el, series){
+  el.innerHTML = series.map(s=>`<span><span class="dot" style="background:${s.color}"></span>${s.name}</span>`).join('');
+}
+
+/* ===================== 雷达图 ===================== */
+function radar(el, score){
+  const cx=135, cy=82, R=58, axes=['收益达成率','功率可用率','安全稳定','运行效率','响应及时'];
+  const val = score==null ? 0 : score/100;
+  const pt=(i,r)=>{ const a=-Math.PI/2 + i*2*Math.PI/axes.length;
+    return `${(cx+Math.cos(a)*r).toFixed(1)},${(cy+Math.sin(a)*r).toFixed(1)}`; };
+  let grid='';
+  [0.33,0.66,1].forEach(f=>{ grid += `<polygon points="${axes.map((_,i)=>pt(i,R*f)).join(' ')}" fill="none" stroke="rgba(126,141,176,.28)"/>`; });
+  const spokes = axes.map((_,i)=>`<line x1="${cx}" y1="${cy}" x2="${pt(i,R).split(',')[0]}" y2="${pt(i,R).split(',')[1]}" stroke="rgba(126,141,176,.28)"/>`).join('');
+  const labels = axes.map((t,i)=>{ const a=-Math.PI/2+i*2*Math.PI/axes.length;
+    return `<text x="${(cx+Math.cos(a)*(R+14)).toFixed(1)}" y="${(cy+Math.sin(a)*(R+14)+3).toFixed(1)}" text-anchor="middle" fill="#7e8db0" font-size="10">${t}</text>`; }).join('');
+  const poly = `<polygon points="${axes.map((_,i)=>pt(i,R*val)).join(' ')}" fill="rgba(78,140,255,.30)" stroke="#4e8cff" stroke-width="1.5"/>`;
+  el.innerHTML = `<svg viewBox="0 0 270 170" style="height:170px">${grid}${spokes}${poly}${labels}</svg>`;
+}
+
+/* ===================== 中央 2.5D 场景 ===================== */
+function scene(){
+  const host=document.getElementById('scene3d');
+  if(typeof Orbit3D==='undefined'){
+    host.textContent='三维视图引擎未加载 · 请检查部署目录是否完整';
+    return;
+  }
+  /* ★ 大屏其它图表在无真相源时用示意值并标注；三维能流图取不到量测就
+     一律标「未接入」，不把示意值冒充成现场读数画进可旋转的场景里。 */
+  const ov = live ? { power: live.power, battery: { soc: live.soc },
+                      time: live.time, state: live.state || '—',
+                      scenario_name: live.scenarioName } : null;
+  Orbit3D.acquire('site-bigscreen', host, {
+    scene:'site', data:ov,
+    note: live ? '数据已接入 · 平台当前数据集'
+               : '数据未接入 · 大屏其它图表为示意值'
+  });
+}
+
+/* ===================== 渲染主流程 ===================== */
+const PW_COLORS = { grid:'#3ee6ff', pv:'#a06bff', bat:'#35e08c', load:'#ffb03e' };
+async function render(){
+  await boot();
+  const p = live ? live.power : DEMO.power;
+  const alarms = live ? live.alarms : null;
+  // 顶部胶囊：装机来自 DEMO 口径（后端无铭牌接口，如实用示例值）
+  document.getElementById('capPv').innerHTML = `${DEMO.pv_kwp.toFixed(2)}<small>kWp</small>`;
+  document.getElementById('capBes').innerHTML = `${DEMO.bes_kwh.toFixed(2)}<small>kWh</small>`;
+  document.getElementById('safeDays').innerHTML = `--<small>天</small>`;   // 后端无真相源，不编
+  // 故障：有真实 alarms 用真实分档，否则 DEMO
+  const bl = (alarms && alarms.by_level) || null;
+  /* ★ /api/overview 的 by_level 是 {等级: 数量} 对象，不是数组。
+     原写法 bl.find(...) 只要真接进数据就抛错，render() 中断，
+     中央三维场景因此根本没机会挂载（2026-11-15 目验实测）。两种形状都兼容。 */
+  const cnt = lv => {
+    if (!bl) return 0;
+    if (Array.isArray(bl)) return Number((bl.find(r => r.level === lv) || {n:0}).n || 0);
+    return Number(bl[lv] || 0);
+  };
+  donut(document.getElementById('faultDonut'), bl ? [
+    ['故障', cnt('FAULT')+cnt('EMERGENCY')], ['警告', cnt('WARNING')+cnt('DERATED')], ['提示', cnt('INFO')],
+  ] : DEMO.faults);
+  // 功率曲线：真实 series（失败用示意）
+  let pwSeries = [
+    { name:'光伏', color:PW_COLORS.pv, values:[] }, { name:'储能', color:PW_COLORS.bat, values:[] },
+    { name:'电网', color:PW_COLORS.grid, values:[] }, { name:'负载', color:PW_COLORS.load, values:[] },
+  ];
+  const labels = Array.from({length:36},(_,i)=>`${String(Math.floor(i*40/60)).padStart(2,'0')}:${String((i*40)%60).padStart(2,'0')}`);
+  try{
+    const s = await (await fetch('/api/series?keys=p_pv_kw,p_actual_kw,p_grid_kw,p_load_kw&points=36')).json();
+    const m = { p_pv_kw:0, p_actual_kw:1, p_grid_kw:2, p_load_kw:3 };
+    Object.entries(m).forEach(([k,idx])=>{
+      pwSeries[idx].values = (s.series && s.series[k]) || pwSeries[idx].values;
+    });
+  }catch(e){
+    pwSeries.forEach(s=>{ s.values = labels.map((_,i)=> Math.max(0, Math.sin(i/5)*80*(s.name==='负载'?1.6:1))); });
+  }
+  area(document.getElementById('pwChart'), document.getElementById('pwX'), labels, pwSeries);
+  legend(document.getElementById('pwLegend'), pwSeries);
+  // 收益统计（月）：后端无跨期聚合接口 —— 示意口径，紫柱
+  const benGroups = ['03-01','03-02','03-03','03-04','03-05','03-06','03-07'];
+  bars(document.getElementById('benChart'), document.getElementById('benX'), benGroups,
+    [{ name:'收益', color:'#a06bff', values:[-40,-65,-58,-12,-160,-150,-70] }]);
+  // 评分：无真相源 → 不编
+  document.getElementById('scoreNum').innerHTML = `--<small> 分</small>`;
+  radar(document.getElementById('radar'), null);
+  // 电量统计：有 /api/energy 用真实，否则示意
+  let enSeries = [
+    { name:'充电量', color:PW_COLORS.bat, values:[] }, { name:'放电量', color:PW_COLORS.pv, values:[] },
+    { name:'总收益', color:'#ffb03e', values:[] }, { name:'电网电量', color:PW_COLORS.grid, values:[] },
+  ];
+  let enGroups = ['04-01','04-02','04-03','04-04','04-05','04-06','04-07'];
+  try{
+    const en = await (await fetch('/api/energy')).json();
+    const items = (en.items||[]).slice(0,7);
+    if(items.length){
+      enGroups = items.map(r=>(r.date||'').slice(5));
+      enSeries[0].values = items.map(r=>r.charge_kwh||0);
+      enSeries[1].values = items.map(r=>r.discharge_kwh||0);
+      enSeries[2].values = items.map(r=>r.net_benefit_cny||0);
+      enSeries[3].values = items.map(r=>r.load_kwh||0);
+    }
+  }catch(e){}
+  if(!enSeries[0].values.length){
+    enSeries[0].values = [420,380,460,300,520,480,350];
+    enSeries[1].values = [380,340,420,260,480,430,300];
+    enSeries[2].values = [120,90,150,60,200,170,100];
+    enSeries[3].values = [900,860,940,780,1020,980,840];
+  }
+  bars(document.getElementById('enChart'), document.getElementById('enX'), enGroups, enSeries);
+  legend(document.getElementById('enLegend'), enSeries);
+  scene();
+}
+render();
+setInterval(render, 15000);
+
+/* 「概览」页签 = 退出大屏的出口：大屏是整屏接管（2026-11-15 定稿），
+   点它导航回平台壳的总览页（会话在同一个 localStorage，无需重新登录）。 */
+const overviewTab = document.getElementById('overviewTab');
+if (overviewTab) {
+  overviewTab.addEventListener('click', () => {
+    location.href = 'index.html#/overview';
+  });
+}
+document.querySelectorAll('.seg').forEach(seg=>{
+  seg.addEventListener('click',e=>{
+    if(e.target.tagName!=='BUTTON')return;
+    seg.querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===e.target));
+  });
+});
+</script>
+</body>
+</html>

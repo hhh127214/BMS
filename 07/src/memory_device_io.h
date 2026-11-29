@@ -26,6 +26,7 @@
 #pragma once
 
 #include "device_io.h"
+#include "config/tou_config.h"   // M1：电价改由平台模板导出的编译期常量提供
 
 #include <algorithm>
 #include <cmath>
@@ -210,7 +211,7 @@ public:
         const double h = std::fmod(now, 86400.0) / 3600.0;
         const bool valley = (h < 8.0 || h >= 22.0);
         out.pricing.cur_tou_type  = valley ? TouType::kValley : TouType::kPeak;
-        out.pricing.cur_tou_price = valley ? 0.30 : 0.90;
+        out.pricing.cur_tou_price = ems_tou_price_two_tier(valley);
 
         return get(mem_point::kStaValid) > 0.5;
     }

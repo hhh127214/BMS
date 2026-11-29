@@ -1,56 +1,65 @@
 /* =====================================================================
    15/ — 平台界面样式
-   浅色 SaaS 主题（参考 Shopeers 风格）：
-   · 白侧栏 / 白顶栏，内容区浅灰底 #F2F4F9
-   · 主色数据蓝 #2E6BE6（加深态 #1F56C4）
-   · 白卡片：14px 圆角、无边框、软阴影
+   深色主题（2026-11-15 起，对齐 bigscreen.css 深海军蓝 + 青色荧光）：
+   · 深侧栏 / 深顶栏，内容区近黑深蓝底 #04070f
+   · 主色青色荧光 #3EE6FF（加深态 #2EC4E0），青底按钮用深字 #06121F
+   · 深蓝卡片：14px 圆角、蓝色低透边框、深阴影
    零依赖、无外部字体。
+
+   ★ 深色大屏主题：见 assets/bigscreen.css（同名变量覆盖 + 局部增强），
+     由 index.html 追加引用后全站生效。这里保持浅色为**默认值**，
+     深色是覆盖层 —— 回退只需去掉 index.html 里那一行 <link>。
    ===================================================================== */
 
 :root {
-  /* ---- 框架区（侧栏 / 顶栏，白） ---- */
-  --chrome:        #FFFFFF;
-  --chrome-deep:   #F3F5F9;
-  --chrome-3:      #EEF1F6;
-  --line-dark:     #E7EBF2;
-  --line-dark-soft:#EEF1F6;
+  /* ---- 框架区（侧栏 / 顶栏，深海军蓝） ---- */
+  --chrome:        #070d1c;
+  --chrome-deep:   #0a1428;
+  --chrome-3:      #0d1a33;
+  --line-dark:     rgba(64,150,255,.24);
+  --line-dark-soft:rgba(64,150,255,.14);
 
-  --ink:           #1B2432;   /* 框架区主文字 */
-  --ink-2:         #5B6472;
-  --ink-3:         #9AA3B2;
+  --ink:           #e2ecff;
+  --ink-2:         #8ba3c9;
+  --ink-3:         #51688e;
 
-  /* ---- 内容区（浅灰底 + 白卡） ---- */
-  --paper:         #F2F4F9;
-  --card:          #FFFFFF;
-  --card-2:        #F5F7FB;
-  --line:          #E7EBF2;
-  --line-soft:     #EEF1F6;
+  /* ---- 内容区（近黑深蓝底 + 深蓝卡） ---- */
+  --paper:         #04070f;
+  --card:          #0a1428;
+  --card-2:        #0d1a33;
+  --line:          rgba(64,150,255,.20);
+  --line-soft:     rgba(64,150,255,.12);
 
-  --text:          #1B2432;
-  --text-2:        #5B6472;
-  --text-3:        #9AA3B2;
+  --text:          #e2ecff;
+  --text-2:        #8ba3c9;
+  --text-3:        #51688e;
 
-  /* ---- 主色蓝 ---- */
-  --accent:        #2E6BE6;
-  --accent-2:      #1F56C4;
-  --accent-soft:   #EAF0FF;
+  /* ---- 主色（青色荧光） ---- */
+  --accent:        #3ee6ff;
+  --accent-2:      #2ec4e0;
+  --accent-soft:   rgba(62,230,255,.12);
 
-  /* ---- 状态色（白底可读） ---- */
-  --ok:            #16A34A;
-  --warn:          #D97706;
-  --bad:           #DC2626;
-  --info:          #4E6FA8;
+  /* ---- 状态色（深底高亮荧光） ---- */
+  --ok:            #3ae6a2;
+  --warn:          #ffc14d;
+  --bad:           #ff5d6c;
+  --info:          #6fb3ff;
 
-  /* ---- 图表序列 ---- */
-  --c-load:        #2E6BE6;
-  --c-pv:          #E8B93E;
-  --c-grid:        #E8834D;
-  --c-bat:         #22B07D;
+  /* ---- 图表序列（高饱和，深底可读） ---- */
+  --c-load:        #3ee6ff;
+  --c-pv:          #ffc14d;
+  --c-grid:        #ff8a5c;
+  --c-bat:         #3ae6a2;
 
   --r:         14px;
   --r-sm:      8px;
-  --shadow:    0 1px 2px rgba(23,31,48,.04), 0 6px 20px rgba(23,31,48,.06);
+  --shadow:    0 0 0 1px rgba(64,150,255,.08), 0 8px 28px rgba(0,0,0,.5);
   --mono:      ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  /* ★ 能量流图箭头杆内文字描边：深色主题用亮描边压深字 */
+  --flow-stroke: rgba(7,13,28,.5);
+  /* ★ 高亮细节色：深色下用亮白（与浅色一致），不随 --card 变深 */
+  --flow-ink: #eaf2ff;
 }
 
 * { box-sizing: border-box; }
@@ -65,6 +74,21 @@ html, body {
 }
 
 .hidden { display: none !important; }
+
+/* 首帧中性遮罩（方案 B）：盖住异步验 token 的空档，避免退出大屏后冷启动闪登录页。
+   boot() 里 showLogin()/enterApp() 都会关掉它；正常路径用户看不到它之外的东西。 */
+.boot-mask {
+  position: fixed; inset: 0; z-index: 9999;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 18px;
+  background: var(--paper); color: var(--text);
+}
+.boot-spinner {
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 3px solid var(--line-soft); border-top-color: var(--accent);
+  animation: boot-spin .8s linear infinite;
+}
+@keyframes boot-spin { to { transform: rotate(360deg); } }
 
 /* ------------------------------- 登录 ------------------------------- */
 .login-view {
@@ -85,7 +109,7 @@ html, body {
   border: 1px solid var(--line-soft);
   border-radius: 16px;
   padding: 30px 30px 24px;
-  box-shadow: 0 12px 40px rgba(23,31,48,.10);
+  box-shadow: 0 12px 40px rgba(0,0,0,.5);
 }
 
 .login-brand { display: flex; align-items: center; gap: 13px; margin-bottom: 24px; }
@@ -111,7 +135,7 @@ html, body {
   width: 100%; padding: 11px;
   background: var(--accent);
   border: none; border-radius: var(--r-sm);
-  color: #fff; font-size: 14px; font-weight: 600; letter-spacing: 2px;
+  color: #06121f; font-size: 14px; font-weight: 600; letter-spacing: 2px;
   cursor: pointer; transition: background .15s;
 }
 .btn-primary:hover { background: var(--accent-2); }
@@ -119,18 +143,6 @@ html, body {
 
 .login-err { color: var(--bad); font-size: 13px; min-height: 20px; margin: 10px 0 0; }
 
-.login-hint {
-  margin-top: 20px; padding-top: 16px;
-  border-top: 1px solid var(--line-soft);
-  font-size: 12px; color: var(--text-3);
-}
-.login-hint p { margin: 0 0 6px; }
-.login-hint code {
-  background: var(--card-2); padding: 1px 5px; border-radius: 4px;
-  font-family: var(--mono); color: var(--text-2);
-}
-.login-hint .warn { color: var(--warn); margin: 0; }
-.login-foot { font-size: 12px; color: var(--text-3); margin: 0; }
 
 /* ------------------------------- 布局 ------------------------------- */
 .app-view { display: flex; height: 100vh; overflow: hidden; }
@@ -201,7 +213,7 @@ html, body {
   width: 32px; height: 32px; flex: 0 0 32px;
   border-radius: 50%; background: var(--accent);
   display: flex; align-items: center; justify-content: center;
-  font-weight: 600; font-size: 14px; color: #fff;
+  font-weight: 600; font-size: 14px; color: #06121f;
 }
 .side-user .role { font-size: 11.5px; color: var(--ink-3); }
 .btn-ghost {
@@ -259,7 +271,7 @@ html, body {
   color: var(--ink-2); font-size: 12.5px; cursor: pointer;
   transition: color .2s ease;
 }
-.seg button.active { color: #fff; font-weight: 600; }
+.seg button.active { color: #06121f; font-weight: 600; }
 .seg .seg-ind {
   position: absolute; top: 3px; bottom: 3px; left: 0; width: 0;
   border-radius: 7px; background: var(--accent);
@@ -352,7 +364,7 @@ body.mdl-open { overflow: hidden; }   /* 弹层开着时不让背后的页面跟
 .p-bad  { background: rgba(220,38,38,.10);  color: var(--bad); }
 .p-info { background: var(--accent-soft);   color: var(--accent); }
 .p-mute { background: rgba(91,100,114,.10); color: var(--text-2); }
-.p-accent { background: var(--accent); color: #fff; }
+.p-accent { background: var(--accent); color: #06121f; }
 
 .mode-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; line-height: 1.6; }
 
@@ -371,7 +383,13 @@ table.tbl tr:last-child td { border-bottom: none; }
 table.tbl tr:hover td { background: var(--card-2); }
 table.tbl td.num, table.tbl th.num { text-align: right; font-variant-numeric: tabular-nums; }
 table.tbl td.mono { font-family: var(--mono); font-size: 12px; }
-.tbl-wrap { max-height: 460px; overflow-y: auto; }
+.tbl-wrap { max-height: 460px; overflow-y: auto; overflow-x: auto; }
+/* 列多的表（设备清册 11 列）：不折行，放不下就横向滚。
+   折行会让每一行高度各不相同，一屏看下去对不齐列，比挤更难读。 */
+.tbl-wide table.tbl td, .tbl-wide table.tbl th { white-space: nowrap; }
+/* 收益分析「能量统计」与并排「经济性明细」等高：43 行表格限高≈左边 16 行，
+   超出部分内部纵向滚动；卡片外框仍由 grid stretch 保证等高。打印时拆掉上限。 */
+.econ-tbl-scroll { max-height: 620px; overflow-y: auto; }
 
 .badge {
   display: inline-block; padding: 1px 8px; border-radius: 20px;
@@ -389,7 +407,7 @@ table.tbl td.mono { font-family: var(--mono); font-size: 12px; }
   color: var(--text-2); font-size: 12px; cursor: pointer; transition: .15s;
 }
 .btn-sm:hover { border-color: var(--accent-2); color: var(--accent); }
-.btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #06121f; }
 .btn-sm.primary:hover { background: var(--accent-2); }
 .btn-sm:disabled { opacity: .45; cursor: default; }
 
@@ -420,7 +438,7 @@ input:focus, select:focus {
   padding: 11px 18px; border-radius: var(--r-sm);
   background: var(--card); color: var(--text);
   border: 1px solid var(--line);
-  box-shadow: 0 10px 30px rgba(23,31,48,.16); font-size: 13px; max-width: 420px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.55); font-size: 13px; max-width: 420px;
 }
 .toast.ok  { border-color: var(--ok); }
 .toast.bad { border-color: var(--bad); }
@@ -430,6 +448,52 @@ input:focus, select:focus {
 /* 能量流图 */
 .flow-wrap { display: flex; justify-content: center; }
 .flow svg { max-width: 100%; height: auto; }
+
+/* =====================================================================
+   大屏总览（Pages.overviewBigscreen，仿 iSolarCloud 单站大屏布局）
+   布局骨架：顶部状态栏 + 中央大能量流图 + 左右环绕卡片。
+   颜色一律走 CSS 变量 —— 浅色主题（app.css）与深色大屏主题（bigscreen.css）
+   共用这份布局，只换取值。 */
+.bs-root { display: flex; flex-direction: column; gap: 14px; }
+.bs-topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 18px; padding: 14px 18px;
+  background: var(--card); border: 1px solid var(--line-soft);
+  border-radius: var(--r); box-shadow: var(--shadow);
+  flex-wrap: wrap;
+}
+.bs-title { display: flex; align-items: center; gap: 12px; }
+.bs-title-name {
+  font-size: 17px; font-weight: 700; letter-spacing: .5px; color: var(--text);
+}
+.bs-stats { display: flex; align-items: center; gap: 26px; flex-wrap: wrap; }
+.bs-stat { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; }
+.bs-stat-label { font-size: 11.5px; color: var(--text-3); }
+.bs-stat-val {
+  font-size: 20px; font-weight: 700; color: var(--text);
+  font-variant-numeric: tabular-nums; letter-spacing: .3px;
+}
+.bs-stat-val.ok { color: var(--ok); }
+.bs-stat-val.warn { color: var(--warn); }
+.bs-stat-val.accent { color: var(--accent); }
+
+.bs-main { display: grid; grid-template-columns: 280px 1fr 280px; gap: 14px; align-items: start; }
+.bs-col { display: flex; flex-direction: column; gap: 14px; }
+.bs-flow {
+  display: flex; justify-content: center; align-items: center;
+  background: var(--card); border: 1px solid var(--line-soft);
+  border-radius: var(--r); box-shadow: var(--shadow);
+  padding: 12px; min-height: 420px;
+}
+.bs-flow-inner { width: 100%; }
+.bs-flow-inner svg { width: 100%; height: auto; }
+
+@media (max-width: 1100px) {
+  .bs-main { grid-template-columns: 1fr; }
+  .bs-col { flex-direction: row; flex-wrap: wrap; }
+  .bs-col .card { flex: 1 1 220px; }
+}
+
 
 /* 粗箭头杆内的流动光带（.flow-sweep）。
    不再用"虚线在跑"表达流向：光带是圆头短划（dasharray 30 70），
@@ -468,7 +532,11 @@ input:focus, select:focus {
 /* 右列竖叠卡（储能与闭环 / 全天 SOC 走势）：间距与全站 .grid 的 14px 一致。
    ★ 必须 align-content:start —— 否则栅格把该列多出来的高度摊到各行，
      两张卡会被拉高留白，看着比左边那块"虚"。 */
-.rt-col { display: grid; align-content: start; gap: 14px; }
+.rt-col { display: flex; flex-direction: column; gap: 14px; }
+/* ★ 右列（储能与闭环 + SOC 走势）作为 .g-2-1 的网格项默认被拉伸到行高：
+   末卡弹性吃掉剩余高度，两列底边对齐 —— 否则 SOC 卡下方留一段空洞，
+   和下面全宽的「设备实时量」衔接不上。 */
+.rt-col > :last-child { flex: 1 1 auto; min-height: 0; }
 .rt-batt { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
 .rt-batt-info { flex: 1; min-width: 195px; display: flex; flex-direction: column; gap: 7px; }
 .rt-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12.5px; }
@@ -615,6 +683,19 @@ input:focus, select:focus {
 
 /* 页头：刷新徽章靠右对齐 */
 .page-head { position: relative; }
+/* 总览右上角「大屏」入口：进入整屏接管的大屏总览。
+   位置与 live-badge 同列（右缘 22px），但徽章贴底、按钮贴顶，不重叠。 */
+.btn-bigscreen {
+  position: absolute; right: 22px; top: 18px;
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 14px; border-radius: 18px;
+  background: linear-gradient(180deg, #3f6fd8, #2a4fa8);
+  border: 1px solid #5b8dff; color: #fff;
+  font-size: 12.5px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 0 10px rgba(78, 140, 255, .35);
+}
+.btn-bigscreen:hover { filter: brightness(1.15); }
+.btn-bigscreen:active { filter: brightness(.92); }
 .live-badge {
   position: absolute; right: 22px; bottom: 4px;
   display: inline-flex; align-items: center; gap: 6px;
@@ -694,6 +775,7 @@ input:focus, select:focus {
   table.tbl th, table.tbl td { padding: 5px 6px; }
   table.tbl tr { break-inside: avoid; }
   .tbl-wrap, .pm-wrap { max-height: none !important; overflow: visible !important; }
+  .econ-tbl-scroll { max-height: none !important; overflow: visible !important; }
 
   .print-head { display: block !important; }
   a[href]::after { content: ''; }
@@ -778,3 +860,212 @@ input:focus, select:focus {
            background: var(--paper); border-top: 1px solid var(--line); }
 .wz-grow { flex: 1 1 auto; }
 .wz-hintline { font-size: 12px; color: var(--text-3); }
+
+/* ============ 正式后台风组件（仿 iSolarCloud 内页布局，颜色全走变量） ============ */
+/* 页面顶部工具栏：时间粒度 tab + 日期 + 选择指标 + 导出图标（图5/9/10） */
+.ptool { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+         padding:10px 14px; background:var(--card); border:1px solid var(--line);
+         border-radius:var(--r-sm); }
+.ptool .grow { flex:1 1 auto; }
+.ptool .ico-btn { width:30px; height:30px; display:inline-flex; align-items:center;
+         justify-content:center; border:1px solid var(--line); border-radius:6px;
+         background:var(--card); color:var(--text-2); cursor:pointer; }
+.ptool .ico-btn:hover { color:var(--accent); border-color:var(--accent); }
+.ptool select, .ptool input[type=text] { height:30px; border:1px solid var(--line);
+         border-radius:6px; background:var(--card); color:var(--text); padding:0 8px; font-size:12.5px; }
+
+/* 设备卡片网格（图3）：状态徽标 + 关键指标 2x2 */
+.devcards { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:12px; }
+.devcard { background:var(--card); border:1px solid var(--line); border-radius:var(--r-sm);
+           padding:12px 14px; display:flex; flex-direction:column; gap:8px; }
+.devcard:hover { border-color:var(--accent); }
+.devcard .dc-head { display:flex; align-items:center; gap:8px; }
+.devcard .dc-name { font-weight:600; font-size:13.5px; color:var(--text); flex:1 1 auto;
+           overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.devcard .dc-type { font-size:11px; color:var(--text-3); }
+.devcard .dc-grid { display:grid; grid-template-columns:1fr 1fr; gap:6px 10px; }
+/* ★ 指标格：键在上、值在下，两行都不许换行。
+   原来是「键 值」左右排，卡片窄到 240px（两列各约 100px）时
+   「有功功率 254.7 kW」被拆成三行 —— 六台设备都有了实时值才暴露，
+   以前只有 BMS 一台带指标，挤不开也看不出来。 */
+.devcard .dc-m { display:flex; flex-direction:column; gap:1px; font-size:12px; min-width:0; }
+.devcard .dc-m .k { color:var(--text-3); font-size:11px; white-space:nowrap;
+                    overflow:hidden; text-overflow:ellipsis; }
+.devcard .dc-m .v { color:var(--text); font-family:var(--mono); white-space:nowrap;
+                    overflow:hidden; text-overflow:ellipsis; }
+.devcard .dc-foot { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.devcard .dc-foot { font-size:11px; color:var(--text-3); border-top:1px dashed var(--line);
+           padding-top:6px; }
+
+/* 曲线指标表（图5/9/10 下方）：指标 / 样式 / 显示 / 操作 */
+.imetric { width:100%; border-collapse:collapse; font-size:12.5px; }
+.imetric th { text-align:left; font-weight:500; color:var(--text-3); font-size:11.5px;
+         padding:6px 10px; border-bottom:1px solid var(--line); }
+.imetric td { padding:7px 10px; border-bottom:1px solid var(--line); color:var(--text); }
+.imetric tr:last-child td { border-bottom:none; }
+.imetric .sw { width:14px; height:14px; border-radius:3px; display:inline-block; vertical-align:middle; }
+.imetric select { height:26px; border:1px solid var(--line); border-radius:5px;
+         background:var(--card); color:var(--text); font-size:12px; padding:0 6px; }
+
+/* 报表顶部累计 KPI 条（图11）：一排大数字 */
+.rkpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:0;
+         background:var(--card); border:1px solid var(--line); border-radius:var(--r-sm);
+         padding:14px 6px; }
+.rkpis .rk { text-align:center; padding:2px 10px; border-right:1px solid var(--line); }
+.rkpis .rk:last-child { border-right:none; }
+.rkpis .rk .l { font-size:11.5px; color:var(--text-3); margin-bottom:5px; }
+.rkpis .rk .v { font-size:21px; font-weight:650; color:var(--text); font-family:var(--mono); }
+.rkpis .rk .u { font-size:11px; color:var(--text-3); margin-left:3px; font-weight:400; }
+
+/* 告警工具栏（图13）：tab + 一行筛选控件 */
+.atabs { display:flex; gap:2px; border-bottom:1px solid var(--line); margin-bottom:12px; }
+.atabs button { border:none; background:none; padding:9px 16px; font-size:13.5px;
+         color:var(--text-2); cursor:pointer; border-bottom:2px solid transparent; margin-bottom:-1px; }
+.atabs button.active { color:var(--accent); font-weight:600; border-bottom-color:var(--accent); }
+
+/* =====================================================================
+   【正式化视觉基座】仿 iSolarCloud 内页 —— 覆盖核心组件，全站 12 页生效
+   （追加在尾部 = 同权重后写覆盖，原定义不动、可整体回退）
+   ★ 颜色一律走 CSS 变量：浅色（app.css 默认）与深色（bigscreen.css）
+     共用这份布局，只换取值。
+   ===================================================================== */
+
+/* 页面标题栏：卡片感 + 下分隔线 + 大标题 */
+.page-head { padding: 18px 24px 12px; background: var(--chrome); border-bottom: 1px solid var(--line); }
+.page-head h1 { font-size: 19px; font-weight: 700; color: var(--text); }
+.page-head p  { color: var(--text-2); }
+
+/* 内容区：留出呼吸感 */
+.content { padding: 18px 24px 32px; background: var(--paper); }
+
+/* 卡片：实边框 + 更圆润 + 标题下分隔色带 */
+.card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(0,0,0,.4);
+}
+.card-head { padding-bottom: 10px; border-bottom: 1px solid var(--line-soft); margin-bottom: 14px; }
+.card-head h2 { font-size: 14px; font-weight: 700; color: var(--text); }
+.card-head h2::before { content:''; display:inline-block; width:4px; height:14px;
+  background:var(--accent); border-radius:2px; margin-right:8px; vertical-align:-2px; }
+
+/* KPI 大数字：32px 加粗，单位角标，标签更强 */
+.kpi .label { font-size: 12.5px; color: var(--text-2); font-weight: 500; }
+.kpi .value { font-size: 30px; font-weight: 750; letter-spacing: -1px; }
+
+/* 表格：表头着色 + 斑马纹 */
+table.tbl th {
+  background: var(--accent); color: #fff;
+  font-size: 11.5px; font-weight: 600; letter-spacing: .03em;
+  text-transform: none;
+  padding: 9px 10px; border-bottom: none;
+}
+table.tbl td { padding: 10px; border-bottom: 1px solid var(--line-soft); }
+table.tbl tbody tr:nth-child(even) td { background: var(--card-2); }
+table.tbl tr:hover td { background: var(--accent-soft); }
+
+/* 按钮实心化 */
+.btn-sm { border-radius: 6px; font-weight: 500; }
+.btn-sm.primary { background: var(--accent); color:#fff; border-color: var(--accent); }
+.btn-sm.primary:hover { background: var(--accent-2); border-color: var(--accent-2); }
+
+/* 侧栏选中项：实心色条更醒目 */
+.nav button.active { background: var(--accent); color:#fff; }
+.nav button.active::before { display:none; }
+.nav button.active svg { opacity: 1; }
+
+/* =====================================================================
+   【iSolarCloud 手册版式基座】2026-11-08 —— 按官方手册截图对齐
+   image50 概览 / image52 设备 / image100 曲线 / image180 收益 / image291 报表
+   ===================================================================== */
+:root {
+  --paper: #04070f;            /* 深色主题下与主调色板一致（原浅色残留已清） */
+  --line:  rgba(64,150,255,.20);
+}
+
+/* 顶部状态过滤胶囊条（image52）：全部/正常/告警/离线，白卡内横排 */
+.filter-pills { display:flex; gap:10px; flex-wrap:wrap; }
+.fpill { flex:1 1 150px; min-width:140px; display:flex; align-items:center; gap:10px;
+  background:var(--card); border:1px solid var(--line); border-radius:10px;
+  padding:12px 14px; cursor:pointer; transition:border-color .15s, box-shadow .15s; }
+.fpill:hover { border-color:var(--accent); }
+.fpill.active { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-soft); }
+.fpill .fp-ic { width:34px; height:34px; border-radius:9px; display:flex;
+  align-items:center; justify-content:center; font-size:15px; flex:0 0 34px; }
+.fpill .fp-t { flex:1 1 auto; min-width:0; }
+.fpill .fp-t .l { font-size:12.5px; color:var(--text-2); }
+.fpill .fp-t .n { font-size:19px; font-weight:700; color:var(--text); font-family:var(--mono); }
+.fpill .fp-arrow { color:var(--text-3); font-size:15px; }
+
+/* 概览 hero 区（image50）：左 2.5D 能量流 + 右信息栏 */
+.hero { display:grid; grid-template-columns:minmax(0,1.7fr) minmax(260px,1fr); gap:18px; }
+@media (max-width: 980px) { .hero { grid-template-columns:1fr; } }
+.hero-info { display:flex; flex-direction:column; gap:18px; }
+.hero-info .hi-block .l { font-size:12.5px; color:var(--text-3); margin-bottom:4px; }
+.hero-info .hi-block .v { font-size:15px; font-weight:600; color:var(--text); }
+.hero-info .hi-block .v.big { font-size:26px; font-weight:750; letter-spacing:-.5px; }
+.hero-info .hi-block .v.big small { font-size:12.5px; font-weight:400; color:var(--text-3); margin-left:4px; }
+.hero-info .hi-link { color:var(--text-3); font-size:13px; margin-left:6px; }
+
+/* 手册式页头工具栏（image100/291）：日期导航 + tab + 图标按钮 */
+.mtool { display:flex; align-items:center; gap:12px; flex-wrap:wrap;
+  background:var(--card); border:1px solid var(--line); border-radius:10px;
+  padding:10px 14px; margin-bottom:14px; }
+.mtool .mseg { display:flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+.mtool .mseg button { border:none; background:var(--card); padding:7px 16px; font-size:13px;
+  color:var(--text-2); cursor:pointer; border-right:1px solid var(--line); }
+.mtool .mseg button:last-child { border-right:none; }
+.mtool .mseg button.active { background:var(--accent-soft); color:var(--accent); font-weight:600; }
+.mtool .mdate { display:flex; align-items:center; gap:8px; border:1px solid var(--line);
+  border-radius:8px; padding:6px 12px; font-size:13px; color:var(--text); }
+.mtool .mdate button { border:none; background:none; cursor:pointer; color:var(--text-3);
+  font-size:14px; padding:0 4px; }
+.mtool .mdate button:hover { color:var(--accent); }
+.mtool select { height:32px; border:1px solid var(--line); border-radius:8px;
+  background:var(--card); color:var(--text); padding:0 10px; font-size:13px; }
+.mtool .mico { display:flex; gap:8px; margin-left:auto; }
+.mtool .mico button { width:32px; height:32px; border:1px solid var(--line); border-radius:8px;
+  background:var(--card); color:var(--text-2); cursor:pointer; font-size:14px; }
+.mtool .mico button:hover { color:var(--accent); border-color:var(--accent); }
+.mtool .mbtn { height:32px; padding:0 16px; border:1px solid var(--accent); border-radius:8px;
+  background:var(--card); color:var(--accent); font-size:13px; cursor:pointer; }
+.mtool .mbtn:hover { background:var(--accent-soft); }
+.mtool .grow { flex:1 1 auto; }
+.mtool .ico-btn { width:32px; height:32px; display:inline-flex; align-items:center;
+  justify-content:center; border:1px solid var(--line); border-radius:8px;
+  background:var(--card); color:var(--text-2); cursor:pointer; font-size:14px; }
+.mtool .ico-btn:hover { color:var(--accent); border-color:var(--accent); }
+
+/* 双轴图例条（image100） */
+.legend-row { display:flex; justify-content:center; gap:22px; padding:10px 0 4px; flex-wrap:wrap; }
+.legend-row .lg { display:flex; align-items:center; gap:7px; font-size:12.5px; color:var(--text-2); }
+.legend-row .lg i { width:10px; height:10px; border-radius:50%; display:inline-block; }
+
+/* 收益/报表 顶部累计 KPI 条（image180）：浅灰底横排，分隔线 */
+.stat-strip { display:flex; flex-wrap:wrap; background:var(--card-2);
+  border:1px solid var(--line); border-radius:10px; padding:16px 8px; }
+.stat-strip .ss { flex:1 1 150px; text-align:left; padding:2px 22px; border-right:1px solid var(--line); }
+.stat-strip .ss:last-child { border-right:none; }
+.stat-strip .ss .l { font-size:12.5px; color:var(--text-2); margin-bottom:6px; }
+.stat-strip .ss .v { font-size:24px; font-weight:750; color:var(--text); letter-spacing:-.5px; }
+.stat-strip .ss .v small { font-size:12px; font-weight:400; color:var(--text-3); margin-left:4px; }
+
+/* 装配视图 · 部件清单（19 项，必须可换行；色点是状态，不是装饰 —— 与徽标同一张表） */
+.asm-pick { display:flex; flex-direction:column; gap:7px; margin-bottom:10px;
+  padding-bottom:9px; border-bottom:1px solid var(--line-soft); }
+.asm-pick-grp { display:flex; align-items:flex-start; gap:9px; }
+.asm-pick-lb { flex:0 0 92px; color:var(--text-3); font-size:11.5px; padding-top:4px; }
+.asm-pick-items { display:flex; flex-wrap:wrap; gap:5px; min-width:0; }
+.asm-chip { display:inline-flex; align-items:center; gap:5px; cursor:pointer;
+  padding:3px 9px; border-radius:11px; font-size:11.5px; line-height:1.5;
+  background:var(--card-2); color:var(--text-2); border:1px solid var(--line); }
+/* hover 与选中必须不同色：同用强调色时，鼠标停在哪看起来就像同时选了两个 */
+.asm-chip:hover { border-color:var(--text-3); color:var(--text); }
+.asm-chip.on { background:var(--accent-soft); border-color:var(--accent);
+  color:var(--text); font-weight:600; }
+.asm-dot { width:6px; height:6px; border-radius:50%; display:inline-block; flex:0 0 6px; }
+.d-ok { background:var(--ok); }
+.d-bad { background:var(--bad); }
+.d-info { background:var(--info); }
+.d-mute { background:var(--text-3); }
+@media print { .asm-pick { break-inside:avoid; } }

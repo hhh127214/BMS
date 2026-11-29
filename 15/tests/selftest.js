@@ -123,14 +123,16 @@ const uiCode = stripComments(uiJs);
 const pagesCode = stripComments(pagesJs);
 
 /* 引用顺序：api.js 必须先于 app.js（后者启动时要调 API），ui.js 先于 pages.js
-   （后者用 h/fmt）。assembly.js 夹在中间：pages.js 的两个新页要读它的 ASSEMBLY，
-   它自己不依赖任何东西。 */
+   （后者用 h/fmt）。orbit3d.js 也必须先于 pages.js —— 总览 / 装配视图在
+   页面函数里就要调 Orbit3D.acquire()；它只暴露一个全局命名空间，不依赖别的脚本。
+   assembly.js 夹在中间：pages.js 要读它的 ASSEMBLY。 */
 const refs = [...indexHtml.matchAll(/<script\s+src="([^"]+)"><\/script>/g)].map(m => m[1]);
-t.eq(refs, ['assets/api.js', 'assets/ui.js', 'assets/assembly.js',
-            'assets/pages.js', 'assets/app.js'], '脚本引用顺序正确');
+t.eq(refs, ['assets/api.js', 'assets/ui.js', 'assets/orbit3d.js',
+            'assets/assembly.js', 'assets/pages.js', 'assets/app.js'],
+     '脚本引用顺序正确（三维引擎先于 pages.js）');
 
 const cssRefs = [...indexHtml.matchAll(/<link\s+[^>]*href="([^"]+)"/g)].map(m => m[1]);
-t.eq(cssRefs, ['assets/app.css'], '样式表引用正确');
+t.eq(cssRefs, ['assets/app.css', 'assets/bigscreen.css'], '样式表引用正确');
 
 // 离线可用：不允许任何外部主机
 /* ★ XML 命名空间**不是**网络资源：
@@ -215,8 +217,10 @@ t.eq(missing, [], '前端调用的接口后端全部存在');
 // 后端有 /api/energy-flow（overview 的语义化别名，同一 handler），
 // 前端不单独调它 —— 能量流四个量已随 overview 一次返回。这里两个都验证。
 t.ok(backRoutes.includes('/api/energy-flow'), '后端提供 /api/energy-flow');
-t.ok(/energyFlow\(\{[\s\S]{0,200}?pv_kw[\s\S]{0,200}?load_kw[\s\S]{0,200}?grid_kw[\s\S]{0,200}?battery_kw/.test(pagesJs),
-  '前端用 overview 的四个功率量喂能量流图');
+t.ok(/Orbit3D\.acquire\('site-overview'[\s\S]{0,120}?data: d/.test(pagesJs),
+  '总览把 overview 的当前一拍直接喂给站级三维能流视图');
+t.ok(/energyFlow\(fargs\)/.test(pagesJs),
+  '★ 实时监控仍沿用二维能流（用户只要求换总览 / 大屏 / 装配视图）');
 t.ok(/\/api\/export\//.test(apiJs), '前端覆盖 /api/export/');
 
 /* =====================================================================
@@ -230,7 +234,17 @@ t.head('C 页面与权限一致性');
 //   全文扫会把它们当菜单项抓进来，然后报出一串"缺图标"的假失败。
 const MENU_BLOCK = (appJs.match(/const MENU = \[([\s\S]*?)\n\];/) || ['', ''])[1];
 const menuIds = [...MENU_BLOCK.matchAll(/id:\s*'([a-z]+)',\s*name:/g)].map(m => m[1]);
-t.eq(menuIds.length, 11, '菜单项数 = 11（产品化后去掉「仿真」页）');
+/* ★ 2026-11-15 两次收敛：① 曾短暂加过第 15 项「三维设备视图」独立页，用户
+   判定方向不对 —— 三维应当**替换**总览 / 大屏总览 / 装配视图里的图，不是另设
+   板块；② 同日「大屏总览」退出侧边栏 —— 大屏是总览的全屏形态，不是平级功能
+   模块，入口收敛到总览右上角「大屏」按钮，侧边栏 14 → 13 项。
+   Pages.bigscreen 兼容桩保留（index.html#/bigscreen 旧链接仍可直达），
+   所以 Pages 导出仍 14 项、菜单 13 项，一一对应断言改为"菜单 ⊆ 导出"。 */
+t.eq(menuIds.length, 12, '菜单项数 = 12（2026-11-16 下线「策略与运维配置」，见 MENU_PARKED）');
+t.ok(!menuIds.includes('bigscreen'), '★ 侧边栏不再有「大屏总览」菜单项');
+t.ok(/async function bigscreen\(/.test(pagesJs) && /,\s*bigscreen,/.test(pagesJs)
+     && /id === 'bigscreen'/.test(appJs) && /want === 'bigscreen'/.test(appJs),
+     '★ 但保留 #/bigscreen 旧链接直达兼容（Pages 桩 + hash/enterApp 双重定向）');
 t.ok(new Set(menuIds).size === menuIds.length, '菜单 id 不重复');
 /* ★ v1.5 起「仿真」不再是产品功能（离线批量仿真是研发侧的验证手段，
    不是现场用户要按的按钮）。这条是**反向断言**：入口不许悄悄长回来 ——
@@ -240,17 +254,101 @@ t.ok(!/Pages\.sim\b/.test(appJs) && !/function sim\(/.test(pagesJs),
   'app.js / pages.js 都没有仿真页的入口与实现');
 t.ok(menuIds.includes('structure'), '菜单含「装配视图」页');
 t.ok(menuIds.includes('wiring'), '菜单含「一次接线图」页');
+t.ok(menuIds.includes('system'), '菜单含「系统自检」页');
 // 两页的 render 必须指向 Pages 里的同名函数（不是占位函数）
 t.ok(/render:\s*Pages\.structure/.test(appJs), '装配视图 render 指向 Pages.structure');
 t.ok(/render:\s*Pages\.wiring/.test(appJs), '一次接线图 render 指向 Pages.wiring');
+t.ok(/render:\s*Pages\.system/.test(appJs), '系统自检 render 指向 Pages.system');
+/* 反向守卫：新页不能是"摆个按钮但没真调接口"的假页面。
+   /api/audit/verify 之前正是这类缺口 —— 后端有实现，前端零调用。 */
+t.ok(/API\.auditVerify\(\)/.test(pagesJs), '系统自检页真的去调审计链校验（不是假按钮）');
+/* 审计卡是运维看的地方，不是研发看的地方：表名 audit_log 与源码行号
+   只会让人以为「要连数据库才能看懂」。注释里的溯源行号保留，这里只查可见文案。 */
+t.ok(pagesJs.includes('平台按哈希链逐条校验审计日志') && !pagesJs.includes('audit_log'),
+  '★ 审计链卡片文案不暴露表名 audit_log（改说「审计日志」）');
+t.ok(pagesJs.includes('本次校验本身也会记一条审计记录')
+     && !pagesJs.includes('14/src/api.py:954'),
+  '★ 校验结果说明不再指向内部源码行号');
+
+/* 策略清单显示层中文化：底层英文标识符不改写，仅渲染时映射中文名。
+   中文名权威来源是设计方案 S01-S09 表，不是前端自造词。 */
+const STRATEGY_CN_NAMES = ['BMS 禁止充放', 'BMS 请求降功率', '变压器过载限功率',
+  '需量管理', '防逆流', '光伏出力平抑', '峰谷套利', '动态预测优化', '需求响应'];
+t.ok(/const STRATEGY_CN\s*=\s*\{/.test(pagesJs), '策略清单有中文名映射表（不是把英文硬改掉）');
+t.ok(STRATEGY_CN_NAMES.every(n => pagesJs.includes("'" + n + "'")),
+  '九条中文策略名齐全（取自设计方案 S01-S09）');
+t.ok(!/title:\s*'类名'/.test(pagesJs), '不再把 C++ 类名直接展示给运维');
+
+/* 显示层最后一层残留：内部模块编号 / 英文主键不许出现在运维看得见的地方。
+   底层 strategy_id 仍是主键（上面已断言），这里只管**怎么显示**。 */
+t.ok(!/setSub\('04\//.test(pagesJs), '★ 策略页副标题不再带内部模块编号 04/');
+t.ok(/const cn = STRATEGY_CN\[r\.strategy_id\]/.test(pagesJs)
+     && pagesJs.includes('策略「${cn}」已'),
+  '启停提示用中文策略名，不把 S01_BMS_FORBID 丢给运维');
+t.ok(!/策略 \$\{r\.strategy_id\} 已/.test(pagesJs), '旧英文 ID 提示串已移除');
+
+/* 下发指令：权限判定必须真的发生。
+   后端只有收到 t_s 才去查 step_record 的 p_lower_kw/p_upper_kw（三态判定）；
+   不带则 verdict 恒 unknown —— 不报错、界面正常、判定永远没结果（静默失败）。
+   所以前端必须带时刻，并把「判定基准是哪一拍」显示出来，取不到就禁用。 */
+t.ok(/t_s:\s*basis\.t_s/.test(pagesJs),
+  '★ 下发指令带上判定基准时刻 t_s（否则 verdict 恒 unknown）');
+t.ok(/API\.overview\(ctx\.scenario,\s*ctx\.t\)/.test(pagesJs),
+  '基准时刻取自与总览同源的那一拍（API.overview 的 t_s/time）');
+t.ok(pagesJs.includes('判定基准：') && pagesJs.includes('判定基准未就绪'),
+  '★ 基准时刻显式显示在卡片上；取不到时说明原因');
+t.ok(/disabled:\s*!canWrite\s*\|\|\s*!basis/.test(pagesJs),
+  '取不到基准时刻时按钮禁用（不静默地按 unknown 下发）');
+t.ok(/ok:\s*'在权限区间内'/.test(pagesJs) && pagesJs.includes('超出权限区间')
+     && pagesJs.includes('状态闭锁，禁止调节'),
+  '判定三态 + 闭锁都有中文结论（不把后端英文枚举丢给运维）');
+
+/* 部件测点表显示层中文化：中文测点名为主行，现场设备点名降为小字（对账锚点不丢）。
+   设备点名的真相源是第 1 层点表与部件测点映射表，改它等于改点表契约。 */
+t.ok(/title:\s*'测点'/.test(pagesJs), '部件详情表主列改成「测点」（中文主行）');
+t.ok(!/title:\s*'设备点名'/.test(pagesJs), '不再把设备点名单独做一列摆在运维面前');
+t.ok(/text:\s*p\.n/.test(pagesJs) && /text:\s*p\.d/.test(pagesJs),
+  '中文测点名 p.n 与设备点名 p.d 仍在渲染（中文为主、英文小字为辅）');
+t.ok(pagesJs.includes('MEAS 遥测量') && pagesJs.includes('CMD 遥调控制'),
+  '英文点名前缀给了中文释义（MEAS / STA / CMD 不是无解释的缩写）');
+
+
+/* v1.9 新页反向守卫：不许摆一排按钮却没真调接口 / 没进菜单注册。
+   ★ 2026-11-16 该页已从侧边栏下线（用户定：先存起来，等单站/上云路线定稿再定
+     恢复还是重做）。所以这里从「在菜单里」改成「在停用区 + 代码仍在」——
+     断言方向反过来守：谁把它悄悄加回侧边栏、或者图省事把 360 行实现删掉，都要红。 */
+t.ok(!menuIds.includes('opscenter'),
+  '★ 侧边栏不再含「策略与运维配置」（2026-11-16 下线，内容存于 MENU_PARKED）');
+t.ok(/const MENU_PARKED = \[[\s\S]*id:\s*'opscenter'/.test(appJs),
+  '下线项完整存在 MENU_PARKED（不是删掉，恢复只需搬回 MENU）');
+t.ok(/render:\s*Pages\.opscenter/.test(appJs),
+  '下线项的 render 指向仍保留（搬回 MENU 即可用）');
+t.ok(/async function opscenter\(/.test(pagesJs) && /,\s*opscenter\s*\};/.test(pagesJs),
+  '★ 渲染函数与 Pages.opscenter 导出都还在（下线不删代码，可恢复）');
+t.ok(/API\.opsOverview\(\)/.test(pagesJs) && /API\.opsReview\(/.test(pagesJs),
+  '新页真的去拉 12 项能力与四项回看（不是假表格）');
+t.ok(/API\.opsAckAlarms\(/.test(pagesJs) && /API\.opsSetConfig\(/.test(pagesJs),
+  '新页真的去写故障确认与通用配置（不是只读摆设）');
+t.ok(!/LIVE_PAGES\s*=\s*\[[^\]]*'opscenter'/.test(appJs),
+  '★ 有输入框的配置页不进 LIVE_PAGES（5 s 重刷会冲掉正在敲的内容）');
+t.ok(!/innerHTML/.test((pagesJs.match(/async function opscenter\([\s\S]*?\n  \}/) || [''])[0]),
+  '★ 新页不用 innerHTML（渲染纪律）');
+
 
 // Pages 导出键：取 IIFE 收尾那句 return { a, b, ... };})();
 const pagesTail = pagesJs.match(/return \{ ([a-z0-9_,\s]+) \};\s*\}\)\(\);\s*$/m);
 const pageKeys = pagesTail
   ? pagesTail[1].split(',').map(s => s.trim()).filter(Boolean)
   : [];
-t.eq(pageKeys.length, 11, 'Pages 导出页面数 = 11（与菜单项数一致）');
-t.eq([...pageKeys].sort(), [...menuIds].sort(), '菜单项与页面函数一一对应');
+/* 14 = 菜单 12 项 + bigscreen 兼容桩 + opscenter 下线项（2026-11-16）。
+   仍是双向断言，只是把两个「故意不进菜单」的键显式列成白名单 ——
+   不是放宽成"包含"：白名单以外多一个少一个都要红。 */
+const PARKED_KEYS = ['bigscreen', 'opscenter'];
+t.eq(pageKeys.length, 14, 'Pages 导出页面数 = 14（菜单 12 项 + bigscreen 兼容桩 + opscenter 下线项）');
+t.eq([...pageKeys.filter(k => !PARKED_KEYS.includes(k))].sort(), [...menuIds].sort(),
+     '菜单 12 项与 Pages 导出双向一一对应（bigscreen / opscenter 为停用项，不进菜单）');
+t.ok(PARKED_KEYS.every(k => pageKeys.includes(k)),
+     '两个停用项的导出仍在（旧链接与恢复路径都不丢）');
 
 // 每个菜单 id 有图标
 const iconKeys = [...appJs.matchAll(/^\s{2}([a-z]+):\s+'<path|^\s{2}([a-z]+):\s+'<circle|^\s{2}([a-z]+):\s+'<rect/gm)]
@@ -286,11 +384,11 @@ t.ok(/document\.createTextNode/.test(uiJs), '子节点走 createTextNode');
 const innerHtmlPages = (pagesCode.match(/innerHTML/g) || []).length;
 const innerHtmlUi = (uiJs.match(/innerHTML/g) || []).length;
 t.eq(innerHtmlUi, 1, 'ui.js 仅 1 处 innerHTML（h() 的 html 分支）');
-t.eq(innerHtmlPages, 4, 'pages.js 仅 4 处 innerHTML（图表容器）');
+t.eq(innerHtmlPages, 7, 'pages.js 仅 7 处 innerHTML（图表容器；含 if/else 两分支各自赋值）');
 
 // 这四处必须是图表函数或静态文案，不能直接塞接口返回的字符串
 const innerTargets = [...pagesCode.matchAll(/innerHTML\s*=\s*(.{0,40})/g)].map(m => m[1]);
-t.ok(innerTargets.every(s => /^(lineChart\(|energyFlow\(|'<div class="empty">)/.test(s)),
+t.ok(innerTargets.every(s => /^(lineChart\(|energyFlow\(|barChart\(|groupedBars\(|'<div class="empty">)/.test(s)),
   'innerHTML 目标均为自绘 SVG 或静态文案');
 
 // html: 的实参必须是字符串字面量（不含来自响应的变量插值）
@@ -480,11 +578,13 @@ t.ok(/barW = FLOW_SOC\.w/.test(uiJs), 'SOC 条几何走 FLOW_SOC（patch 与重�
 t.ok(/const flowSignature = \(p\) =>/.test(pagesJs) && /energyFlowPatch\(flowSvg, fargs\)/.test(pagesJs),
      'pages.js 用结构签名决定「重建 / patch」（方向没变就不重建）');
 t.ok(!/clear\(flowHost\)/.test(pagesCode), 'pages.js 不再每拍清空重建能量流卡（否则光带动画重启）');
-t.ok(/card\('能量流', '数值为功率大小 · 方向见箭头'/.test(pagesJs),
-     '能量流副标题已改口径（方向见箭头，不再是"见各侧徽章"）');
+t.ok(/class: 'hero'/.test(pagesJs) && /Orbit3D\.acquire\('site-overview'/.test(pagesJs),
+     '总览 hero 区左图右信息栏，左侧为可旋转的站级三维能流视图');
 
 // 新样式钩子
 t.ok(/\.rt-col \{[^}]*gap: 14px/.test(css), 'app.css 有 .rt-col（右列两卡用全站同一档 14px 间距）');
+  t.ok(/\.rt-col > :last-child \{[^}]*flex: 1/.test(css), 'rt-col 末卡弹性填充（右列底边与左列对齐，不许空洞）');
+  t.ok(/样本不足（\$\{nums\.length\} 拍）/.test(uiJs), 'sparkChart 样本不足显式占位（不许空白冒充正常）');
 
 /* ------------- H 配置通道②：接入参数下发到端侧的界面契约 -------------
    后端会把接入参数原子落盘到 config/point-map/active.conn，13/ 07/ 启动时读它。
@@ -501,8 +601,8 @@ t.ok(/pm\.conn_file_exists/.test(pagesJs) && /pm\.conn_synced/.test(pagesJs),
      'pages.js 渲染落盘状态徽章（conn_file_exists / conn_synced）');
 t.ok(/active\.conn/.test(pagesJs),
      'pages.js 说明里写明端侧读的是 config/point-map/active.conn');
-t.ok(/--device modbus/.test(pagesJs),
-     'pages.js 说明里点出端侧入口（--device modbus 不必再手敲 IP）');
+t.ok(/端侧进程启动时读取/.test(pagesJs),
+     'pages.js 告知端侧会自动读取落盘配置（不必另行手敲参数）');
 t.ok(/已下发到端侧文件/.test(pagesJs) && /尚未下发到端侧文件/.test(pagesJs),
      'pages.js 区分「已下发」与「尚未下发」两种状态文案');
 
@@ -558,6 +658,43 @@ t.ok(/id="live-badge"/.test(indexHtml) && /live-badge/.test(css),
   '页头有刷新徽章（含样式）');
 t.ok(/lv-on|lv-warn/.test(css), '徽章区分正常 / 采集异常两种状态');
 
+/* ★ 弹层与 5 s 整页重建的冲突（2026-11-16 用户实测：「选择指标」开几秒就变空白）。
+   根因链：curves 在 LIVE_PAGES → 每 5 s 重建 → 重建时又调用 modal({key}) →
+   modal 按 key 复用时**无条件 clear(body)** → 内容被清空、只剩标题。
+   修法是两道：定时刷新遇到打开的弹层跳过；被非定时路径重绘时用本实例闭包重填。
+   这三条分开守，缺任何一条都会退回"空白弹层"。 */
+t.ok(/function modalOpen\(\)\s*\{\s*return !!document\.querySelector\('\.mdl\.on'\)/.test(appJs),
+  '★ 有弹层开关的判据函数（.mdl.on 是 modal() 唯一的开关信号）');
+t.ok(/if \(modalOpen\(\)\) \{ updateLiveBadge\(\); return; \}/.test(appJs),
+  '★ 弹层开着时跳过整页重建 —— 否则清掉的是用户正在勾的内容');
+t.ok(/b\.textContent = '弹层打开中 · 自动刷新已暂停（关闭后恢复）'/.test(appJs),
+  '★ 跳过刷新要在徽章上说出来（继续印「每 5 s 自动刷新」就是骗人）');
+t.ok(/function fillPicker\(\)/.test(pagesJs) && /if \(pickModal\.isOpen\(\)\) fillPicker\(\);/.test(pagesJs),
+  '★ 曲线页被重绘时用本实例闭包重填弹层（不留上一实例的按钮，否则点确定改的是已经不在页面上的图）');
+t.ok(/PREFS\.curvePickTemp = Array\.from\(pickTemp\)/.test(pagesJs)
+     && !/let pickTemp = new Set\(\);/.test(pagesJs),
+  '★ 临时勾选存 PREFS（重建一次不丢勾选）');
+
+/* ★ 报表页「日明细」筛选后消失（2026-11-16 用户实测：筛选完拿到想要的数据，
+   过几秒表就空了）。两个独立病根，各自都能单独把表弄没：
+   ① 建树期间 document.getElementById('day-tbl-host') —— 自动重刷是
+      "内存建新树 → 一次性换上"，建树时命中的是**旧树**里的同名节点，
+      表格画进马上被丢弃的子树，新卡片永远空。首次进页面更糟：文档里只有
+      "加载中…"，回查直接 null，一次都画不出来。
+   ② dayColChosen 是闭包变量 —— 每 5 s 重建即回默认五列，用户勾的列被冲掉。
+   守三条：不许再按 id 回查、宿主必须本地引用、列选择必须进 PREFS。 */
+t.eq((pagesJs.match(/document\.getElementById\(/g) || []).length, 0,
+  '★ 页面建树期间不许按 id 回查文档（auto-refresh 建的是游离树，回查到的永远是旧树）');
+t.ok(/const dayHost = h\('div', \{ id: 'day-tbl-host' \}\)/.test(pagesJs),
+  '日明细宿主节点以本地引用持有（id 仅留给定位/调试）');
+t.ok(/const hostEl = dayHost;/.test(pagesJs),
+  '★ drawDayTable 画进本实例的节点（画进旧树 = 下一拍消失）');
+t.ok(/PREFS\.reportCols = \[\.\.\.dayColChosen\]/.test(pagesJs)
+     && /saveDayCols\(\)/.test(pagesJs),
+  '★ 列选择存 PREFS（否则每 5 s 重建后回默认五列）');
+t.ok(!/let dayColChosen = new Set\(\['date'/.test(pagesJs),
+  '旧写法（闭包变量硬编码默认列）不许回来');
+
 // ★ v1.11：采集停了、"数据停在某一拍"这件事必须由徽章说出来
 //   原来是「每 5 s 自动刷新 · 更新于 <现在>」—— 那个"更新于"是**前端刷新时间**，
 //   关掉采集之后它照样每次刷新都在变，于是"数据已经停了两小时"和"正在实时采"
@@ -567,6 +704,11 @@ t.ok(/采集已停止/.test(appJs) && /数据停在/.test(appJs),
   + '那是刷新时间，不是数据时间');
 t.ok(/lv\.imported_at/.test(appJs),
   '★ 那个"数据时间"取自入库时间（imported_at），不是前端时钟');
+/* 页脚是每一页都露出来的一行：写 schema 版本号和 14/ 只会让业主问「这是什么」。
+   入库时间留着（这份报表的凭据），模块编号不给。 */
+t.ok(!appJs.includes('平台层 14/') && !appJs.includes('schema v${hh.schema_version}'),
+  '★ 页脚不再显示 schema 版本号与内部模块编号');
+t.ok(appJs.includes('数据入库于 ${hh.imported_at}'), '页脚仍保留数据入库时间（可追溯）');
 t.ok(/const frozen = run && !unhealthy/.test(appJs)
      && /lv\.state !== 'running'/.test(appJs) && /lv\.state !== 'starting'/.test(appJs),
   '★ "停住了"的判据要排除 running 与 starting —— starting 是刚起来还没跑第一拍，'
@@ -673,9 +815,9 @@ const allParts = ASSEMBLY.flatMap(a => a.parts.map(p => Object.assign({ area: a 
 const nPts = allParts.reduce((n, p) => n + (p.points || []).length, 0);
 
 t.eq(ASSEMBLY.length, 4, '装配视图 4 个部位');
-t.eq(allParts.length, 18, '装配视图 18 个部件');
-t.eq(nPts, 87, '装配视图 87 个测点');
-t.eq(mapBody.length, 87, 'CSV 数据行 = 87（与装配视图同源）');
+t.eq(allParts.length, 19, '装配视图 19 个部件');
+t.eq(nPts, 88, '装配视图 88 个测点');
+t.eq(mapBody.length, 88, 'CSV 数据行 = 88（与装配视图同源）');
 t.ok(new Set(allParts.map(p => p.id)).size === allParts.length, '部件 id 不重复');
 
 // ① 部件自洽：n 必须等于它自己 points[] 的长度（界面上写着"N 个测点"）
@@ -715,12 +857,19 @@ allParts.forEach(p => {
     if (pt.u !== String(r[I_UNIT]).trim()) ptBad.push(`${p.id}[${j}] 单位「${pt.u}」≠「${r[I_UNIT]}」`);
   });
 });
-t.eq(ptBad, [], `87 个测点逐行对齐 CSV（测点名 / 设备点名 / 单位），不符 ${ptBad.length} 处`);
+t.eq(ptBad, [], `88 个测点逐行对齐 CSV（测点名 / 设备点名 / 单位），不符 ${ptBad.length} 处`);
 
-// ④ 实时源绑定：只有 5 个部件拿得到值，其余必须显式为 null（不是"暂时空"）
-const LIVE_PARTS = ['cluster', 'cell', 'conv', 'meter', 'pv'];
+/* ④ 实时源绑定：7 个部件绑了设备，分两种成色 ——
+      cluster/cell/conv/meter/pv/load 在 /api/realtime 的 items 里有行（有值）；
+      tr 台账有 DEV-TR-01，但 h_realtime 只拼 5 台，接口里没有这台 ⇒
+      界面显示「未接入采集」。其余 12 个部件必须 dev=null（设计上没有，不是暂时空）。 */
+const LIVE_PARTS = ['cluster', 'cell', 'conv', 'load', 'meter', 'pv', 'tr'];
 t.eq(allParts.filter(p => p.dev).map(p => p.id).sort(), [...LIVE_PARTS].sort(),
-  '仅 5 个部件绑定实时设备（对应 /api/realtime 那 5 台）');
+  '7 个部件绑定实时设备（6 个有 items 行 + 变压器待接入采集）');
+t.eq(allParts.filter(p => p.dev).map(p => p.dev).sort(),
+  ['DEV-BMS-01', 'DEV-BMS-01', 'DEV-LOAD-01', 'DEV-METER-01',
+   'DEV-PCS-01', 'DEV-PV-01', 'DEV-TR-01'],
+  '绑定的设备就是台账那 6 台（BMS 占两个部件：电池簇 / 电芯）');
 allParts.filter(p => !p.dev).forEach(p =>
   t.ok(p.key === null || p.key === undefined, `无实时源的部件 ${p.id} 不绑 key`));
 
@@ -735,7 +884,7 @@ t.head('K 报表打印与告警分类');
 // ---- 打印 / 存 PDF ----
 t.ok(/@media print/.test(css), 'app.css 有 @media print（报表可打印 / 存 PDF）');
 t.ok(/window\.print\(\)/.test(pagesJs), '报表页有「打印 / 存为 PDF」入口');
-t.ok(/\.no-print/.test(css) && /class: 'no-print'/.test(pagesJs),
+t.ok(/\.no-print/.test(css) && /class: 'no-print/.test(pagesJs),
   '操作条整行带 .no-print（不进纸面）');
 
 /* ★ 打印里必须拆掉 overflow：.app-view 是 height:100vh + overflow:hidden，
@@ -754,6 +903,12 @@ t.ok(/\.tbl-wrap[^{]*\{[^}]*max-height: none/.test(PRINT_BLOCK),
   '打印时表格容器不设高度上限');
 t.ok(/break-inside: avoid/.test(PRINT_BLOCK), '打印时卡片整块不跨页断开');
 t.ok(/@page/.test(PRINT_BLOCK), '打印纸张尺寸已指定');
+t.ok(/\.econ-tbl-scroll\s*\{[^}]*max-height:\s*\d+px[^}]*overflow-y:\s*auto/.test(css),
+  '收益分析「能量统计」表格有内部滚动容器（限高 + 纵向滚动，与并排「经济性明细」等高）');
+t.ok(/class: 'econ-tbl-scroll'/.test(pagesJs),
+  '「能量统计」卡片套用滚动容器类（只加显示层，数据行零改动）');
+t.ok(/\.econ-tbl-scroll[^{]*\{[^}]*max-height:\s*none/.test(PRINT_BLOCK),
+  '打印时「能量统计」滚动容器拆掉高度上限（否则 43 行被裁成第一屏）');
 
 // 打印稿抬头：数据集 / 视角 / 出具人 / 时间 + 后端的数据边界说明
 t.ok(/\.print-head/.test(css) && /class: 'print-head'/.test(pagesJs),
@@ -775,6 +930,17 @@ t.ok(/const LEVELS = \['INFO', 'WARNING', 'DERATED', 'FAULT', 'EMERGENCY'\]/.tes
   '等级全谱与后端 ALARM_LEVELS 同一份清单');
 t.ok(/onclick: \(\) => setLevel\(/.test(pagesJs) && /onclick: \(\) => setSource\(/.test(pagesJs),
   '分类统计表可点（点了就筛，不只是好看）');
+// 中文显示名：值仍是英文码（LEVELS 常量断言在上方保留），只翻界面文字
+t.ok(/INFO: '提示'[\s\S]*WARNING: '预警'[\s\S]*DERATED: '降额'[\s\S]*FAULT: '故障'[\s\S]*EMERGENCY: '紧急'/.test(uiJs),
+  '★ 五个告警等级显示名为中文（筛选值仍是英文码）');
+t.ok(/const SOURCE_TEXT = \{[\s\S]*FSM: '状态机'[\s\S]*COMM: '通信'[\s\S]*TEMP: '温度'[\s\S]*TRANSFORMER: '变压器'[\s\S]*SOC: '荷电状态'/.test(uiJs),
+  '★ 五个告警来源显示名为中文');
+t.ok(/function levelBadge\(level\) \{ return badge\(LEVEL_TEXT\[level\] \|\| level,/.test(uiJs),
+  '等级徽章显示中文名');
+t.ok(/LEVELS\.map\(l => \[l, LEVEL_TEXT\[l\] \|\| l\]\)/.test(pagesJs)
+     && /SOURCE_TEXT\[v\] \|\| v \|\| '—'/.test(pagesJs)
+     && /SOURCE_TEXT\[r\.source\] \|\| r\.source/.test(pagesJs),
+  '告警页等级按钮 / 来源按钮 / 统计表 / 明细表全部显示中文');
 
 t.ok(/source = q1\(query, "source"\)/.test(apiPy),
   '后端 /api/alarms 支持 source 筛选');
@@ -819,7 +985,7 @@ t.ok(/sch\.name/.test(appJs),
 t.head('[L] 脚本语法守卫');
 const { execFileSync } = require('child_process');
 const ASSETS = path.join(ROOT15, 'assets');
-const JS_FILES = ['api.js', 'ui.js', 'assembly.js', 'pages.js', 'app.js'];
+const JS_FILES = ['api.js', 'ui.js', 'orbit3d.js', 'assembly.js', 'pages.js', 'app.js'];
 
 t.eq(JS_FILES.filter(f => fs.existsSync(path.join(ASSETS, f))).length,
      JS_FILES.length, '五个前端脚本都在');
@@ -836,7 +1002,7 @@ for (const f of JS_FILES) {
   }
 }
 t.eq(syntaxBad, [],
-     '★ 五个脚本全部能被解析（语法错误 = 整个文件加载失败 ⇒ 登录按钮没反应、页面刷新，且无任何报错）');
+     '★ 六个脚本全部能被解析（语法错误 = 整个文件加载失败 ⇒ 登录按钮没反应、页面刷新，且无任何报错）');
 
 // 新增脚本必须同步进上面的清单，否则这条守卫会漏掉它
 const idxHtmlText = read(path.join(ROOT15, 'index.html'));
@@ -1019,8 +1185,23 @@ t.head('[N] renderPage 静默刷新');
 
   /* —— 桩：renderPage 闭包里的每个自由变量都在这个 IIFE 作用域里 —— */
   function fakeEl(html) {
+    // ★ 2026-11-15 补 classList：renderPage 里「大屏按钮按页显隐」会调
+    //   $('#btn-bigscreen').classList.toggle(...)。旧桩没有 classList，
+    //   eval 出的真实函数体一进 renderPage 就 TypeError。
+    const cm = /(?:^|\s)class="([^"]*)"/.exec(html || '');
+    const classes = new Set(cm ? cm[1].split(/\s+/).filter(Boolean) : []);
     return {
       _kids: [], outerHTML: html || '<div></div>', scrollTop: 0, textContent: '',
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+        toggle(c, force) {
+          if (force === undefined) force = !classes.has(c);
+          if (force) classes.add(c); else classes.delete(c);
+          return !!force;
+        },
+      },
       appendChild(ch) { this._kids.push(ch); return ch; },
       get firstElementChild() { return this._kids[0] || null; },
     };
@@ -1408,8 +1589,12 @@ t.head('[N] renderPage 静默刷新');
   // ---- 后端：采集器只有一个，两边只是参数不同 ----
   t.ok(/"control": True/.test(enginePy) && /"control": False/.test(enginePy),
        'sim / real 各有一份 control 标记（替身可闭环、真机只读）');
-  t.ok(/--control/.test(enginePy) && /src\["control"\]/.test(enginePy),
-       '★ 是否下发由数据源决定，不在别处再写一遍 if');
+  /* 判据打在行为上：--control 只能拼在「读数据源 control 字段」的那一个分支里，
+     而且全文件只允许出现 2 次（注释 1 次 + 拼接 1 次）。原来精确匹配 src["control"]，
+     engine 改成 src.get("control") 后就成了假红 —— 字段取法可以换，语义不许换。 */
+  t.ok(/src\.(?:get\(\s*["']control["']\s*\)|\[\s*["']control["']\s*\])\s*:[\s\S]{0,120}?append\(\s*["']--control["']\s*\)/.test(enginePy)
+       && (enginePy.match(/--control/g) || []).length === 2,
+       '★ 是否下发由数据源决定，不在别处再写一遍 if（--control 只在读 control 那段拼接）');
   t.ok(/modbus_slave\.py/.test(enginePy) && /_wait_tcp\(/.test(enginePy),
        '模拟数据源会拉起 13/ 设备替身，并以"端口能连上"为就绪判据');
   t.ok(/_loopback\(/.test(enginePy),
@@ -1456,6 +1641,73 @@ t.head('[N] renderPage 静默刷新');
        + '（v1.11 起在「启用模拟源」的 title 上）');
   t.ok(/mixBanner/.test(pagesCode) && /ds\.mix/.test(pagesCode),
        '★ 两端形态组合的危险提示由后端算（ds.mix），界面不自己再推一遍');
+
+  // ---- v1.11 角色分档：后端有拼装 API 不算交付，前端必须真接上 ----
+  t.ok(apiJs.includes('assembleTemplates:')
+       && apiJs.includes('/api/meter-templates/assemble'),
+       '前端封装了角色拼装接口（只后端有 = 用户只能手搓 curl）');
+  t.ok(pagesCode.includes('API.assembleTemplates(ids)')
+       && pagesCode.includes('r.provided') && pagesCode.includes('r.view.rows'),
+       '★ 模板库弹层真调拼装，并画出「已接入 / 未接入 / 冲突」32 行对账');
+  t.ok(pagesCode.includes('不建台、不改设备点表；未接入的点不补 0'),
+       '★ 拼装视图标明"只读对账、不落盘"——不能让人以为点已真接上');
+  t.ok(pagesCode.includes("(t.role || 'station') === 'station'")
+       && pagesCode.includes('buildable.forEach'),
+       '★ 建台下拉按 station 过滤（断言打在过滤表达式上，注释写同样的话不算）');
+  t.ok(pagesCode.includes("'完整表 · 可建台' : '稀疏档 · 需拼装'"),
+       '★ 模板库列表给稀疏档打标，不让人拿 2~10 行去建 32 行台');
+
+  // ---- v1.12：PDF → 点表向导。后端有接口不算交付，前端必须真有按钮和六步 ----
+  ['p2mUpload:', 'p2mSession:', 'p2mExtract:', 'p2mQc:', 'p2mSkeleton:',
+   'p2mTemplate:', 'p2mDiscard:'].forEach(k =>
+    t.ok(apiJs.includes(k), 'PDF 向导封装了接口：' + k));
+  ['/api/pdf2meter/sessions', '/extract', '/qc', '/skeleton', '/template'].forEach(p =>
+    t.ok(apiJs.includes(p), 'PDF 向导打到真路由：' + p));
+  t.ok(pagesCode.includes("text: '从 PDF 生成模板'")
+       && pagesCode.includes('pdfModal.open()'),
+       '★ 设备管理页模板库卡片有「从 PDF 生成模板」入口（不是只留在命令行）');
+  t.ok(pagesCode.includes("const WZ_STEPS = ['选择 PDF', '开始抽取', '质检', '映射骨架', '出模板', '入库']"),
+       '★ 向导六步齐全，缺一步就等于用户被迫回命令行');
+  ['API.p2mUpload(', 'API.p2mExtract(', 'API.p2mQc(', 'API.p2mSkeleton(',
+   'API.p2mTemplate(', 'API.createTemplate('].forEach(k =>
+    t.ok(pagesCode.includes(k), '★ 向导真调：' + k));
+  t.ok(pagesCode.includes('固定 32 行，行序即索引，不能增删换序')
+       && pagesCode.includes('未勾选的不进模板、不补 0'),
+       '★ 映射步骤把 32 行硬约束和"未接入不补 0"写在用户看得见的地方');
+  t.ok(pagesCode.includes('cand_addr') && pagesCode.includes('checked 仍需逐行人工确认'),
+       '★ 候选地址只填不自动确认 —— 猜错的表现是数挂在错点上');
+  t.ok(pagesCode.includes('wz.candidates = sk.candidates')
+       && pagesCode.includes('按名字匹配 ${nHit} / 32 行')
+       && pagesCode.includes('32 行 addr 全空是正常的'),
+       '★ 骨架命中 0 行时明说"全空正常" —— 否则用户把如实留空当成抽取失败');
+  t.ok(pagesCode.includes('wz.tpl = r.template || r'),
+       '★ 出模板响应只取内层 template —— 把整个响应送进 createTemplate 会 400 且看起来像成功');
+  t.ok(pagesCode.includes("wzBtn('返回', () => { wz.step = 0; drawWiz(); })"),
+       '向导每步可退回（人工确认不是单行道）');
+  t.ok(apiPy.includes('h_pdf2meter_upload') && apiPy.includes('h_pdf2meter_template'),
+       '后端真有 PDF 向导处理函数（前端调空接口不算交付）');
+
+  // ---- 现成模板文件导入：前端入口 + 真调接口 + 覆盖默认关 ----
+  t.ok(apiJs.includes('importTemplate:') && apiJs.includes('/api/meter-templates/import'),
+       '前端封装了导入接口并打到真路由');
+  t.ok(pagesCode.includes("text: '导入模板文件'") && pagesCode.includes('imModal.open()'),
+       '★ 模板库卡片有「导入模板文件」入口（不只是 PDF 生成那条路）');
+  t.ok(pagesCode.includes('API.importTemplate(') && pagesCode.includes('JSON.parse(text)'),
+       '★ 导入弹层解析 JSON 文件后真调后端接口');
+  t.ok(pagesCode.includes('replace: chk.checked'),
+       '★ 覆盖由勾选显式给出，默认不勾选（防顶掉现场在用的模板）');
+  t.ok(pagesCode.includes('解析预览') && pagesCode.includes('确认入库')
+       && pagesCode.includes('badge((p.role'),
+       '导入先预览摘要（厂家/型号/角色/行数）再入库，不盲导');
+  t.ok(pagesCode.includes('im.err = e.message; imDraw()')
+       && pagesCode.includes('解析失败：'),
+       '★ 解析/校验失败弹层不关且显式报错（不是静默失败）');
+  t.ok(apiPy.includes('h_meter_template_import')
+       && apiPy.includes('row["table"] = row.pop("table_kind")'),
+       '后端有导入 handler 且归一化详情导出的 table_kind 字段');
+  t.ok(!/innerHTML/.test(pagesCode.slice(pagesCode.indexOf('const imBody'),
+                                          pagesCode.indexOf('const tplCard'))),
+       '导入弹层禁用 innerHTML（与全页 DOM 构造纪律一致）');
 
   // ---- 其他页面：正式运行页面，只有"去设备管理" ----
   // 状态条删除后，采集告警不能跟着消失：它挪到了设备管理页（启停也在那一页）。
@@ -1690,6 +1942,57 @@ t.head('[N] renderPage 静默刷新');
        '★ ②点表 是空表时留了新增入口（0 台设备时这一页没有任何「编辑」可点）');
   t.ok(/else editorModal\.open\(\)/.test(pagesCode),
        '★ 那个入口直接开弹层（不是把空 id 丢给 select 然后什么都不发生）');
+
+  // =================================================================
+  t.head('[T2] 设备卡片的实时指标对齐 /api/realtime 的键名（曾整屏看不到有功功率）');
+  // =================================================================
+  /* ★ 这一段的判据不是代码风格，是**接口返回体**：
+       /api/realtime 的每一项只有 power_kw / soc / temperature_c / status / quality_ok
+       （14/src/api.py::h_realtime 的 dev()）。
+     前端曾读 rt.p_kw 与 rt.state —— 两个键都不存在，于是：
+       · 有功功率那一格永远不 push ⇒ 六台里五台只显示铭牌，卡片失去存在意义；
+       · 状态回落台账常量 device.status='online' ⇒ 全绿，而且印的是英文；
+       · 温度走 fmt.pct ⇒ 25.3 显示成「25.3 %」。
+     */
+  const cardBody = pagesCode.slice(pagesCode.indexOf('function devCardGrid'),
+                                   pagesCode.indexOf('const allItems = d.items'));
+  t.ok(/fmt\.kw\(rt\.power_kw\)/.test(cardBody),
+       '★ 卡片有功功率读 power_kw（rt.p_kw 是错键名，永远取不到值）');
+  t.ok(!/rt\.p_kw/.test(cardBody), '★ 卡片里不再出现 rt.p_kw');
+  t.ok(/fmt\.num\(rt\.temperature_c\) \+ ' °C'/.test(cardBody),
+       '★ 温度按 °C 渲染（原来走 fmt.pct，25.3 摄氏度会显示成 25.3 %）');
+  t.ok(/const DEV_STATE = \{/.test(pagesCode) && /function devStateBadge/.test(pagesCode),
+       '★ 设备状态码有中文映射（online / offline / NORMAL / WARNING / FAULT …）');
+  t.ok(/const classify = \(dev\) => devState\(dev\)\.cat/.test(pagesCode),
+       '★ 筛选胶囊的计数与卡片徽标同一判据 —— 判据分叉就会一屏出现两个"正常"');
+  t.ok(/const x = rt\[r\.device_id\];/.test(pagesCode)
+       && /if \(!x\) return badge\('无实时源'/.test(pagesCode),
+       '★ ②点表清册「状态」列按实时行判，不看台账常量 online —— 否则 TR-01'
+       + '会在卡片上写「无实时源」、在清册里写「在线」，同一页两个结论');
+  t.ok(/const text = hit \? hit\.t : rt \? '在线' : '无实时源'/.test(pagesCode),
+       '★ 有实时行但没有状态位（BMS 只给 soc/温度）算在线：缺状态位不等于离线');
+  t.ok(/vs\.raw && !\/\^\(online\|offline\)\$\/i\.test\(vs\.raw\)/.test(cardBody),
+       '★ 在线/离线只由徽标表达，指标格不再重复一遍（同一张卡两处「在线」会让人以为是两件事）');
+  t.ok(!/const ds = devState/.test(cardBody),
+       '★ 卡片里不拿 ds 装状态（外层 ds 是数据源对象，遮蔽之后读串了看不出来）');
+  t.ok(!/stateBadge\(r\.status\)/.test(pagesCode) && /devStateBadge\(r\.status\)/.test(pagesCode),
+       '★ 实时监控页「状态」列也走同一套中文映射（原来 online 查不到 STATE_KIND，'
+       + '印英文、还是灰的 —— 看着像离线）');
+  t.ok(!/ems_point_table\.h/.test(pagesCode) && !/P3\/docs\/README/.test(pagesCode),
+       '★ 页面上不再印内部源码路径（点名口径卡只说"统一取自实时库点表"）');
+
+  t.ok(/\.devcard \.dc-m \{ display:flex; flex-direction:column/.test(css)
+       && /\.devcard \.dc-m \.v \{[^}]*white-space:nowrap/.test(css),
+       '★ 指标格键上值下、值不换行 —— 240px 宽的卡片里「有功功率 254.7 kW」'
+       + '左右排会被拆成三行（六台都有实时值之后才暴露）');
+  t.ok(/' · 本机采集'/.test(appJs) && !/采集 \$\{hh\.import_source/.test(appJs),
+       '★ 页脚把本机绝对路径收敛成「本机采集」，不再印 C:/…/10/build');
+  t.ok(/function relPath\(p\)/.test(pagesCode) && pagesCode.split('relPath(').length - 1 === 4
+       && !/String\((up|dn)\.file/.test(pagesCode),
+       '★ 三处配置落盘路径都走 relPath()（只显示 config/ 那一段）—— '
+       + '页面不印 C:/Users/<用户名>/…，与页脚同一条规则');
+  t.ok(!/指标取自 \/api\/realtime/.test(pagesCode) && /指标取自实时数据/.test(pagesCode),
+       '★ 设备总览标题不印接口路径（与 audit_log / api.py 同类）');
 
   // =================================================================
   t.head('[U] 模拟输入源：页尾一个面板管两端 · 一键填好 · 一键换一套 · 关掉不留痕');
@@ -2113,6 +2416,367 @@ t.head('[N] renderPage 静默刷新');
   for (const m of ['accessDraft', 'saveAccessDraft', 'resetAccessDraft', 'accessDraftCsvUrl']) {
     t.ok(new RegExp(m + '\\s*:').test(apiJs), 'api.js 有 ' + m);
   }
+
+  /* =====================================================================
+     M A3 首次强制改密 → 回到可用登录页（2026-11-15 实测缺陷的回归守卫）
+
+     旧实现：showForceChange() 用 clear(form) 把静态登录表单整个换掉，
+     改密成功后却在 showLogin() **之前**访问 $('#login-user').value ——
+     节点已不存在，抛 null.value，用户卡在改密页（后端改密其实已成功）。
+     同时改密按钮是 type=submit，会误触发 boot() 绑在 form 上的登录逻辑，
+     错误被 catch 吞掉，属于静默失败。这里把修复契约钉死。
+     ===================================================================== */
+  t.head('M 强制改密后回到可用登录页');
+
+  const loginBody = (appJs.match(/function showLogin\([\s\S]*?\n  \}/) || [''])[0];
+  const forceBody = (appJs.match(/function showForceChange\([\s\S]*?\n  \}/) || [''])[0];
+
+  t.ok(loginBody.length > 0 && forceBody.length > 0, 'showLogin / showForceChange 两个函数体可定位');
+  t.ok(/Array\.from\(form\.childNodes\)/.test(forceBody),
+       '★ 进入改密态前先保存原始登录表单节点（换掉之后才找得回来）');
+  t.ok(/loginFormNodes/.test(loginBody) && /!\$\('#login-user'\)/.test(loginBody),
+       '★ showLogin 在登录控件缺失时把原始表单恢复回来，而不是只切视图');
+  t.ok(/function showLogin\(msg,\s*username\)/.test(appJs),
+       '★ showLogin 接收用户名参数，由它自己回填');
+  t.ok(/showLogin\('口令已更新，请用新口令重新登录',\s*user\.username\)/.test(forceBody),
+       '★ 改密成功把用户名交给 showLogin，不再在表单外访问节点');
+  t.ok(!/\$\('#login-user'\)\.value\s*=\s*user\.username/.test(appJs),
+       '★ 源码里已无「在 showLogin 之前回填用户名」的旧写法');
+  t.ok(/type:\s*'button'/.test(forceBody) && /submitChange/.test(forceBody),
+       '★ 改密按钮不复用登录表单的 submit（避免误触发登录逻辑被 catch 吞掉）');
+  t.ok(/ev\.key === 'Enter'/.test(forceBody) && /submitChange\(\)/.test(forceBody),
+       '★ 改成 button 后仍支持回车提交改密，不丢键盘体验');
+  t.ok(/pass\.value\s*=\s*''/.test(loginBody),
+       '★ 回登录页时清空口令框，不带旧口令明文');
+  const passPos = loginBody.indexOf("pass.value = ''");
+  const userPos = loginBody.indexOf('if (username');
+  t.ok(passPos > userPos && userPos >= 0,
+       '★ 清空口令在恢复分支之外，退出登录 / 会话过期同样生效');
+
+  /* =====================================================================
+     [X] 三维视图「原位替换」契约（2026-11-15 改）
+
+     ★ 三维不是新板块：站级能流替换「总览 / 大屏总览」的图，储能舱剖析
+       替换「装配视图」的图，菜单仍是 14 项。这里把「三个宿主真换了图 /
+       引擎跨 5 s 重建可复用 / 数据不造假 / 折线图仍二维」钉成断言，
+       防止又长回独立页签，或把演示值画进可旋转场景。
+     ===================================================================== */
+  t.head('[X] 三维视图原位替换契约');
+
+  const O3D = read(path.join(ASSETS, 'orbit3d.js'));
+  const bigHtml = read(path.join(ROOT15, 'bigscreen.html'));
+  const dev3d = read(path.join(ROOT15, 'device3d.html'));
+
+  t.ok(O3D.length > 0, 'orbit3d.js 存在且可读');
+  t.ok(/window\.Orbit3D\s*=/.test(O3D), '引擎只暴露一个全局命名空间');
+  /* ★ 版本戳：解决「改了引擎，页面跑的还是旧内存实例」这一无法判定的歧义。
+     断言要打在行为上 —— 常量必须被导出（ver:ENGINE_VER），且 console 打出同一份值。 */
+  const verM = O3D.match(/const ENGINE_VER\s*=\s*'([^']+)'/);
+  t.ok(!!verM, '引擎带版本戳常量（改本文件必须 bump）');
+  t.ok(/ver:ENGINE_VER/.test(O3D),
+       '★ 版本戳对外导出为 Orbit3D.ver，能区分「页面是旧的」与「代码没生效」');
+  t.ok(/console\.info\('\[Orbit3D\] engine ' \+ ENGINE_VER/.test(O3D),
+       '实例创建时打印引擎版本，排查旧缓存不再靠猜');
+  t.ok(/function acquire\(key, host, opts\)/.test(O3D) && /host\.appendChild\(it\.el\)/.test(O3D),
+       '★ acquire 把已有画布节点搬进新宿主（5 s 整页重建不丢相机姿态）');
+  t.ok(/function release\(key\)/.test(O3D) && /CACHE\.delete/.test(O3D),
+       '引擎提供 release 释放实例');
+  t.ok(/peek:function\(k\)/.test(O3D),
+       '★ 引擎提供只读状态接口（端到端目验要靠它验证相机姿态未丢）');
+  t.ok(/if \(el\.isConnected && !fitted && F\.length > 0\) \{ fitCamera\(\); fitted = true; \}/.test(O3D)
+       && (O3D.match(/fitted\s*=\s*true/g)||[]).length === 1,
+       '★ 定距只在首次且几何就绪后，后续 resize 不重置用户缩放');
+  t.ok(/function measureFill\(\)/.test(O3D) && /render\(0\)/.test(O3D)
+       && /targetW=0\.74/.test(O3D),
+       '★ 定距以画布像素填充率为判据（不是拍脑袋的包围球半径）');
+  t.ok(/clipped: edgeObj\//.test(O3D) && /if\(m\.clipped\)/.test(O3D)
+       && /const m2=measureFill\(\)/.test(O3D),
+       '★ 被裁切时推远后复测，fitDiag.clipped 反映最终状态（不是「曾经裁过」）');
+  t.ok(/const ghost = F\.some\(f=>f\.owner!==null && f\.a<0\.30\)/.test(O3D)
+       && /const floor = ghost \? geoDist\*0\.94 : 0;/.test(O3D)
+       && /if\(ghost\) dist=Math\.max\(dist, floor\);/.test(O3D),
+       '★ 半透明底板下限只在确有 a<0.30 面时生效（舱体场景无底板，无条件套会白拉远）');
+  t.ok(/loopDist:\+loopDist\.toFixed\(1\)/.test(O3D) && /floor:\+floor\.toFixed\(1\)/.test(O3D)
+       && /ghost:ghost/.test(O3D),
+       '★ 兜底可自证：fitDiag 同时给出 loopDist / floor / ghost，不靠一位小数反推是否生效');
+  t.ok(/if\(fitting && f\.owner==='ground'\) return;/.test(O3D)
+       && /if\(fitting && l\.owner==='ground'\) return;/.test(O3D)
+       && /owner:'ground'/.test(O3D),
+       '★ 场地铺装/标线是独立图层，定距测量期间整层跳过（不靠「α 压到 0.3」这种数值巧合）');
+  t.ok(/const NX=8, NY=5, AW=200, AD=116;/.test(O3D)
+       && /gpad\(x0\+0\.2,y0\+0\.2/.test(O3D),
+       '★ 铺装切成 8×5 块画（单张全场四边形只有一个深度值，会把远处底板整片盖掉）');
+  t.ok(/const unit=\(CX,CY\)=>/.test(O3D) && /unit\(o\.x-22, o\.y-6\);/.test(O3D)
+       && /unit\(o\.x\+22, o\.y-6\);/.test(O3D) && /hazardBand\(SITE\.bat\.x,SITE\.bat\.y,96,40/.test(O3D),
+       '★ 储能按两舱成排布置，警示带尺寸随底板同步（改布置不能只改设备不改标线）');
+  t.ok(/const SHELL=C\('#c3d0de'\)/.test(O3D)
+       && /box\(CX,CY,Z0,L,D,HT,SHELL/.test(O3D),
+       '★ 舱壳用浅灰钢板色 + 品牌绿腰线（整舱涂饱和绿会让两舱糊成两块色板）');
+  t.ok(/function mkBtn\(text, fn, mode\)/.test(O3D) && /if\(mode\) b\.classList\.toggle\('on'\)/.test(O3D)
+       && /mkBtn\('俯视',\(\)=>setView\('top'\)\);/.test(O3D),
+       '★ 视角按钮是瞬时动作，不持有 on 态（否则俯视与等轴会同时亮着）');
+  /* 舱体细化的四条硬约束：都打在几何/参数上，不打在注释文字上。 */
+  const fireW = O3D.match(/V\(-54,y,fz\),V\(30,y,fz\),PAL\.fire,\{w:(\d+(?:\.\d+)?)/);
+  t.ok(!!fireW && parseFloat(fireW[1]) <= 2.6,
+       '★ 消防主管管径按物理比例（≤2.6）：画粗成发红光梁会把整个舱顶压死、抢掉设备');
+  t.ok(/box\(20,6,CH\+0\.30/.test(O3D) && !/box\(20,0,CH\+0\.6/.test(O3D),
+       '★ 舱顶空调机组落在剩余那半边屋顶（y=6）；放 y=0 会有一半悬在剖开的前半顶上');
+  t.ok(/z0-0\.55/.test(O3D),
+       '★ 电池簇下有钢底座，不浮在地面上');
+  t.ok(/const yy=HY\*i\/5/.test(O3D),
+       '★ 顶板檩条只画 y>0 的剩余屋面，剖开区不画悬空横梁');
+  /* 实物精修不是「多几段注释」：以下断言都落在真实几何循环与部件调用上。 */
+  t.ok(/for\(let side=0;side<2;side\+\+\)/.test(O3D) && /for\(let v=0;v<4;v\+\+\)/.test(O3D),
+       '★ 每层两只独立 PACK，带各自钣金面板与四孔通风槽');
+  t.ok(/z0\+h-1\.02/.test(O3D) && /z0\+h-0\.88/.test(O3D),
+       '★ 簇顶有独立 BMU 控制条与显示屏，不占用第八层 PACK 面板');
+  t.ok(/function doorHardware\(/.test(O3D) && (O3D.match(/doorHardware\(/g)||[]).length>=5,
+       '★ PCS / 控制柜 / 汇流柜 / 消防控制器使用统一门框、铰链与紧固件细节');
+  t.ok(/const r=1\.85,z0=2,h=10\.6,n=12,shoulder=/.test(O3D)
+       && /\[z0\+2\.5,z0\+7\.1\]/.test(O3D) && /gp\.push/.test(O3D),
+       '★ 灭火瓶有收口瓶肩、双抱箍与带指针压力表');
+  t.ok(/function fanXZ\(/.test(O3D) && /function fanYZ\(/.test(O3D) && /function fanXY\(/.test(O3D),
+       '★ 三类安装方向的风机都有叶栅，而非圆盘加两根十字线');
+  t.ok(/sprite\(V\(x,y,z-0\.32\),0\.85/.test(O3D) && /ringXY\(x,y,z-0\.03,r\*0\.76,12/.test(O3D),
+       '★ 舱顶探测器按圆盘与进样孔建模，指示灯不再形成大光斑');
+  /* 画家算法两条硬约束：面越大，面心深度越不代表真实前后关系。 */
+  t.ok(/for\(let bi=0;bi<=9;bi\+\+\)/.test(O3D)
+       && !/box\(cx,cy,z0,w,d,h,C\('#5d7590'\)/.test(O3D),
+       '★ 电池簇正面按 PACK 槽位切块，不用整张面（大面面心在 z=13 会盖掉下半截面板）');
+  t.ok(/V\(45\.6,3\.94,8\.2\)/.test(O3D) && !/V\(45\.6,4\.04,8\.2\)/.test(O3D),
+       '★ 汇流柜观察窗/母排画在柜门外侧（y>4.0 会落进柜体内部，被正面整片盖住）');
+  t.ok(/let fitting = false;/.test(O3D) && /if\(flagLabel && !fitting\)/.test(O3D)
+       && /fitting=true;/.test(O3D) && /fitting\) && l\.owner===null\)/.test(O3D),
+       '★ 定距反馈测量期间隐藏标签/潮流标注/地面网格（亮色或全幅元素会污染像素包围盒，导致时好时坏）');
+  t.ok(/if\(d\[i\+3\]>90\)/.test(O3D),
+       '★ 物体像素按 alpha 判（深色电池柜被裁也能检出，不只看亮色）');
+  t.ok(/\(frames & 31\) === 0/.test(O3D) && /Math\.abs\(r\.width - W\) > 2/.test(O3D),
+       '★ frame() 周期对账位图/CSS 尺寸，宿主换家建错位图会被自动纠正（防 CSS 拉伸发糊）');
+  t.ok(!/R\*0\.62/.test(O3D) && !/const R = scene/.test(O3D),
+       '★ 旧的包围球魔数已清除');
+  t.ok(/Math\.max\(window\.devicePixelRatio \|\| 1, 1\.5\)/.test(O3D),
+       '★ 普通屏也做 1.5× 超采样，放大查看不糊');
+  t.ok(!/window\.__o3d/.test(O3D),
+       '★ 引擎不额外挂全局调试对象');
+  t.ok(/if\(!alive \|\| !el\.isConnected\) return;/.test(O3D),
+       '★ 页面切走 / 重建间隙不绘制，也不空转几何');
+  /* 判据对准行为而非注释：源码注释里写明「折线图保持二维正交」是正确的
+     口径说明，不能因为它出现了「折线图」三个字就判定存在第三个场景。 */
+  t.ok(/if\(s!=='site' && s!=='cabinet'\) return;/.test(O3D)
+       && !/function buildChart\(/.test(O3D) && !/data-scene="chart"/.test(O3D),
+       '★ 折线图不做 3D（场景切换只认 site / cabinet，无第三个场景构造函数）');
+
+  t.eq((O3D.match(/innerHTML/g) || []).length, 0, '引擎不用 innerHTML');
+  t.eq([...O3D.matchAll(/(?:src|href)="https?:\/\//g)].length, 0, '引擎零外部引用');
+  ['312.6', '186.4', '428.0', '71.0 kW', '母线 400 V', '送风 24'].forEach(v =>
+    t.ok(!O3D.includes(v), '引擎无演示值 ' + v));
+  t.ok(/const NO_DATA = '未接入'/.test(O3D) && /return NO_DATA/.test(O3D),
+       '★ 量测缺失显式标「未接入」');
+  /* 同理：注释里出现 /api/overview 是在说明职责边界，真正的「自己拉数」
+     是 fetch / API.* / setInterval 这三种行为，一个都不许有。 */
+  t.ok(!/fetch\(/.test(O3D) && !/\bAPI\./.test(O3D) && !/setInterval\(/.test(O3D),
+       '★ 引擎不自己拉数（三个宿主统一提供，避免三份定时器）');
+
+  // 三个宿主：真的换了图
+  t.ok(/Orbit3D\.acquire\('site-overview'/.test(pagesJs), '总览页原位挂载站级三维');
+  t.ok(/Orbit3D\.acquire\('cabinet-structure'/.test(pagesJs), '装配视图原位挂载储能舱剖析');
+
+  /* ---- 装配视图：入口可达性 + 两处"当前值"同源（2026-11-15 实测后修）----
+     ① 这页有两份"当前值"：3D 右上角 HUD（引擎按 /api/overview 渲染）与右侧
+        部件详情（页面按 /api/realtime 渲染）。原先给引擎传 data:null，HUD 恒写
+        「数据未接入 · SOC 未接入 · 运行状态 —」，详情却有真值 —— 同一页两个结论。
+     ② 3D 舱体只能拾取舱内 10 个部件，部件详情归集全部 19 个；只留 3D 一个入口时，
+        关口电表 / 光伏逆变器 / 电芯（三个都有实测值）在页面上无处可看。 */
+  t.ok(/scene: 'cabinet',\s*\n\s*data: \(rt\.items \|\| \[\]\)\.length \? ov : null,/.test(pagesJs),
+       '★ 装配视图把 /api/overview 传给三维引擎（data:null ⇒ HUD 假"未接入"、详情却出真值）');
+  t.ok(!/scene: 'cabinet',\s*\n\s*data: null/.test(pagesJs),
+       '★ 反向守卫：装配视图不再给引擎传 data:null');
+  t.ok(/const \[rt, ov\] = await Promise\.all\(\[/.test(pagesJs),
+       '★ realtime 与 overview 同一轮取（两处结论来自同一拍，不隔一次刷新）');
+  t.ok(/function drawPick\(\)/.test(pagesJs) && /ASSEMBLY\.forEach\(area =>/.test(pagesJs),
+       '★ 部件详情有常驻清单入口，且遍历 ASSEMBLY（不另手写一份名单）');
+  t.ok(/o3d\.setSelected\(ASM_TO_CAB\[id\] \|\| null\)/.test(pagesJs)
+       && /function setSelected\(id\)/.test(O3D) && /setSelected: setSelected,/.test(O3D),
+       '★ 点清单时舱体同步高亮（清单与 3D 共用同一个 active，不分叉）');
+  t.ok(/absent: \{ text: '未接入采集'/.test(pagesJs)
+       && /if \(!it\) return \{ kind: 'absent', value: null \};/.test(pagesJs),
+       '★ 「未接入采集」与「无实时源」「取不到值」分三档（处置不同：接线 / 无需处理 / 查通信）');
+  t.ok(/const sv = PART_STATE\[st\.kind\]/.test(pagesJs)
+       && /PART_STATE\[partLive\(p, devMap\)\.kind\]/.test(pagesJs),
+       '★ 徽标与清单色点共用一张 PART_STATE 表（否则同一部件两处两种颜色）');
+  t.ok(/tally\[partLive\(p, devMap\)\.kind\]\+\+/.test(pagesJs)
+       && !/\bnLive\b/.test(pagesJs),
+       '★ 页副标题按现状现算（原来 nLive 只数"绑了设备"的部件，把"未接入采集"也算成'
+       + '有实时数据源 —— 变压器一绑上就虚报一个）');
+  t.ok(/stateCn\(LIVE\.state\)/.test(O3D) && !/\+LIVE\.state\+'<\/b>'/.test(O3D),
+       '★ 三维 HUD 的运行状态印中文（NORMAL / FAULT 是内部码，屏上没人背表）');
+  t.ok(/\.asm-chip \{/.test(css) && /\.d-ok \{/.test(css) && /\.d-mute \{/.test(css),
+       'CSS 定义清单胶囊与四色状态点（用主题变量，不写死深色值）');
+  t.ok(/sel:selected/.test(O3D),
+       '★ 引擎 peek 暴露选中态（清单与舱体是不是同一个选中，端到端只能靠它验 —— 截图看不准）');
+  t.ok(/\.asm-chip:hover \{ border-color:var\(--text-3\)/.test(css) && /\.asm-chip\.on \{/.test(css),
+       '★ hover 与选中不同色（同用强调色时，光标停在哪都像同时选中了两个部件）');
+
+  /* 同一张卡里有两处"运行状态"：3D 角标（引擎 STATE_CN）与右侧 KPI（ui.js STATE_TEXT）。
+     大屏页只引 api + 引擎、不加载 ui.js，所以引擎必须自带一份 —— 表有两份，
+     这里逐键比对。靠"记得两边一起改"是不行的，上一轮 04/ 与 audit_log 的残留
+     就是这么漏掉的。 */
+  function readStateMap(text, name) {
+    const m = new RegExp('const ' + name + '\\s*=\\s*\\{([\\s\\S]*?)\\};').exec(text);
+    if (!m) return null;
+    const out = {};
+    m[1].replace(/([A-Z_]+)\s*:\s*'([^']*)'/g, (_, k, v) => { out[k] = v; return ''; });
+    return out;
+  }
+  const stUi = readStateMap(uiJs, 'STATE_TEXT');
+  const st3d = readStateMap(O3D, 'STATE_CN');
+  const normSt = o => o ? Object.keys(o).sort().map(k => k + '=' + o[k]).join('|') : null;
+  t.ok(stUi && st3d && Object.keys(stUi).length === 10 && normSt(stUi) === normSt(st3d),
+       '★ 状态码中文表两份逐键相同（ui.js STATE_TEXT / orbit3d STATE_CN）');
+  t.ok(/badge\(STATE_TEXT\[k\] \|\| state/.test(uiJs),
+       '★ stateBadge 走中文表（原来直接印 NORMAL / FAULT，屏上没人背码表）');
+  /* 上一轮只把 heroInfo 里的 stateBadge 改成了中文，顶部第四张 KPI 卡走的是 kpi()
+     而不是 stateBadge —— 大字仍印 NORMAL，截图里就是这么露出来的。
+     两处都必须走同一张表，所以这里单独守 KPI 这一处。 */
+  t.ok(/kpi\('系统状态', STATE_TEXT\[d\.state\] \|\| d\.state/.test(pagesJs)
+       && !/kpi\('系统状态', d\.state\b/.test(pagesJs),
+       '★ 总览「系统状态」KPI 大字也走中文表（截图印 NORMAL 的就是这处）');
+  t.ok(!/`FAULT \$\{alFault\}`/.test(pagesJs),
+       '★ 同一张卡的告警胶囊不再印英文 FAULT（改成「故障 N」）');
+  t.ok(!/条 \/ FAULT \$\{alFault/.test(pagesJs),
+       '★ 同一张卡的告警分档副标题也不再印 FAULT（与胶囊同一口径）');
+
+  /* 本拍闭环：原先把库字段名 clamped / safety_clip / state_gated / hold_last
+     和 reason 原串（desired_clip(desired_below_lower)）直接印上屏。
+     reason 不是枚举而是复合串，翻译函数必须**真跑**一遍才算验过。 */
+  const lpA = uiJs.indexOf('const LOOP_TOKEN_TEXT');
+  const lpB = uiJs.indexOf('/* ---- 本拍闭环归因中文表结束 ---- */');
+  let loopReasonCn = null;
+  if (lpA >= 0 && lpB > lpA) {
+    const stA = uiJs.indexOf('const STATE_TEXT');
+    const stB = uiJs.indexOf('};', stA) + 2;
+    try {
+      loopReasonCn = new Function(
+        uiJs.slice(stA, stB) + '\n' + uiJs.slice(lpA, lpB) + '\nreturn loopReasonCn;')();
+    } catch (e) { loopReasonCn = null; }
+  }
+  /* 下面 14 个串取自真库 step_record 的 distinct reason（全场景覆盖），
+     不是照着代码猜的：漏一种，屏上就有一拍会露英文。 */
+  const REAL_REASONS = ['ok', 'ok+shaper_hold', 'ok+l2_correction',
+    'ok+l2_correction+shaper_hold', 'desired_clip(desired_below_lower)',
+    'desired_clip(desired_above_upper)',
+    'desired_clip(desired_above_upper)+l2_correction',
+    'state_gate:FAULT', 'state_gate:READY', 'hold_last',
+    'flat p=0.60', 'valley p=0.30', 'peak p=1.10', 'sharp p=1.20'];
+  const cnOut = loopReasonCn ? REAL_REASONS.map(r => loopReasonCn(r)) : [];
+  t.ok(loopReasonCn && cnOut.length === REAL_REASONS.length
+       && cnOut.every((v, i) => v && v !== REAL_REASONS[i]),
+       '★ 本拍闭环归因：库里 14 种真实串全部翻成中文（含 desired_clip(...) 与 state_gate:XXX）');
+  t.ok(loopReasonCn && cnOut.every(v => !/[a-z]+_[a-z]+/.test(v)),
+       '★ 归因中文里不残留 snake_case 字段名（clamped / shaper_hold 这类）');
+  t.ok(loopReasonCn && loopReasonCn('foo_bar') === 'foo_bar' && loopReasonCn('') === '—',
+       '★ 未收录的归因段原样露出、空值给「—」（不许吞成空白 —— 那是静默失败）');
+  t.ok(!/\['clamped',|\['safety_clip',|\['state_gated',|\['hold_last',/.test(pagesJs)
+       && /\[RESULT_TEXT\.clamped,/.test(pagesJs),
+       '★ 总览「本拍闭环」键名走 RESULT_TEXT，不再印库字段名');
+  t.ok(!/badge\('clamped'/.test(pagesJs) && /loopReasonCn\(lp\.reason\)/.test(pagesJs),
+       '★ 实时监控「储能与闭环」的徽章与归因同样中文化（不只总览那一处）');
+
+  t.ok(/Orbit3D\.acquire\('site-bigscreen'/.test(bigHtml), '大屏总览原位挂载站级三维');
+  t.ok(/<script src="assets\/orbit3d\.js"><\/script>/.test(bigHtml), '大屏引本地引擎');
+  t.ok(/<script src="assets\/orbit3d\.js"><\/script>/.test(indexHtml), '主壳引本地引擎');
+  t.ok(!/energyFlow\(\{/.test(pagesJs) && !/assemblyView\(\{/.test(pagesJs),
+       '★ 总览 / 装配视图不再用旧的二维图');
+  t.ok(!/sceneSvg/.test(bigHtml), '★ 大屏旧 2.5D SVG 场景已移除');
+  t.ok(/energyFlow\(fargs\)/.test(pagesJs),
+       '★ 实时监控未被波及，仍用二维能流（本次最小改动范围）');
+  t.ok(/function lineChart\(/.test(uiJs) && /lineChart\(/.test(pagesJs),
+       '★ 曲线页仍是正交二维（用户明确不做 3D）');
+
+  // 数据纪律
+  t.ok(/Orbit3D\.acquire\('site-overview'[^\n]*data: d/.test(pagesJs),
+       '总览三维读数来自 /api/overview 的当前一拍');
+  t.ok(/fetch\('\/api\/overview'\)/.test(bigHtml) && /data:ov/.test(bigHtml),
+       '大屏三维读数来自 /api/overview');
+  t.ok(/<script src="assets\/api\.js"><\/script>/.test(bigHtml)
+       && /typeof API !== 'undefined'\) ov = await API\.overview\(\)/.test(bigHtml),
+       '★ 大屏走接口客户端带登录态（裸 fetch 会 401，三维恒显示未接入）');
+  t.ok(/数据未接入 · 大屏其它图表为示意值/.test(bigHtml),
+       '★ 大屏取不到量测显式标未接入，不把示意值画进 3D');
+  t.ok(/Array\.isArray\(bl\)/.test(bigHtml) && /return Number\(bl\[lv\] \|\| 0\)/.test(bigHtml),
+       '★ 大屏告警分档兼容对象形状（否则真数据一进来 render 中断、三维不挂载）');
+  t.ok(/state: live\.state \|\| '—'/.test(bigHtml) && /time: live\.time/.test(bigHtml),
+       '★ 大屏 HUD 的运行状态 / 时刻取真值，不把 mode 对象渲染成 [object Object]');
+  t.ok((pagesJs.match(/typeof Orbit3D === 'undefined'/g) || []).length >= 2
+       && /typeof Orbit3D==='undefined'/.test(bigHtml),
+       '★ 三处宿主在引擎缺失时都显式提示，不留空白画布');
+
+  // 撤销独立板块（反向守卫）
+  t.ok(!menuIds.includes('deviceview') && !/Pages\.deviceview/.test(appJs)
+       && !/async function deviceview\(/.test(pagesJs),
+       '★ 没有「三维设备视图」独立菜单板块');
+
+  /* ---- 大屏整屏接管契约（2026-11-15 用户定稿）----
+     点击大屏总览：整个屏幕只有大屏本体（无侧边栏/顶栏/页头/页脚/滚动条）；
+     大屏内「概览」按钮 = 退出出口 → 回平台总览；总览右上角「大屏」按钮 = 入口。
+     三条进入路径（菜单点击 / hash 变更 / 带 hash 直达）都必须整屏导航，
+     不允许再以壳内 iframe 形式出现。 */
+  t.ok(!/<iframe/.test(pagesJs),
+       '★ 主壳不再用 iframe 承载大屏（整屏接管）');
+  t.ok(/location\.replace\('bigscreen\.html'\)/.test(pagesJs) && /正在进入大屏/.test(pagesJs),
+       'Pages.bigscreen 兜底 = 导航到独立大屏页');
+  t.ok(/if \(id === 'bigscreen'\) \{ location\.replace\('bigscreen\.html'\); return; \}/.test(appJs)
+       && /if \(want === 'bigscreen'\) \{ location\.replace\('bigscreen\.html'\); return; \}/.test(appJs),
+       '★ #/bigscreen 两条入口（hash 变更 / 带 hash 直达）都重定向到独立大屏页');
+  t.ok(!/m\.id === 'bigscreen'/.test(appJs),
+       '★ 侧边栏已无「大屏总览」项，菜单点击不再有整屏导航特例');
+  t.ok(/id="btn-bigscreen"/.test(indexHtml) && /btn-bigscreen/.test(appJs) && /btn-bigscreen/.test(css),
+       '★ 总览右上角「大屏」入口：index 有按钮 / app.js 有绑定 / css 有样式');
+  t.ok(/classList\.toggle\('hidden', state\.page !== 'overview'\)/.test(appJs),
+       '★ 「大屏」按钮只在总览页显示');
+  t.ok(/location\.href = 'index\.html#\/overview'/.test(bigHtml),
+       '★ 大屏「概览」按钮 = 退出出口，导航回平台总览');
+
+  // 首帧中性加载遮罩（方案 B）：消除退出大屏后 index.html 冷启动闪登录页
+  t.ok(indexHtml.includes('id="boot-mask"')
+       && indexHtml.includes('id="login-view" class="login-view hidden"'),
+       '★ 首帧遮罩：index.html 有 #boot-mask，且 login-view 初始 hidden');
+  t.ok(css.includes('.boot-mask'), '★ 首帧遮罩：css 有 .boot-mask 样式');
+  t.ok(appJs.split("$('#boot-mask').classList.add('hidden')").length - 1 === 2,
+       '★ 首帧遮罩：showLogin / enterApp 两条入口都关掉 #boot-mask');
+
+  /* 登录页只该有"看得懂 + 能操作"的东西。
+     内部目录（14/）、表名（app_user）、研发纪律自述、营销标语都不属于这一屏 ——
+     它们一出现，用户看到的就是"这台机器在跟我讲它自己的实现"。 */
+  t.ok(!indexHtml.includes('app_user'), '★ 登录页不写内部表名 app_user');
+  t.ok(!/后端（<code>14\/<\/code>）/.test(indexHtml), '★ 登录页不写内部模块目录 14/');
+  t.ok(!/login-hint|login-foot/.test(indexHtml), '★ 登录页无说明块 / 标语脚注');
+  t.ok(!/\.login-hint|\.login-foot/.test(css), '★ CSS 里没有已删除的死样式（.login-hint / .login-foot）');
+t.ok(!indexHtml.includes('平台层 v1.0') && indexHtml.includes('运行监控平台'),
+  '★ 登录卡副标题只留产品名，不写内部分层命名「平台层 v1.0」');
+
+  t.ok(/离线预览/.test(dev3d) && /Orbit3D\.acquire\('preview'/.test(dev3d),
+       'device3d.html 退为独立离线预览');
+  t.ok(/<script src="assets\/orbit3d\.js"><\/script>/.test(dev3d)
+       && !/function buildSite\(/.test(dev3d),
+       '★ 预览页复用同一份引擎，工程里不存在第二份内联几何');
+  t.eq([...dev3d.matchAll(/data-scene="(\w+)"/g)].map(m => m[1]).join(','),
+       'site,cabinet', '预览页仍只有两个三维场景');
+  t.eq([...dev3d.matchAll(/(?:src|href)="https?:\/\//g)].length, 0, '预览页零外部引用');
+
+  // 预览页内联脚本语法守卫
+  const d3Inline = [...dev3d.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map(m => m[1]).join('\n');
+  const d3Tmp = path.join(__dirname, '_device3d_inline_check.js');
+  fs.writeFileSync(d3Tmp, d3Inline, 'utf8');
+  let d3Syntax = '';
+  try { execFileSync(process.execPath, ['--check', d3Tmp], { stdio: 'pipe' }); }
+  catch (ex) { d3Syntax = String((ex && ex.stderr) || ex.message || ex).split('\n')[0]; }
+  finally { try { fs.unlinkSync(d3Tmp); } catch (ex) { /* 忽略 */ } }
+  t.eq(d3Syntax, '', '★ 预览页内联脚本能被解析');
+
+  ['ess-01.jpg', 'ess-02.jpg', 'ess-03.jpg'].forEach(fn =>
+    t.ok(fs.existsSync(path.join(ASSETS, 'refs', fn)), '本地实物图 ' + fn));
 
   const okAll = t.report();
   process.exit(okAll ? 0 : 1);

@@ -537,6 +537,79 @@ def _keyfile(basedir, key):
     return p
 
 
+
+def test_precheck(key):
+    """M5 升级前置条件门：缺数据明确拒绝，不 0 填充；既有部署不受影响。"""
+    v2 = make_version_dir("v2")
+    pkg = os.path.join(v2, "v2.tar")
+    pack.build_package(v2, "v2", pkg, key)
+
+    def fresh(with_rule=True, state=None):
+        r = make_root("v1")
+        if with_rule:
+            os.makedirs(os.path.join(r, "ota"), exist_ok=True)
+            with open(os.path.join(r, "ota", "precheck.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"min_soc_pct": 20, "require_idle": True}, f)
+        if state is not None:
+            os.makedirs(os.path.join(r, "shared"), exist_ok=True)
+            with open(os.path.join(r, "shared", "run_state.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(state, f)
+        return r
+
+    def audit_of(r):
+        p = os.path.join(r, "ota", "audit.log")
+        return open(p, "r", encoding="utf-8").read() if os.path.isfile(p) else ""
+
+    # ① 老部署没有规则文件：保持原行为，但必须明确公告 + 记审计（不静默）
+    r = fresh(with_rule=False)
+    check(ota.cmd_prepare(r, pkg) == 0,
+          "M5① 未投放规则文件时 prepare 保持原行为")
+    check("precheck_disabled" in audit_of(r),
+          "M5① 未配置规则时明确记审计（不是静默跳过）")
+    shutil.rmtree(r, ignore_errors=True)
+
+    # ② 规则已投放但运行态输入缺失 → 明确拒绝，不假设 SOC
+    r = fresh(with_rule=True, state=None)
+    check(ota.cmd_prepare(r, pkg) == 2,
+          "M5② 缺 shared/run_state.json 时拒绝升级（rc=2）")
+    check("precheck_reject" in audit_of(r), "M5② 拒绝动作进审计")
+    shutil.rmtree(r, ignore_errors=True)
+
+    # ③~⑥ 五种运行态：缺 soc / 低 SOC / 未停机 / 条件满足 / 缺 running 字段
+    cases = [
+        ("缺 soc_pct 不 0 填充", {"running": False}, 2),
+        ("SOC 10% 低于阈值", {"soc_pct": 10, "running": False}, 2),
+        ("设备仍在运行", {"soc_pct": 50, "running": True}, 2),
+        ("条件满足放行", {"soc_pct": 50, "running": False}, 0),
+        ("缺 running 字段按停机处理", {"soc_pct": 50}, 0),
+    ]
+    for name, state, want in cases:
+        r = fresh(with_rule=True, state=state)
+        check(ota.cmd_prepare(r, pkg) == want,
+              "M5 " + name + " -> rc=%d" % want)
+        shutil.rmtree(r, ignore_errors=True)
+
+    # ⑦ 非法规则文件 → 拒绝（不静默当成「没配置」）
+    r = fresh(with_rule=False)
+    os.makedirs(os.path.join(r, "ota"), exist_ok=True)
+    with open(os.path.join(r, "ota", "precheck.json"), "w",
+              encoding="utf-8") as f:
+        f.write("{not-json")
+    check(ota.cmd_prepare(r, pkg) == 2, "M5⑦ 非法规则 JSON 被拒（不静默放过）")
+    shutil.rmtree(r, ignore_errors=True)
+
+    # ⑧ 显式绕过必须留痕
+    r = fresh(with_rule=True, state={"soc_pct": 5, "running": True})
+    check(ota.cmd_prepare(r, pkg, skip_precheck=True) == 0,
+          "M5⑧ 显式 --skip-precheck 可绕过")
+    check("precheck_skipped" in audit_of(r), "M5⑧ 绕过动作进审计")
+    shutil.rmtree(r, ignore_errors=True)
+
+    shutil.rmtree(v2, ignore_errors=True)
+
+
 def main():
     key = b"test-secret-key-0123456789abcdef"
     test_full_flow(key)
@@ -559,6 +632,7 @@ def main():
     test_task_issue_403()
     test_task_audit_export()
     test_activate_task_gate(key)
+    test_precheck(key)
 
     print("")
     print("ALL TESTS PASSED" if g_fail == 0 else "SOME TESTS FAILED")

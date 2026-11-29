@@ -1,0 +1,5 @@
+{
+  "min_soc_pct": 20,
+  "require_idle": true,
+  "note": "由 14/ 平台「策略与运维配置」页导出；投放到 <root>/ota/precheck.json 后生效。22/ota.py prepare 前会严格检查 shared/run_state.json 的 soc_pct 与 running。"
+}

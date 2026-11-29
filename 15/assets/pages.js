@@ -32,11 +32,17 @@ const Pages = (() => {
     const mode = (ctx.modes || []).find(m => m.mode_id === ctx.mode) || d.mode || {};
     // ★ 正式运行页面不写「运行模式 / 仿真模式」：那是数据**怎么产生**的，
     //   不是这一页的事。页面只报"哪份数据的哪一拍"，来源性质看页脚那行常驻说明。
-    ctx.setSub(`运行模式「${mode.name || '—'}」 · 数据集「${d.scenario_name || d.scenario}」`
-      + ` · ${d.time_base === 'wall' ? '实时时刻' : '历史时刻'} ${d.time}`
-      + `（t=${fmt.num(d.t_s, 0)} ${d.time_base === 'wall' ? 'Unix s' : 's'}）`);
+    ctx.setSub(`数据集「${d.scenario_name || d.scenario}」`
+      + ` · ${d.time_base === 'wall' ? '实时时刻' : '历史时刻'} ${d.time}`);
 
     const p = d.power, bat = d.battery, eco = d.economics, inv = d.invariants;
+    // 告警汇总字段可能为空（场景表没回填）：先用 by_level 明细求和，仍无则显「—」。
+    // 不许印 null，也不许用 0 冒充「无告警」。
+    const alLevels = d.alarms.by_level || {};
+    const alTotal = d.alarms.total != null ? d.alarms.total
+      : (Object.keys(alLevels).length ? Object.values(alLevels).reduce((a, b) => a + b, 0) : null);
+    const alFault = d.alarms.fault != null ? d.alarms.fault
+      : (alLevels.FAULT != null ? alLevels.FAULT : null);
 
     // 关口功率对「并网变压器额定容量」判越限（grid_limit_kw），
     // 而不是对 PCS 允许区间（permission）——后者是储能变流器的动态限值，两者物理量不同。
@@ -45,9 +51,9 @@ const Pages = (() => {
     const batState = p.battery_kw > 0.5 ? { t: '放电', k: 'p-ok' }
                    : p.battery_kw < -0.5 ? { t: '充电', k: 'p-info' }
                    : { t: '保持', k: 'p-mute' };
-    const alarmPill = d.alarms.fault > 0 ? { t: `FAULT ${d.alarms.fault}`, k: 'p-bad' }
-                    : d.alarms.total > 0 ? { t: `告警 ${d.alarms.total}`, k: 'p-warn' }
-                    : { t: '无告警', k: 'p-ok' };
+    const alarmPill = alFault > 0 ? { t: `故障 ${alFault}`, k: 'p-bad' }
+                    : alTotal > 0 ? { t: `告警 ${alTotal}`, k: 'p-warn' }
+                    : (alTotal == null ? { t: '告警 —', k: 'p-mute' } : { t: '无告警', k: 'p-ok' });
 
     // 第三张 KPI 卡按运行模式切换口径（独立顶层业务概念）
     const modeKpi = modeKpiOf(mode, eco, bat);
@@ -61,44 +67,88 @@ const Pages = (() => {
       card(null, null, kpi(modeKpi.label, modeKpi.value, modeKpi.unit,
         modeKpi.note, modeKpi.kind,
         { icon: modeKpi.icon, pill: modeKpi.pill, pillKind: modeKpi.pillKind })),
-      card(null, null, kpi('系统状态', d.state, '',
-        `故障位 ${d.loop.fault_bits} · 告警 ${d.alarms.total} 条`,
+      card(null, null, kpi('系统状态', STATE_TEXT[d.state] || d.state, '',
+        `故障位 ${d.loop.fault_bits} · 告警 ${alTotal == null ? '—' : alTotal} 条`,
         STATE_KIND[d.state] === 'b-bad' ? 'bad' : (STATE_KIND[d.state] === 'b-warn' ? 'warn' : 'ok'),
         { icon: KPI_ICON.shield, pill: alarmPill.t, pillKind: alarmPill.k })),
     ]);
 
     // 当前运行模式信息条（独立于数据场景）
     const modeCard = modeBar(mode, ctx);
-    // ★ 方向不再由徽章承担 —— 它就在粗箭头的朝向与杆内文字里，
-    //   所以副标题改口径（旧文案"方向见各侧徽章"已随徽章一起删掉）。
-    const flow = card('能量流', '数值为功率大小 · 方向见箭头', h('div', {
-      class: 'flow-wrap', html: energyFlow({
-        pv_kw: p.pv_kw, load_kw: p.load_kw, grid_kw: p.grid_kw,
-        battery_kw: p.battery_kw, soc: bat.soc,
-      }),
-    }));
 
+    /* ===== 手册版式 hero 区（仿 image50）=====
+       左：2.5D 能量流大图（本就具备等轴测场景）；右：状态 / 能量管理模式 /
+       实时功率 / 装机功率 信息栏。装机功率暂无铭牌接口，如实标「—」。 */
+    const ratedKw = (d.devices_max_kw != null) ? d.devices_max_kw : null; // 后端暂无
+    const heroInfo = h('div', { class: 'hero-info' }, [
+      h('div', { class: 'hi-block' }, [
+        h('div', { class: 'l', text: '状态' }),
+        h('div', { class: 'v' }, [stateBadge(d.state),
+          h('span', { class: 'hi-link', text: alarmPill.t })]),
+      ]),
+      h('div', { class: 'hi-block' }, [
+        h('div', { class: 'l', text: '能量管理模式' }),
+        h('div', { class: 'v' }, [
+          h('span', { text: mode.name || '—' }),
+          h('span', { class: 'hi-link', text: '›' }),
+        ]),
+      ]),
+      h('div', { class: 'hi-block' }, [
+        h('div', { class: 'l', text: '实时功率' }),
+        h('div', { class: 'v big' }, [
+          String(fmt.num(p.battery_kw, 2)),
+          h('small', { text: 'kW' }),
+        ]),
+      ]),
+      h('div', { class: 'hi-block' }, [
+        h('div', { class: 'l', text: '额定功率' }),
+        h('div', { class: 'v big' }, [
+          ratedKw != null ? String(fmt.num(ratedKw, 2)) : '—',
+          h('small', { text: 'kW' }),
+        ]),
+      ]),
+      h('div', { class: 'hi-block' }, [
+        h('div', { class: 'l', text: 'SOC' }),
+        h('div', { class: 'v big' }, [
+          String(fmt.num(bat.soc * 100, 1)),
+          h('small', { text: '%' }),
+        ]),
+      ]),
+    ]);
+    /* ★ 站级能流原位换成三维轨道视图（不再是 energyFlow 的等轴测 SVG）。
+       本页在 LIVE_PAGES 里每 5 s 重建，acquire() 按 key 复用同一个实例、
+       把画布节点搬进新容器，相机姿态与拖拽状态不会丢。 */
+    const flow3d = h('div', { class: 'flow-wrap',
+      style: 'height:420px;min-height:420px' });
+    const hero = h('div', { class: 'card' }, h('div', { class: 'hero' }, [
+      flow3d,
+      heroInfo,
+    ]));
+
+    /* ★ 键名不再印 clamped / safety_clip / state_gated / hold_last 这些字段名：
+       它们只在库里和接口里有意义，屏上要的是"这一拍被什么拦下了"。
+       中文名直接取 RESULT_TEXT（与策略页下发结果同一套口径），不另起一份表。 */
     const loopRows = [
       ['本拍指令', fmt.kw(p.command_kw)],
       ['实际功率', fmt.kw(p.battery_kw)],
       ['权限区间', `${fmt.num(p.permission.lower_kw, 1)} ~ ${fmt.num(p.permission.upper_kw, 1)} kW`],
-      ['归因', d.loop.reason || '—'],
-      ['clamped', d.loop.clamped ? '是' : '否'],
-      ['safety_clip', d.loop.safety_clip ? '是' : '否'],
-      ['state_gated', d.loop.state_gated ? '是' : '否'],
-      ['hold_last', d.loop.hold_last ? '是' : '否'],
+      ['归因', loopReasonCn(d.loop.reason)],
+      [RESULT_TEXT.clamped, d.loop.clamped ? '是' : '否'],
+      [RESULT_TEXT.safety_clip, d.loop.safety_clip ? '是' : '否'],
+      [RESULT_TEXT.gated, d.loop.state_gated ? '是' : '否'],
+      [RESULT_TEXT.hold_last, d.loop.hold_last ? '是' : '否'],
     ];
-    const loopCard = card('本拍闭环', '07/ StepRecord 的四个布尔',
+    const loopCard = card('本拍闭环', '本拍执行与门控结果',
       h('table', { class: 'tbl' }, h('tbody', null, loopRows.map(([k, v]) =>
         h('tr', null, [h('td', { class: 'muted', text: k }), h('td', { class: 'mono', text: v })])))));
 
-    const invCard = card('安全红线', '全 0 才算过', h('div', { class: 'grid g2' }, [
-      kpi('指令越区间', inv.out_of_interval, '拍', 'out_of_interval', inv.out_of_interval ? 'bad' : 'ok'),
-      kpi('越设备限值', inv.over_limit, '拍', 'over_limit', inv.over_limit ? 'bad' : 'ok'),
-      kpi('门控期非零', inv.gated_nonzero, '拍', 'gated_nonzero', inv.gated_nonzero ? 'bad' : 'ok'),
-      kpi('关口越契约', inv.grid_breach, '拍', 'grid_breach', inv.grid_breach ? 'bad' : 'ok'),
-      kpi('变压器越限', inv.tr_breach, '拍', 'tr_breach', inv.tr_breach ? 'bad' : 'ok'),
-      kpi('SOC 越界', inv.soc_violation, '拍', 'soc_violation', inv.soc_violation ? 'bad' : 'ok'),
+    const invCard = card('安全红线', '各项计数应为 0', h('div', { class: 'grid g2' }, [
+      kpi('指令越区间', inv.out_of_interval, '拍', '', inv.out_of_interval ? 'bad' : 'ok'),
+      kpi('越设备限值', inv.over_limit, '拍', '', inv.over_limit ? 'bad' : 'ok'),
+      kpi('门控期非零', inv.gated_nonzero, '拍', '', inv.gated_nonzero ? 'bad' : 'ok'),
+      kpi('关口越契约', inv.grid_breach, '拍', '', inv.grid_breach ? 'bad' : 'ok'),
+      kpi('变压器越限', inv.tr_breach, '拍', '', inv.tr_breach ? 'bad' : 'ok'),
+      kpi('SOC 越界', inv.soc_violation, '拍', '', inv.soc_violation ? 'bad' : 'ok'),
     ]));
 
     const alarmRows = Object.entries(d.alarms.by_level || {})
@@ -106,19 +156,28 @@ const Pages = (() => {
       .map(([lv, n]) => h('tr', null, [
         h('td', null, levelBadge(lv)),
         h('td', { class: 'num', text: String(n) }),
-        h('td', { class: 'num muted', text: `${(n / (d.alarms.total || 1) * 100).toFixed(1)} %` }),
+        h('td', { class: 'num muted', text: `${(n / (alTotal || 1) * 100).toFixed(1)} %` }),
       ]));
-    const alarmCard = card('告警分档', `共 ${d.alarms.total} 条 / FAULT ${d.alarms.fault} 条`,
+    const alarmCard = card('告警分档', `共 ${alTotal == null ? '—' : alTotal} 条 / 故障 ${alFault == null ? '—' : alFault} 条`,
       alarmRows.length
         ? h('table', { class: 'tbl' }, [h('thead', null, h('tr', null, [
           h('th', { text: '等级' }), h('th', { class: 'num', text: '条数' }), h('th', { class: 'num', text: '占比' })])),
           h('tbody', null, alarmRows)])
         : h('div', { class: 'empty', text: '本场景无告警' }));
 
+    /* 引擎缺失必须显式提示：不能只留一块空白画布而退出码还是 0。 */
+    if (typeof Orbit3D === 'undefined') {
+      flow3d.appendChild(h('div', { class: 'empty',
+        text: '三维视图引擎未加载 · 请检查部署目录是否完整' }));
+    } else {
+      Orbit3D.acquire('site-overview', flow3d, { scene: 'site', data: d });
+    }
+
     return h('div', { class: 'grid' }, [
       kpiRow,
       modeCard,
-      h('div', { class: 'grid g-2-1' }, [flow, h('div', { class: 'grid' }, [loopCard, alarmCard])]),
+      hero,
+      h('div', { class: 'grid g-2-1' }, [loopCard, h('div', { class: 'grid' }, [alarmCard])]),
       h('div', { class: 'grid g3' }, [invCard, econCard(eco, d), tipCard(d)]),
     ]);
   }
@@ -136,7 +195,7 @@ const Pages = (() => {
       case 'ancillary':
         return {
           label: '服务净收益', value: fmt.money(eco.net_benefit_cny, 0), unit: '元',
-          note: '调频/调峰/备用服务费（容量费 + 里程费口径）', kind: 'ok',
+          note: '调频/调峰/备用服务费收益', kind: 'ok',
           icon: KPI_ICON.coin, pill: '响应调度', pillKind: 'p-info',
         };
       case 'backup':
@@ -148,10 +207,22 @@ const Pages = (() => {
       default: // arbitrage（峰谷套利，默认）
         return {
           label: '当日净收益', value: fmt.money(eco.net_benefit_cny, 0), unit: '元',
-          note: '卖电收入 − 充电成本 − 电池衰减（卖电型：峰谷价差套利）', kind: 'ok',
+          note: '卖电收入抵扣充电成本与电池衰减后的净收益', kind: 'ok',
           icon: KPI_ICON.coin, pill: `节省 ${fmt.pct(eco.saving_pct, 2)}`, pillKind: 'p-ok',
         };
     }
+  }
+
+  /* =================== 1b. 大屏总览 · 整屏接管（2026-11-15 改） ===================
+     ★ 不再作为壳内 iframe：那样侧边栏 / 顶栏 / 页头 / 页脚都还占着屏幕，
+       且壳的滚动条会跟着出现。用户要求「整个屏幕只有大屏，无滚动条」。
+     正常路径在 app.js 的 buildNav（菜单点击）/ hashchange（#/bigscreen）/
+     enterApp（带 hash 直达）三处直接 location 导航到独立大屏页 bigscreen.html；
+     本函数只兜底「万一被路由到」的情况（三处拦截全部失效才会走到）。
+     大屏页里「概览」按钮 → index.html#/overview 退出回总览。 */
+  async function bigscreen(ctx) {
+    location.replace('bigscreen.html');
+    return h('div', { class: 'empty', text: '正在进入大屏…' });
   }
 
   // 当前运行模式信息条：目标函数 + 结算口径 + 绑定策略
@@ -181,25 +252,22 @@ const Pages = (() => {
   }
 
   function econCard(eco, d) {
-    return card('经济性', '按当前数据集核算', h('div', null, [
+    return card('经济性', '当日累计', h('div', null, [
       ratioRow('净收益', eco.net_benefit_cny, Math.max(eco.saving_total_cny, 1), 'var(--ok)', ' 元'),
       ratioRow('节省电费', eco.saving_total_cny, Math.max(eco.cost_total_base_cny, 1), 'var(--accent)', ' 元'),
       ratioRow('实际电费', eco.cost_total_cny, Math.max(eco.cost_total_base_cny, 1), 'var(--c-grid)', ' 元'),
       ratioRow('无储能基线', eco.cost_total_base_cny, Math.max(eco.cost_total_base_cny, 1), 'var(--text-3)', ' 元'),
       h('p', { class: 'muted', style: 'font-size:11.5px;margin:10px 0 0' ,
-        text: '口径：按分时电价与需量计费核算（含电池衰减成本）；不是电网结算账单。' }),
+        text: '按分时电价与需量计费估算，供运行参考。' }),
     ]));
   }
 
   function tipCard(d) {
     return card('数据来源', null, h('div', { style: 'font-size:12.5px;line-height:1.9' }, [
       h('p', { style: 'margin:0 0 8px', html:
-        '页面上的量全部来自<strong>现场采集通道</strong>：设备侧进程逐拍写入平台库，界面按当前数据集渲染。' +
-        '通道与点表在 <span class="mono">13/</span>（Modbus 主站）、<span class="mono">21/</span>（DL/T645 电能表）、' +
-        '<span class="mono">07/</span>（实时库）里定义。' }),
+        '页面上的量来自<strong>平台实时库</strong>：采集通道逐拍写入，界面按最新数据渲染。' }),
       h('p', { class: 'muted', style: 'margin:0', html:
-        '当前这份数据是<strong>模型源</strong>还是<strong>现场设备源</strong>，看页脚左侧那行 —— ' +
-        '它由后端标记决定，不靠猜。换真机时<strong>表结构与接口都不用改</strong>。' }),
+        '当前数据来源（仿真或现场设备）见页脚左侧标识；换接真机后读数自动切换，页面无需改动。' }),
     ]));
   }
 
@@ -480,13 +548,13 @@ const Pages = (() => {
           ]),
         ]),
         h('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:11px' }, [
-          lp.clamped ? badge('clamped', 'b-warn') : null,
-          lp.safety_clip ? badge('safety_clip', 'b-warn') : null,
-          lp.state_gated ? badge('state_gated', 'b-info') : null,
-          lp.hold_last ? badge('hold_last', 'b-mute') : null,
+          lp.clamped ? badge(RESULT_TEXT.clamped, RESULT_KIND.clamped) : null,
+          lp.safety_clip ? badge(RESULT_TEXT.safety_clip, RESULT_KIND.safety_clip) : null,
+          lp.state_gated ? badge(RESULT_TEXT.gated, RESULT_KIND.gated) : null,
+          lp.hold_last ? badge(RESULT_TEXT.hold_last, RESULT_KIND.hold_last) : null,
           (!lp.clamped && !lp.safety_clip && !lp.state_gated && !lp.hold_last)
             ? badge('四布尔全否（正常）', 'b-ok') : null,
-          lp.reason ? h('span', { class: 'muted', style: 'font-size:11.5px', text: lp.reason }) : null,
+          lp.reason ? h('span', { class: 'muted', style: 'font-size:11.5px', text: loopReasonCn(lp.reason) }) : null,
         ]),
       ])));
 
@@ -500,11 +568,14 @@ const Pages = (() => {
           labels: dayLabels,
           marker: { i: nearIdx(Number(tt)), label: rt.time },
         })));
-        const lo = Math.min(...daySoc.filter(v => v !== null));
-        const hi = Math.max(...daySoc.filter(v => v !== null));
+        const valid = daySoc.filter(v => v !== null && v !== undefined);
+        const lo = Math.min(...valid), hi = Math.max(...valid);
         const now = daySoc[nearIdx(Number(tt))];
         battHost.appendChild(card('全天 SOC 走势',
-          `当前 ${fmt.num(now, 1)} % · 全天 ${fmt.num(lo, 1)}~${fmt.num(hi, 1)} %`, dayHost));
+          valid.length >= 2
+            ? `当前 ${fmt.num(now, 1)} % · 全天 ${fmt.num(lo, 1)}~${fmt.num(hi, 1)} %`
+            : `当前 ${fmt.num(now, 1)} % · 仅 ${valid.length} 拍样本，走势待数据积累`,
+          dayHost));
       }
 
       /* ---- 设备实时量（全宽） ---- */
@@ -546,7 +617,7 @@ const Pages = (() => {
               });
             } },
           { title: '品质', render: r => badge(r.quality_ok ? 'GOOD' : 'UNCERTAIN', r.quality_ok ? 'b-ok' : 'b-warn') },
-          { title: '状态', render: r => r.status ? stateBadge(r.status) : h('span', { class: 'muted', text: '—' }) },
+          { title: '状态', render: r => devStateBadge(r.status) },
         ], rt.items, { wrap: false })));
     }
 
@@ -595,14 +666,24 @@ const Pages = (() => {
     ];
     const chosen = new Set((PREFS.curves && PREFS.curves.keys)
       || ['p_grid_kw', 'p_load_kw', 'p_pv_kw', 'p_actual_kw']);
-    const chartHost = h('div');
-    const legendHost = h('div');
+    /* ===== 仿 iSolarCloud 曲线页布局（图5/7/9/10）=====
+       顶部工具栏：粒度下拉（映射到采样点数，口径见 GRAN）+ 选择指标按钮 + 导出图标。
+       图下方：指标样式表（指标 / 样式 / 显示色块）替代原 checkbox 行。
+       ★ 为什么不做「日/周/月」tab：我们的 /api/series 只有当前场景的仿真日内
+         序列，做周/月 tab 就是恒空的假入口（与告警页 status 筛选同一纪律）。 */
+    const GRAN = [
+      ['15 min', 96], ['5 min', 288], ['3 min', 480], ['1.5 min', 960],
+    ];
+    let points = (PREFS.curves && PREFS.curves.points) || 288;
     const pvSlider = h('input', { type: 'range', min: '48', max: '960', step: '48',
-      value: String((PREFS.curves && PREFS.curves.points) || 288) });
-    const pvLabel = h('span', { class: 'muted', style: 'font-size:12px', text: `${pvSlider.value} 点` });
+      value: String(points), style: 'display:none' });
     const rememberCurves = () => {
-      PREFS.curves = { keys: Array.from(chosen), points: Number(pvSlider.value) };
+      PREFS.curves = { keys: Array.from(chosen), points };
     };
+
+    const chartHost = h('div');
+    const metricHost = h('div');   // 指标样式表（替代旧 legend）
+    let pvLabel = h('span', { class: 'muted', style: 'font-size:12px', text: `${points} 点` });
 
     // ★ 请求序号防乱序：连续拖动采样滑块会并发多次 /api/series，
     //   慢的旧响应可能覆盖新响应，导致"滑到 960 点却显示 48 点的旧图"。
@@ -611,20 +692,65 @@ const Pages = (() => {
     async function draw() {
       const seq = ++drawSeq;
       if (!chosen.size) { chartHost.innerHTML = '<div class="empty">请至少选择一条曲线</div>'; return; }
-      const pts = Number(pvSlider.value);
+      const pts = points;
       const d = await API.series(ctx.scenario, Array.from(chosen), pts);
       if (seq !== drawSeq) return;   // 已有更新的请求，丢弃过期结果
       const series = Array.from(chosen).map(k => {
         const meta = KEYS.find(x => x[0] === k);
         return { name: meta[1], label: meta[1], color: meta[2], values: d.series[k] };
       });
-      curSeries = series;
+      // 第二轴（仿 image100）：SOC 恒挂右轴（%），与功率同图对照
+      let series2 = [];
+      try {
+        const d2 = await API.series(ctx.scenario, ['soc'], pts);
+        if (seq !== drawSeq) return;
+        if (d2.series && d2.series.soc) {
+          series2 = [{ name: 'SOC', label: 'SOC', color: '#14B8A6',
+            values: d2.series.soc.map(v => v * 100) }];
+        }
+      } catch (e) { /* SOC 拿不到就不画第二轴，主图不受影响 */ }
+      curSeries = series.concat(series2);
       curLabels = d.time || [];
-      chartHost.innerHTML = lineChart({ series, xLabels: d.time, height: 330, yMin: 0, cursor: true });
+      chartHost.innerHTML = lineChart({
+        series, series2, xLabels: d.time, height: 330, yMin: 0,
+        a2Min: 0, a2Max: 100, cursor: true,
+      });
       bindCursor();
-      clear(legendHost);
-      legendHost.appendChild(chartLegend(series));
+      renderMetricTable(series);
+      renderLegend(series, series2);
       pvLabel.textContent = `${d.points} 点`;
+    }
+
+    /* 居中图例条（image100 图下方）：功率系列 + SOC */
+    const legendHost = h('div', { class: 'legend-row' });
+    function renderLegend(series, series2) {
+      clear(legendHost);
+      series.concat(series2).forEach(s => {
+        legendHost.appendChild(h('span', { class: 'lg' }, [
+          h('i', { style: `background:${s.color}` }),
+          h('span', { text: s.label }),
+        ]));
+      });
+    }
+
+    /* 指标样式表（图5/9/10）：指标 / 样式 / 显示。样式列目前只有折线图一种
+       （lineChart 只画折线，做柱状/面积切换是假开关，先不做）。 */
+    function renderMetricTable(series) {
+      clear(metricHost);
+      const rows = series.map(s => h('tr', null, [
+        h('td', { text: s.label }),
+        h('td', null, (() => { const sel = h('select', null,
+          h('option', { text: '折线图', selected: 'selected' })); return sel; })()),
+        h('td', null, h('i', { class: 'sw', style: `background:${s.color}` })),
+      ]));
+      metricHost.appendChild(h('table', { class: 'imetric' }, [
+        h('thead', null, h('tr', null, [
+          h('th', { text: '指标', style: 'width:55%' }),
+          h('th', { text: '样式' }),
+          h('th', { text: '显示' }),
+        ])),
+        h('tbody', null, rows),
+      ]));
     }
 
     // 游标联动：mousemove 反算最近数据点，驱动竖线 / 圆点 / tooltip。
@@ -639,7 +765,7 @@ const Pages = (() => {
       const tipText = svg.querySelector('.chart-cursor-tip-text');
       if (!line || !tip || !tipText) return;
       const W = 900, H = 330;
-      const padL = 54, padR = 14, padT = 12, padB = 26;
+      const padL = 54, padR = 54, padT = 12, padB = 26;   // 右 54 = 双轴 SOC 刻度区
       const iw = W - padL - padR, ih = H - padT - padB;
       const n = Math.max(1, ...curSeries.map(s => (s.values || []).length));
 
@@ -701,27 +827,76 @@ const Pages = (() => {
       svg.addEventListener('mouseleave', clearCursor);
     }
 
-    const toggles = h('div', { style: 'display:flex;flex-wrap:wrap;gap:9px;margin-bottom:14px' },
-      KEYS.map(([k, name, color]) => {
-        const cb = h('input', { type: 'checkbox', checked: chosen.has(k) });
-        cb.addEventListener('change', () => {
-          if (cb.checked) chosen.add(k); else chosen.delete(k);
-          rememberCurves();
-          draw();
-        });
-        return h('label', { style: 'display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer' },
-          [cb, h('i', { style: `width:9px;height:9px;border-radius:2px;background:${color};display:inline-block` }), name]);
-      }));
-
-    const socHost = h('div');
-
-    async function drawSoc() {
-      const d = await API.series(ctx.scenario, ['soc'], 288);
-      socHost.innerHTML = lineChart({
-        series: [{ name: 'SOC', label: 'SOC', color: 'var(--ok)', values: d.series.soc.map(v => v * 100) }],
-        xLabels: d.time, height: 170, yMin: 0, yMax: 100,
-      });
+    /* 选择指标弹窗（图7）：checkbox 列表 + 确定/取消。★ 关键差异：弹窗里
+       勾选先落在临时集合，点「确定」才生效并重画 —— 与图7 交互一致，
+       避免"勾一个重画一次"的闪烁。
+       ★ 本页在自动刷新列表里，每 5 s 整页重建一次；而 modal() 按 key 复用时
+         **会把 body 清空**（避免重复 append）。于是重建一次 = 弹层内容被清一次，
+         用户看到的就是"开了几秒就剩个标题"。两道处理：
+         ① 定时刷新遇到打开的弹层直接跳过（见 app.js liveTick）；
+         ② 万一还是被重绘了（切数据集等非定时路径），用**本实例**的闭包重画一遍 ——
+            不能留着上一实例的按钮，那样点「确定」改的是已经不在页面上的那张图。
+         临时勾选因此要存 PREFS，否则重建一次就全丢。 */
+    const pickModal = modal({ key: 'curve-picker', title: '选择指标',
+      sub: `最多可选 ${KEYS.length} 个（本系统序列就这 ${KEYS.length} 个指标）` });
+    let pickTemp = new Set(Array.isArray(PREFS.curvePickTemp)
+      ? PREFS.curvePickTemp : Array.from(chosen));
+    const confirmBtn = h('button', { class: 'btn-sm primary', text: '确定' });
+    const cancelBtn = h('button', { class: 'btn-sm', text: '取消' });
+    confirmBtn.addEventListener('click', () => {
+      chosen.clear();
+      pickTemp.forEach(k => chosen.add(k));
+      PREFS.curvePickTemp = null;
+      rememberCurves(); draw(); pickModal.close();
+    });
+    cancelBtn.addEventListener('click', () => { PREFS.curvePickTemp = null; pickModal.close(); });
+    function fillPicker() {
+      clear(pickModal.body);
+      pickModal.body.appendChild(h('div', { style: 'display:flex;flex-direction:column;gap:10px;padding:6px 2px' },
+        KEYS.map(([k, name, color]) => {
+          const cb = h('input', { type: 'checkbox', checked: pickTemp.has(k) });
+          cb.addEventListener('change', () => {
+            if (cb.checked) pickTemp.add(k); else pickTemp.delete(k);
+            PREFS.curvePickTemp = Array.from(pickTemp);
+          });
+          return h('label', { style: 'display:flex;align-items:center;gap:9px;font-size:13px;cursor:pointer' },
+            [cb, h('i', { style: `width:10px;height:10px;border-radius:2px;background:${color};display:inline-block` }), name]);
+        }).concat([
+          h('div', { style: 'display:flex;gap:9px;justify-content:flex-end;margin-top:14px' }, [cancelBtn, confirmBtn]),
+        ])));
     }
+    function openPicker() {
+      pickTemp = new Set(chosen);
+      PREFS.curvePickTemp = null;
+      fillPicker();
+      pickModal.open();
+    }
+    if (pickModal.isOpen()) fillPicker();
+
+    /* 顶部工具栏（图5）：粒度下拉 + 采样微调 + 选择指标 + 导出图标 */
+    const granSel = h('select', null, GRAN.map(([name, pts]) =>
+      h('option', { value: String(pts), text: name, selected: pts === points ? 'selected' : null })));
+    granSel.addEventListener('change', () => {
+      points = Number(granSel.value);
+      pvSlider.value = String(points);
+      rememberCurves(); draw();
+    });
+    const tool = h('div', { class: 'mtool' }, [
+      h('span', { class: 'muted', style: 'font-size:12.5px', text: '采样粒度' }),
+      granSel,
+      pvSlider,
+      pvLabel,
+      h('span', { class: 'grow' }),
+      h('button', { class: 'mbtn', text: '选择指标', onclick: openPicker }),
+      h('button', { class: 'ico-btn', title: '导出时序 CSV', text: '⭳',
+        onclick: () => API.download('timeseries', ctx.scenario) }),
+      h('button', { class: 'ico-btn', title: '导出指令 CSV', text: '⇩',
+        onclick: () => API.download('commands', ctx.scenario) }),
+      h('button', { class: 'ico-btn', title: '导出曲线 PNG', text: '⎙',
+        onclick: () => { const svg = chartHost.querySelector('svg.chart'); if (svg) exportSvgPng(svg, '功率曲线.png'); } }),
+    ]);
+
+    const socHost = h('div', { style: 'display:none' });   // 已并入主图右轴，保留占位防旧引用
 
     // ★ 拖动节流：合并同一帧内的多次 input，只发最后一次（防请求堆积）。
     let pvRaf = false, pvLast = Number(pvSlider.value);
@@ -735,26 +910,12 @@ const Pages = (() => {
     });
 
     await draw();
-    await drawSoc();
-
-    const exportRow = h('div', { style: 'display:flex;gap:9px;margin-bottom:13px;flex-wrap:wrap' }, [
-      h('button', { class: 'btn-sm', text: '导出时序 CSV', onclick: () => API.download('timeseries', ctx.scenario) }),
-      h('button', { class: 'btn-sm', text: '导出指令 CSV', onclick: () => API.download('commands', ctx.scenario) }),
-      h('button', { class: 'btn-sm', text: '导出功率图 PNG', onclick: () => {
-        const svg = chartHost.querySelector('svg.chart');
-        if (svg) exportSvgPng(svg, '功率曲线.png');
-      } }),
-      h('button', { class: 'btn-sm', text: '导出 SOC 图 PNG', onclick: () => {
-        const svg = socHost.querySelector('svg.chart');
-        if (svg) exportSvgPng(svg, 'SOC曲线.png');
-      } }),
-    ]);
 
     return h('div', { class: 'grid' }, [
-      exportRow,
-      card('曲线选择', '拖动下方点数滑块可改变采样密度', h('div', null, [toggles, h('div', { class: 'replay' }, [pvSlider, pvLabel])])),
-      card('功率曲线', 'kW · 小时刻度', h('div', null, [chartHost, legendHost])),
-      card('SOC 曲线', '% · 24 h', socHost),
+      tool,
+      card('功率曲线', '左轴 kW · 右轴 SOC % · 图下方为指标样式表',
+        h('div', null, [chartHost, legendHost, metricHost])),
+      socHost,
     ]);
   }
 
@@ -801,7 +962,7 @@ const Pages = (() => {
 
     const lvlBtns = [];
     const lvlBar = h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' },
-      [['', '全部']].concat(LEVELS.map(l => [l, l])).map(([v, name]) => {
+      [['', '全部']].concat(LEVELS.map(l => [l, LEVEL_TEXT[l] || l])).map(([v, name]) => {
         const b = h('button', { class: `btn-sm ${v === level ? 'primary' : ''}`, text: name,
                                 onclick: () => setLevel(v) });
         lvlBtns.push([v, b]);
@@ -844,7 +1005,7 @@ const Pages = (() => {
           const v = r.source || '';
           srcBar.appendChild(h('button', {
             class: `btn-sm ${source === v ? 'primary' : ''}`,
-            text: `${v || '—'}（${r.n}）`,
+            text: `${SOURCE_TEXT[v] || v || '—'}（${r.n}）`,
             onclick: () => setSource(v),
           }));
         });
@@ -872,7 +1033,7 @@ const Pages = (() => {
         style: 'cursor:pointer',
         onclick: () => setSource((r.source || '') === source ? '' : (r.source || '')),
       }, [
-        h('td', { text: r.source || '—' }),
+        h('td', { text: SOURCE_TEXT[r.source] || r.source || '—' }),
         h('td', { class: 'num', text: String(r.n) }),
       ]));
 
@@ -902,38 +1063,81 @@ const Pages = (() => {
         { title: '时刻', key: 'time_str', mono: true },
         { title: 't_s', render: r => fmt.num(r.ts, 1), num: true, mono: true },
         { title: '等级', render: r => levelBadge(r.level) },
-        { title: '来源', key: 'source' },
+        { title: '来源', render: r => h('span', { text: SOURCE_TEXT[r.source] || r.source || '—' }) },
         { title: '设备', key: 'device_id', mono: true },
         { title: '描述', key: 'description' },
       ], list.items));
     }
 
     await draw();
-    const cur = [level && `等级=${level}`, source && `来源=${source}`].filter(Boolean).join(' · ');
+    const cur = [level && `等级=${LEVEL_TEXT[level] || level}`,
+                 source && `来源=${SOURCE_TEXT[source] || source}`].filter(Boolean).join(' · ');
     ctx.setSub(cur ? `已筛选：${cur}` : '等级 × 来源 双维筛选 + 24 h 分布');
 
-    return h('div', { class: 'grid' }, [
-      card('筛选', '两行可任意组合（AND）· 再点一次已选项即取消',
-        h('div', { class: 'grid' }, [lvlBar, srcBar])),
-      sumHost,
-      card('告警明细', '与 10/ alarms.csv 一致', listHost),
-    ]);
+    /* ===== 仿图13 布局：顶部 tab（告警明细 / 统计分布）=====
+       ★ 不做「待处理 / 历史故障」tab：后端 alarm 表 status 现在只有 active
+         （importer.py 写死，SET/CLEAR 配对要等接 20/ 装配器），做成两 tab
+         就是"历史恒空"的假入口 —— 与本页顶部注释同一纪律。等接上配对
+         数据再开这个 tab。 */
+    let tab = PREFS.alarmTab || 'list';
+    const tabsBar = h('div', { class: 'atabs' });
+    const bodyHost = h('div');
+    function renderTab() {
+      clear(bodyHost);
+      if (tab === 'stats') {
+        bodyHost.appendChild(sumHost);
+      } else {
+        bodyHost.appendChild(h('div', { class: 'grid' }, [
+          card('筛选', '两行可任意组合（AND）· 再点一次已选项即取消',
+            h('div', { class: 'grid' }, [lvlBar, srcBar])),
+          card('告警明细', '与 10/ alarms.csv 一致', listHost),
+        ]));
+      }
+    }
+    [['list', '告警明细'], ['stats', '统计分布']].forEach(([k, name]) => {
+      const b = h('button', { class: k === tab ? 'active' : '', text: name });
+      b.addEventListener('click', () => {
+        tab = k; PREFS.alarmTab = k;
+        $$('button', tabsBar).forEach(x => x.classList.toggle('active', x === b));
+        renderTab();
+      });
+      tabsBar.appendChild(b);
+    });
+
+    renderTab();
+    return h('div', { class: 'grid' }, [tabsBar, bodyHost]);
   }
 
   /* ======================= 5. 策略配置 ======================= */
   async function strategies(ctx) {
-    ctx.setSub('04/ 的九个策略，按 L0–L3 收敛成唯一下发指令');
+    ctx.setSub('九个调度策略，按 L0–L3 收敛成唯一下发指令');
     const canWrite = ['operator', 'admin'].includes(ctx.user && ctx.user.role);
     const d = await API.strategies();
     const host = h('div');
     const PRIO_KIND = { L0: 'b-bad', L1: 'b-warn', L2: 'b-info', L3: 'b-ok' };
+    /* 中文策略名：取自「工商业储能EMS调控策略设计方案.md」§优先级表(S01-S09)。
+       底层 strategy_id 是主键兼 URL 路径、strategy_type 是 04/ 的 C++ 类名，
+       两者都是标识符，不改写；这里只做显示层映射。 */
+    const STRATEGY_CN = {
+      S01_BMS_FORBID: 'BMS 禁止充放',
+      S02_BMS_DERATE: 'BMS 请求降功率',
+      S03_TRANSFORMER_LIMIT: '变压器过载限功率',
+      S04_DEMAND_MGMT: '需量管理',
+      S05_ANTI_REVERSE: '防逆流',
+      S06_PV_SMOOTHING: '光伏出力平抑',
+      S07_PEAK_VALLEY: '峰谷套利',
+      S08_FORECAST_OPT: '动态预测优化',
+      S09_DEMAND_RESPONSE: '需求响应',
+    };
 
     async function refresh() {
       const data = await API.strategies();
       clear(host);
       host.appendChild(table([
-        { title: '策略 ID', key: 'strategy_id', mono: true },
-        { title: '类名', key: 'strategy_type', mono: true },
+        { title: '策略名称', render: r => h('div', null, [
+            h('div', { text: STRATEGY_CN[r.strategy_id] || r.description || r.strategy_type }),
+            h('div', { class: 'mono muted', style: 'font-size:11px;margin-top:2px', text: r.strategy_id }),
+          ]) },
         { title: '优先级', render: r => badge(r.priority, PRIO_KIND[r.priority] || 'b-mute') },
         { title: '启用', render: r => badge(r.enabled ? '启用' : '停用', r.enabled ? 'b-ok' : 'b-mute') },
         { title: '说明', key: 'description' },
@@ -944,7 +1148,8 @@ const Pages = (() => {
             b.addEventListener('click', async () => {
               try {
                 await API.updateStrategy(r.strategy_id, { enabled: !r.enabled });
-                toast(`策略 ${r.strategy_id} 已${r.enabled ? '停用' : '启用'}`, 'ok');
+                const cn = STRATEGY_CN[r.strategy_id] || r.description || r.strategy_type;
+                toast(`策略「${cn}」已${r.enabled ? '停用' : '启用'}`, 'ok');
                 refresh();
               } catch (e) { toast(e.message, 'bad'); }
             });
@@ -956,30 +1161,68 @@ const Pages = (() => {
 
     await refresh();
 
+    /* 判定基准时刻 —— 后端只有收到 t_s 才会去查 step_record 的 p_lower_kw/p_upper_kw
+       给出三态判定（api.py:902-914）；不带 t_s 时 verdict 恒为 unknown，界面看着
+       正常、判定永远没有结果，是典型的静默失败。这里取「与总览同源」的那一拍：
+       ctx.t 为空表示未指定时刻，API.overview 会回落到该场景最后一拍，返回的
+       t_s 就是那一拍的真实时刻。基准时刻必须显式印在卡片上，让运维看见
+       "判定用的是哪一拍"，而不是藏在请求体里。 */
+    let basis = null;
+    try {
+      const ov = await API.overview(ctx.scenario, ctx.t);
+      if (ov && ov.t_s !== null && ov.t_s !== undefined) {
+        basis = { t_s: Number(ov.t_s), label: ov.time || ('t_s=' + ov.t_s) };
+      }
+    } catch (e) { basis = null; }
+
+    const VERDICT_CN = {
+      ok: '在权限区间内',
+      out_of_permission: '超出权限区间',
+      gated: '状态闭锁，禁止调节',
+      unknown: '未能判定（该拍无权限区间数据）',
+    };
+
+    const basisLine = h('p', { class: 'muted', style: 'font-size:11.5px;margin:0 0 9px',
+      text: basis
+        ? `判定基准：${basis.label} —— 目标功率将与这一拍的权限区间对照`
+        : '判定基准未就绪：当前场景没有取到可用于判定的时段数据，下发已禁用。' });
+
+    const cmdResult = h('p', { class: 'muted', style: 'font-size:12.5px;margin:9px 0 0',
+      text: '尚未执行判定 —— 点「下发」后在这里显示结论。' });
+
     const notice = canWrite ? null : h('p', { class: 'muted', style: 'font-size:12.5px' ,
       text: `当前角色 ${ctx.user.role} 为只读，无法修改策略（需要 operator 及以上）。` });
 
     const demo = card('下发指令（演示）', '现场无真实执行器时不会假装成功', h('div', null, [
+      basisLine,
       h('div', { style: 'display:flex;gap:9px;align-items:center;flex-wrap:wrap' }, [
         h('span', { class: 'muted', text: '目标功率 (kW)' }),
         (() => { const i = h('input', { type: 'number', value: '100', step: '10', style: 'width:110px' });
           i.id = 'cmd-target'; return i; })(),
         (() => {
-          const b = h('button', { class: 'btn-sm primary', text: '下发', disabled: !canWrite });
+          const b = h('button', { class: 'btn-sm primary', text: '下发', disabled: !canWrite || !basis });
           b.addEventListener('click', async () => {
+            if (!basis) return;
             try {
               const r = await API.sendCommand({
                 target_power_kw: Number($('#cmd-target').value),
                 device_id: 'DEV-PCS-01', scenario: ctx.scenario,
+                t_s: basis.t_s,
               });
-              toast(`accepted=${r.accepted}｜executor=${r.executor}｜判定=${r.verdict}`, 'bad');
+              const pm = r.permission_range || {};
+              const lo = pm.lower_kw === null || pm.lower_kw === undefined ? '—' : fmt.num(pm.lower_kw, 3);
+              const hi = pm.upper_kw === null || pm.upper_kw === undefined ? '—' : fmt.num(pm.upper_kw, 3);
+              const vd = VERDICT_CN[r.verdict] || r.verdict;
+              cmdResult.textContent = `判定：${vd}　|　权限区间 ${lo} ~ ${hi} kW　|　未下发（accepted=${r.accepted}，executor=${r.executor}）`;
+              toast(`判定 ${vd}：本次未下发（无执行器）`, r.verdict === 'ok' ? 'ok' : 'bad');
             } catch (e) { toast(e.message, 'bad'); }
           });
           return b;
         })(),
       ]),
+      cmdResult,
       h('p', { class: 'muted', style: 'font-size:11.5px;margin:11px 0 0' ,
-        text: '接口会拿本次指令与本拍权限区间对照给出判定，并把意图写进审计。它不会返回「已下发」。' }),
+        text: '接口会把「目标功率」与上面基准时刻那一拍的权限区间对照，把判定写进审计。现场没有真实执行器，因此任何判定都不会真的下发。' }),
     ]));
 
     return h('div', { class: 'grid' }, [
@@ -991,11 +1234,59 @@ const Pages = (() => {
 
   /* ======================= 6. 收益分析 ======================= */
   async function economics(ctx) {
-    ctx.setSub('仿真日经济性核算（含电池衰减成本）');
+    ctx.setSub('收益总览 · 仿真日经济性核算（含电池衰减成本）');
     const all = await API.economics();
     const norm = all.items.find(x => x.scenario_id === 'normal') || {};
     const fault = all.items.find(x => x.scenario_id === 'fault') || {};
     const energy = await API.energy();
+    const rep = await API.report(ctx.scenario, 'day');
+    const agg = rep.aggregate || {};
+    const daily = rep.daily || [];
+
+    /* ===== 顶部累计 KPI 条（仿 image180）：累计收益/今日放电/今日充电/累计放电/累计充电 =====
+       「今日」= 库内最近一天（energy_statistics 最后一行）—— 当前只有仿真日数据，
+       这一口径在副标题里显式说明。 */
+    const lastDay = energy.items && energy.items.length
+      ? energy.items.slice().sort((a, b) => String(a.date).localeCompare(String(b.date))).slice(-1)[0]
+      : {};
+    const statStrip = h('div', { class: 'stat-strip' }, [
+      ['累计收益', fmt.money(agg.net_benefit_cny ?? norm.net_benefit_cny, 2), '元'],
+      ['最近日放电', fmt.num(lastDay.discharge_kwh, 1), 'kWh'],
+      ['最近日充电', fmt.num(lastDay.charge_kwh, 1), 'kWh'],
+      ['累计放电', fmt.num(agg.discharge_kwh, 1), 'kWh'],
+      ['累计充电', fmt.num(agg.charge_kwh, 1), 'kWh'],
+      ['累计节省', fmt.money(norm.saving_total_cny, 0), '元'],
+    ].map(([l, v, u]) => h('div', { class: 'ss' }, [
+      h('div', { class: 'l', text: l }),
+      h('div', { class: 'v' }, [String(v), h('small', { text: u })]),
+    ])));
+
+    /* 收益统计柱图（image180 上图）：逐日净收益（负值向下） */
+    const revHost = h('div');
+    const ecdHost = h('div');
+    const revLabels = daily.map(r => String(r.date || '').slice(5));
+    if (daily.length) {
+      revHost.innerHTML = barChart({
+        labels: revLabels, values: daily.map(r => Number(r.net_benefit_cny) || 0),
+        height: 220, color: '#F59E42',
+      });
+    } else {
+      revHost.innerHTML = '<div class="empty">暂无逐日收益数据</div>';
+    }
+
+    /* 充放电统计柱图（image180 下图）：逐日充/放两组并排 */
+    if (daily.length) {
+      ecdHost.innerHTML = groupedBars({
+        labels: revLabels,
+        groups: [
+          { name: '充电', color: '#34D399', values: daily.map(r => Number(r.charge_kwh) || 0) },
+          { name: '放电', color: '#6EE7B7', values: daily.map(r => Number(r.discharge_kwh) || 0) },
+        ],
+        height: 220, unit: 'kWh',
+      });
+    } else {
+      ecdHost.innerHTML = '<div class="empty">暂无逐日电量数据</div>';
+    }
 
     const cmpRows = [
       ['电量电费 实际', norm.cost_energy_cny, '元'],
@@ -1037,6 +1328,17 @@ const Pages = (() => {
     drawPayback();
 
     return h('div', { class: 'grid' }, [
+      statStrip,
+      h('div', { class: 'grid g2' }, [
+        card('收益统计', '逐日净收益（元）· 含电池衰减成本', revHost),
+        card('充放电统计', '逐日充电 / 放电电量（kWh）', h('div', null, [
+          h('div', { class: 'legend-row' }, [
+            h('span', { class: 'lg' }, [h('i', { style: 'background:#34D399' }), h('span', { text: '充电' })]),
+            h('span', { class: 'lg' }, [h('i', { style: 'background:#6EE7B7' }), h('span', { text: '放电' })]),
+          ]),
+          ecdHost,
+        ])),
+      ]),
       h('div', { class: 'grid g4' }, [
         card(null, null, kpi('净收益', fmt.money(norm.net_benefit_cny, 0), '元/日', '含衰减成本', 'ok')),
         card(null, null, kpi('节省率', fmt.num(norm.saving_pct, 2), '%', '相对无储能基线', 'accent')),
@@ -1078,7 +1380,7 @@ const Pages = (() => {
           { title: '数值', num: true, mono: true, render: r => fmt.num(r[1], 3) },
           { title: '单位', key: '2' },
         ], cmpRows, { wrap: false })),
-        card('能量统计', '按日 × 场景', table([
+        card('能量统计', '按日 × 场景', h('div', { class: 'econ-tbl-scroll' }, table([
           { title: '日期', key: 'date', mono: true },
           { title: '场景', key: 'scenario_id' },
           { title: '充电', num: true, render: r => fmt.num(r.charge_kwh, 1) },
@@ -1087,7 +1389,7 @@ const Pages = (() => {
           { title: '负荷', num: true, render: r => fmt.num(r.load_kwh, 0) },
           { title: '关口峰值', num: true, render: r => fmt.num(r.peak_grid_kw, 1) },
           { title: '净收益', num: true, render: r => fmt.num(r.net_benefit_cny, 2) },
-        ], energy.items, { wrap: false })),
+        ], energy.items, { wrap: false }))),
       ]),
     ]);
   }
@@ -1101,6 +1403,16 @@ const Pages = (() => {
     ctx.setSub('日 / 周 / 月聚合视角');
     let period = PREFS.report || 'day';
     const host = h('div');
+    /* ★ 日明细表的宿主节点必须**持有本地引用**，不能建树期间按 id 回查文档。
+       自动重刷走的是 app.js renderPage 的 quiet 分支：新树在内存里建好、
+       旧树仍挂在文档上，最后才一次性换上。建树期间 document.getElementById
+       命中的是**旧树里的同名节点** —— 表格画进一个马上会被丢弃的子树，
+       新树的卡片就永远是空的。
+       这正是"点「筛选」→ 确认后能看到，过几秒又没了"的原因：
+       点确认是就地重画（不重建），所以那一刻可见；下一拍重建就丢。
+       非 quiet（首次进页面）时文档里只有"加载中…"，回查直接返回 null，
+       表格连第一次都画不出来。 */
+    const dayHost = h('div', { id: 'day-tbl-host' });
     /* 打印稿抬头：屏幕上 display:none，只在 @media print 里显形（见 app.css）。
        ★ 没有它，纸上看不出这份报表是哪个数据集、什么时候出的 —— 拿出去当不了凭据。 */
     const printHead = h('div', { class: 'print-head' });
@@ -1127,7 +1439,24 @@ const Pages = (() => {
       const d = await API.report(ctx.scenario, period);
       clear(host);
       fillPrintHead(d);
-      host.appendChild(h('div', { class: 'grid g2' }, [
+      /* 顶部累计 KPI 条（仿图11）：一排大数字横向排开。
+         指标全取 /api/report 的 aggregate / days / alarms_by_level ——
+         没有的（累计发电等跨期累计）不做，不编数。 */
+      const alarmTotal = (d.alarms_by_level || []).reduce((a, b) => a + b.n, 0);
+      const rk = (l, v, u) => h('div', { class: 'rk' }, [
+        h('div', { class: 'l', text: l }),
+        h('div', { class: 'v' }, [h('span', { text: fmt.num(v, 2) }), u ? h('span', { class: 'u', text: u }) : null]),
+      ]);
+      host.appendChild(h('div', { class: 'rkpis' }, [
+        rk('充电量', d.aggregate.charge_kwh, 'kWh'),
+        rk('放电量', d.aggregate.discharge_kwh, 'kWh'),
+        rk('光伏发电', d.aggregate.pv_kwh, 'kWh'),
+        rk('净收益', d.aggregate.net_benefit_cny, '元'),
+        rk('关口峰值', d.aggregate.peak_grid_kw, 'kW'),
+        rk('覆盖天数', d.days, '天'),
+        rk('告警总数', alarmTotal, '条'),
+      ]));
+      host.appendChild(h('div', { class: 'grid g2', style: 'margin-top:14px' }, [
         card('聚合汇总', `视角 ${d.period} · 覆盖 ${d.days} 天`, table([
           { title: '项目', key: 'k' },
           { title: '数值', num: true, render: r => fmt.num(r.v, 3) },
@@ -1143,7 +1472,7 @@ const Pages = (() => {
         ], { wrap: false })),
         card('安全与告警', '报表的"体检结论"', h('div', null, [
           h('div', { class: 'grid g2', style: 'margin-bottom:12px' }, [
-            kpi('不变量', d.invariants.all_ok ? '全过' : '未过', '', 'hard / safety / all',
+            kpi('不变量', d.invariants.all_ok ? '全过' : '未过', '', '软件 / 安全 / 全部',
               d.invariants.all_ok ? 'ok' : 'bad'),
             kpi('告警总数', (d.alarms_by_level || []).reduce((a, b) => a + b.n, 0), '条', '', null),
           ]),
@@ -1153,13 +1482,9 @@ const Pages = (() => {
         ])),
       ]));
 
+      lastDaily = d.daily || [];
       host.appendChild(h('div', { class: 'grid g2', style: 'margin-top:14px' }, [
-        card('日明细', null, table([
-          { title: '日期', key: 'date', mono: true },
-          { title: '场景', key: 'scenario_id' },
-          { title: '充 / 放 (kWh)', render: r => `${fmt.num(r.charge_kwh, 1)} / ${fmt.num(r.discharge_kwh, 1)}` },
-          { title: '净收益 (元)', num: true, render: r => fmt.num(r.net_benefit_cny, 2) },
-        ], d.daily, { wrap: false })),
+        card('日明细', '列可点右上「筛选」勾选', dayHost),
         card('指令归因分布', '本场景全部指令', table([
           { title: '归因', render: r => resultBadge(r.result) },
           { title: '条数', num: true, render: r => String(r.n) },
@@ -1168,6 +1493,7 @@ const Pages = (() => {
       ]));
 
       host.appendChild(h('p', { class: 'muted', style: 'font-size:12px;margin-top:12px', text: d.data_note }));
+      drawDayTable();
     }
 
     /* 日报 / 周报 / 月报：同 .seg 一套（蓝色滑块 + 白字），
@@ -1186,16 +1512,87 @@ const Pages = (() => {
       seg.appendChild(b);
     });
 
+    /* 日明细列筛选（仿 image292「筛选」侧栏）：勾选要看的列，点确认重画。
+       列集合是 /api/report daily 行的真实字段，不造列。 */
+    const DAY_COLS = [
+      { id: 'date', title: '日期' },
+      { id: 'scenario_id', title: '场景' },
+      { id: 'charge', title: '充电 (kWh)' },
+      { id: 'discharge', title: '放电 (kWh)' },
+      { id: 'pv', title: '光伏 (kWh)' },
+      { id: 'load', title: '负荷 (kWh)' },
+      { id: 'grid', title: '关口 (kWh)' },
+      { id: 'peak', title: '关口峰值 (kW)' },
+      { id: 'net', title: '净收益 (元)' },
+    ];
+    const DAY_COLS_DEFAULT = ['date', 'scenario_id', 'charge', 'discharge', 'net'];
+    const dayColIds = new Set(DAY_COLS.map(c => c.id));
+    /* ★ 列选择必须跨渲染记住：本页在 LIVE_PAGES 里，每 5 s 整页重建一次。
+       用闭包变量的话，用户勾完 → 下一拍就回到默认五列（告警页踩过同一个坑，
+       见该页 PREFS 注释）。存 PREFS 时顺手剔掉已不存在的列 id，
+       免得以后改了 DAY_COLS 还留着一个永远画不出来的幽灵列。 */
+    let dayColChosen = new Set(
+      (Array.isArray(PREFS.reportCols) ? PREFS.reportCols : DAY_COLS_DEFAULT)
+        .filter(id => dayColIds.has(id)));
+    if (!dayColChosen.size) dayColChosen = new Set(DAY_COLS_DEFAULT);
+    const saveDayCols = () => { PREFS.reportCols = [...dayColChosen]; };
+    let lastDaily = [];
+    const colVal = (r, id) => ({
+      date: r.date, scenario_id: r.scenario_id,
+      charge: fmt.num(r.charge_kwh, 1), discharge: fmt.num(r.discharge_kwh, 1),
+      pv: fmt.num(r.pv_kwh, 1), load: fmt.num(r.load_kwh, 1),
+      grid: fmt.num(r.grid_kwh, 1), peak: fmt.num(r.peak_grid_kw, 1),
+      net: fmt.num(r.net_benefit_cny, 2),
+    }[id]);
+    function drawDayTable() {
+      // ★ 用本实例持有的节点，不按 id 回查（原因见 dayHost 处注释）
+      const hostEl = dayHost;
+      if (!hostEl) return;
+      const cols = DAY_COLS.filter(c => dayColChosen.has(c.id))
+        .map(c => ({ title: c.title, key: c.id, mono: c.id === 'date' }));
+      clear(hostEl);
+      hostEl.appendChild(table(cols, lastDaily.map(r => {
+        const o = {};
+        DAY_COLS.forEach(c => { o[c.id] = colVal(r, c.id); });
+        return o;
+      }), { wrap: false }));
+    }
+    function filterModal() {
+      const m = modal({ key: 'report-filter', title: '筛选', sub: '勾选日报明细要显示的列' });
+      clear(m.body);
+      const box = h('div', null, DAY_COLS.map(c => {
+        const cb = h('input', { type: 'checkbox', checked: dayColChosen.has(c.id) });
+        const row = h('label', { style: 'display:flex;align-items:center;gap:8px;padding:7px 2px;font-size:13.5px;cursor:pointer' }, [cb, c.title]);
+        cb.addEventListener('change', () => {
+          if (cb.checked) dayColChosen.add(c.id); else if (dayColChosen.size > 1) dayColChosen.delete(c.id);
+          else { cb.checked = true; toast('至少保留一列', 'warn'); }
+          saveDayCols();   // 勾一下就记一次，别等「确认」——重建可能在点击之间发生
+        });
+        return row;
+      }));
+      const foot = h('div', { style: 'display:flex;gap:10px;justify-content:flex-end;margin-top:14px' }, [
+        h('button', { class: 'btn-sm', text: '重置', onclick: () => {
+          dayColChosen = new Set(DAY_COLS.map(c => c.id));
+          saveDayCols();
+          m.close(); drawDayTable();
+        } }),
+        h('button', { class: 'btn-sm primary', text: '确认', onclick: () => { m.close(); drawDayTable(); } }),
+      ]);
+      m.body.appendChild(box); m.body.appendChild(foot);
+      m.open();
+    }
+
     await draw();
     return h('div', { class: 'grid' }, [
       printHead,
-      // 这一整行是操作条，纸面上不需要 —— 打印时靠 .no-print 整行隐掉
-      h('div', { class: 'no-print', style: 'display:flex;justify-content:space-between;align-items:center' }, [
+      // 手册式工具栏（仿 image291 顶栏）：左=聚合视角 seg，右=筛选/导出/打印
+      h('div', { class: 'no-print mtool' }, [
         seg,
-        h('div', { style: 'display:flex;gap:9px' }, [
-          h('button', { class: 'btn-sm', text: '导出时序', onclick: () => API.download('timeseries', ctx.scenario) }),
-          h('button', { class: 'btn-sm', text: '导出告警', onclick: () => API.download('alarms', ctx.scenario) }),
-          h('button', { class: 'btn-sm primary', text: '打印 / 存为 PDF', onclick: () => window.print() }),
+        h('div', { class: 'mico' }, [
+          h('button', { class: 'mbtn', text: '筛选', onclick: filterModal }),
+          h('button', { title: '导出时序 CSV', text: '⭳', onclick: () => API.download('timeseries', ctx.scenario) }),
+          h('button', { title: '导出告警 CSV', text: '⚑', onclick: () => API.download('alarms', ctx.scenario) }),
+          h('button', { title: '打印 / 存为 PDF', text: '⎙', onclick: () => window.print() }),
         ]),
       ]),
       host,
@@ -1205,10 +1602,11 @@ const Pages = (() => {
   /* ==================== 装配视图（爆炸图） ====================
      ★ 数据来源，以及"为什么多数部件是灰的"（这不是没做完，是事实）：
        结构来自 `assets/assembly.js` ← `docs/规划/部件测点映射表.csv`
-       （4 部位 / 18 部件 / 87 测点，逐行对齐，由 selftest J 段守住）。
-       运行时值**只有 5 个部件拿得到** —— `/api/realtime` 仅返回
-       DEV-METER-01 / DEV-PV-01 / DEV-LOAD-01 / DEV-PCS-01 / DEV-BMS-01 五台设备。
-       其余 13 个部件的点要走 `13/` 的 Modbus 接入才有实时值，
+       （4 部位 / 19 部件 / 88 测点，逐行对齐，由 selftest J 段守住）。
+       运行时值分三档显示，别合并成一句"未接入"（详见 partLive 的注释）：
+       有实测 / 取不到值 / 未接入采集 / 无实时源。
+       `/api/realtime` 的 items 只拼 5 台设备（METER / PV / LOAD / PCS / BMS），
+       其余部件的点要走 `13/` 的 Modbus 接入才有实时值，
        所以画成灰的并写「无实时源」。★ 把它们涂成"正常"等于谎报现场在传数据 ——
        这正是本项目最忌讳的失效方式（不报错、界面上什么都看不出来）。
 
@@ -1217,18 +1615,31 @@ const Pages = (() => {
        数据层 assembly.js 未动，仍是 CSV 派生；只改 assemblyView 的摆放。
      ============================================================ */
 
-  /* 部件的运行时状态。
-     cfg   设计上无实时源（dev=null）     → 灰 + 「无实时源」
-     live  绑到设备且取到值               → 量测色 + 当前值
-     alarm 绑了设备但取不到值（离线/坏值）→ 红 + 「告警」 */
+  /* 部件的运行时状态 —— 四种，别再合并（合并的代价就是"去查一张还没接进来的表"）：
+     cfg    设计上无实时源（dev=null）            → 灰   + 「无实时源」
+     absent 台账里有这台设备，采集侧没有它的行     → 蓝   + 「未接入采集」
+     live   绑到设备且这一拍取到值                 → 绿   + 当前值
+     alarm  设备在采，但这个点没值 / 品质位坏       → 红   + 「取不到值」
+     ★ absent 与 alarm 必须分开：前者要去接线 / 配点表，后者要去查通信与设备状态。
+       合成一种颜色，现场就会拿"设备离线"的办法处理"设备还没接"。 */
   function partLive(p, devMap) {
-    const it = p.dev ? devMap[p.dev] : null;
     if (!p.dev) return { kind: 'cfg', value: null };
-    if (!it || !it.quality_ok) return { kind: 'alarm', value: null };
+    const it = devMap[p.dev];
+    if (!it) return { kind: 'absent', value: null };
+    if (!it.quality_ok) return { kind: 'alarm', value: null };
     const v = p.key ? it[p.key] : null;
     if (v == null) return { kind: 'alarm', value: null };
     return { kind: 'live', value: p.mul ? v * p.mul : v };
   }
+
+  /* 四种状态的文案与配色：徽标 / 清单色点 / 悬浮提示共用这一张表。
+     分成两处写，迟早在同一页出现「徽标写无实时源、色点却是绿的」。 */
+  const PART_STATE = {
+    live:   { text: '有实测',     cls: 'b-ok',   dot: 'd-ok' },
+    absent: { text: '未接入采集', cls: 'b-info', dot: 'd-info' },
+    alarm:  { text: '取不到值',   cls: 'b-bad',  dot: 'd-bad' },
+    cfg:    { text: '无实时源',   cls: 'b-mute', dot: 'd-mute' },
+  };
 
   function findAsmPart(id) {
     for (const a of ASSEMBLY) {
@@ -1239,84 +1650,201 @@ const Pages = (() => {
   }
 
   async function structure(ctx) {
-    const rt = await API.realtime(ctx.scenario, ctx.t);
+    /* ★ 两个接口各管一件事，都要取：
+       /api/realtime  给"每台设备的实测"（部件详情与清单色点用它）；
+       /api/overview  是三维引擎的数据契约（右上角 HUD 的数据集 / 时刻 / SOC / 运行状态）。
+       以前只取 realtime、给引擎传 data: null —— 于是同一页两个结论：
+       副标题写"N 个部件有实时数据源"，3D 右上角写"数据未接入 · SOC 未接入"。
+       两个接口在同一拍上读的是 step_record 同一行，值逐项相等，同时显示不打架。 */
+    const [rt, ov] = await Promise.all([
+      API.realtime(ctx.scenario, ctx.t),
+      API.overview(ctx.scenario, ctx.t),
+    ]);
     const devMap = {};
     (rt.items || []).forEach(it => { devMap[it.device_id] = it; });
 
     const nParts = ASSEMBLY.reduce((n, a) => n + a.parts.length, 0);
     const nPts = ASSEMBLY.reduce((n, a) => n + a.parts.reduce((m, p) => m + p.n, 0), 0);
-    const nLive = ASSEMBLY.reduce((n, a) => n + a.parts.filter(p => p.dev).length, 0);
-    ctx.setSub(`${nParts} 部件 · ${nPts} 测点 · 其中 ${nLive} 个部件有实时数据源`);
+    /* 副标题按现状现算，不写死"几个部件有实时数据源" —— 这句话在设备接入前后
+       是两个数，写死就必然有一天变成谎话。 */
+    const tally = { live: 0, alarm: 0, absent: 0, cfg: 0 };
+    ASSEMBLY.forEach(a => a.parts.forEach(p => { tally[partLive(p, devMap).kind]++; }));
+    ctx.setSub([
+      `${nParts} 部件 · ${nPts} 测点`,
+      `有实测 ${tally.live}`,
+      tally.alarm ? `取不到值 ${tally.alarm}` : '',
+      tally.absent ? `未接入采集 ${tally.absent}` : '',
+      `无实时源 ${tally.cfg}`,
+    ].filter(Boolean).join(' · '));
 
     // 选中的部件要跨重渲染记住：运行模式每 5 s 重渲一次，不记会自己跳回"未选中"
     let active = PREFS.asmPart || null;
     const svgHost = h('div');
-    const detailHost = h('div');
+    /* 部件详情 = 清单 + 明细两块 host：
+       明细每次选中都会 clear 自己那块，清单若混在里面会被一起清掉 ——
+       表现就是"点一下、清单闪没、选中态消失"，而 5 s 刷新又把它画回来。 */
+    const pickHost = h('div', { class: 'asm-pick' });
+    const bodyHost = h('div');
+    const detailHost = h('div', null, [pickHost, bodyHost]);
+    let o3d = null;                    // 三维实例：点清单时用它同步高亮舱体
+
+    /* ★ 装配视图原位换成集装箱式储能舱剖析（不再是抽象等轴测机柜）。
+       3D 拾取到的舱内部件映射到点表部件 id，沿用原有「部件详情 + 测点表」；
+       映射不到的（舱体等）显示舱内部件自身信息，运行值一律「未接入」。 */
+    const CAB_TO_ASM = {
+      racks: 'cluster', pcs: 'conv', control: 'bms', buscab: 'sw',
+      panel: 'fire', bottle: 'fire_sup', fire: 'fire_sup', det: 'fire_det',
+      hvac: 'hvac', door: 'fire_alarm'
+    };
+    /* 反查表：部件 → 3D 部件（点清单时让舱体高亮对应位置）。
+       不是简单取反 —— bottle 与 fire 两个 3D 部件都映射到 fire_sup，
+       取反会得到两个互相覆盖的结果，所以"点它时高亮哪个"手工定。
+       舱外部件（电表 / 光伏 / 变压器 / 负载）不在表里：舱体上本来就没有它，
+       高亮 null 是事实，不是遗漏。 */
+    const ASM_TO_CAB = {
+      cluster: 'racks', conv: 'pcs', bms: 'control', sw: 'buscab',
+      fire: 'panel', fire_sup: 'bottle', fire_det: 'det',
+      hvac: 'hvac', fire_alarm: 'door',
+    };
+    /* 无对应点表部件的 3D 部件（如舱体）也要跨 5 s 重渲染记住，
+       否则详情面板会自己跳回上一个 ASSEMBLY 部件，看起来像点击没生效。 */
+    let lastCabInfo = PREFS.cabInfo || null;   // PREFS 在模块级，跨 5 s 重渲染保留
+    function showCabDetail(info) {
+      lastCabInfo = info; PREFS.cabInfo = info; active = null; PREFS.asmPart = null;
+      if (o3d) o3d.setSelected(null);
+      clear(bodyHost);
+      drawPick();
+      bodyHost.appendChild(card(info.name, info.en || '', h('div', { class: 'grid' }, [
+        card('当前值', null, h('div', { class: 'kpi-v muted', text: '未接入' })),
+        h('div', { class: 'muted', text: '关联测点（现场口径）：' + (info.pts || []).join(' · ') }),
+        h('div', { class: 'muted', text: '舱内运行值需现场采集接入后才有实时读数。' }),
+        h('div', { class: 'muted', text: info.note || '' }),
+      ])));
+    }
+    /* 部件清单：3D 舱体只能拾取舱内那 10 个部件，而部件详情归集了全部 19 个。
+       只留 3D 一个入口，舱外的关口电表 / 光伏 / 变压器和簇内电芯在页面上无处可看
+       （其中电表 / 光伏 / 电芯都有实测值）—— 入口覆盖不到内容，是这页最典型的
+       "明明有数却点不出来"。清单与 3D 共用同一个 active，两处选中态不分叉。 */
+    function drawPick() {
+      clear(pickHost);
+      ASSEMBLY.forEach(area => {
+        pickHost.appendChild(h('div', { class: 'asm-pick-grp' }, [
+          h('span', { class: 'asm-pick-lb', text: area.name }),
+          h('span', { class: 'asm-pick-items' }, area.parts.map(p => {
+            const st = PART_STATE[partLive(p, devMap).kind];
+            return h('button', {
+              class: 'asm-chip' + (active === p.id ? ' on' : ''),
+              title: `${p.name} · ${st.text}`,
+              onclick: () => selectPart(p.id),
+            }, [
+              h('i', { class: 'asm-dot ' + st.dot }),
+              h('span', { text: p.name }),
+            ]);
+          })),
+        ]));
+      });
+    }
+
+    function selectPart(id) {
+      active = id; PREFS.asmPart = id;
+      lastCabInfo = null; PREFS.cabInfo = null;
+      if (o3d) o3d.setSelected(ASM_TO_CAB[id] || null);   // 舱外部件给 null：不高亮
+      drawDetail();
+    }
 
     function drawSvg() {
-      const areas = ASSEMBLY.map(a => ({
-        id: a.id, name: a.name,
-        parts: a.parts.map(p => {
-          const st = partLive(p, devMap);
-          return { id: p.id, name: p.name, n: p.n, state: st.kind,
-                   hasLive: st.kind === 'live' && st.value != null,
-                   value: st.value, unit: p.unit };
-        }),
-      }));
       clear(svgHost);
-      svgHost.appendChild(h('div', { class: 'flow-wrap', html: assemblyView({ areas, active }) }));
-      svgHost.querySelectorAll('.asm-part').forEach(g => {
-        g.addEventListener('click', () => {
-          active = g.getAttribute('data-pid');
-          PREFS.asmPart = active;
-          draw();
-        });
+      const host = h('div', { style: 'height:460px;min-height:460px' });
+      svgHost.appendChild(host);
+      if (typeof Orbit3D === 'undefined') {
+        host.appendChild(h('div', { class: 'empty',
+          text: '三维视图引擎未加载 · 请检查部署目录是否完整' }));
+        return;
+      }
+      /* ★ data 传 ov，不再传 null：传 null 时引擎 HUD 恒显示
+         「数据未接入 · SOC 未接入 · 运行状态 —」，而右侧详情读得到真值 —— 同页两个结论。
+         rt 没有 items（采集未启）时才回落到 null：那种情况下说"数据已接入"是假话。 */
+      o3d = Orbit3D.acquire('cabinet-structure', host, {
+        scene: 'cabinet',
+        data: (rt.items || []).length ? ov : null,
+        onPick: (id, info) => {
+          if (id === null) return;          // 初始化 / 点空白：不动详情面板
+          const mapped = CAB_TO_ASM[id];
+          if (mapped && findAsmPart(mapped)) {
+            lastCabInfo = null; PREFS.cabInfo = null;
+            active = mapped; PREFS.asmPart = active; drawDetail();
+          } else if (info) {
+            showCabDetail(info);
+          }
+        }
       });
     }
 
     function drawDetail() {
-      clear(detailHost);
+      clear(bodyHost);
+      drawPick();                    // 选中态可能变了，清单高亮跟着重画
       if (!active) {
-        detailHost.appendChild(h('div', { class: 'empty', text: '点左侧任一部件，看它的全部测点' }));
+        bodyHost.appendChild(h('div', { class: 'empty',
+          text: '点 3D 舱体上的部件，或点上方清单里的任一项' }));
         return;
       }
       const f = findAsmPart(active);
       if (!f) { active = null; PREFS.asmPart = null; drawDetail(); return; }
       const st = partLive(f.part, devMap);
+      const sv = PART_STATE[st.kind];
       const stBadge = st.kind === 'live'
         ? badge(`${fmt.num(st.value, 1)} ${f.part.unit || ''}`.trim(), 'b-ok')
-        : st.kind === 'alarm' ? badge('取不到值', 'b-bad')
-        : badge('无实时源', 'b-mute');
+        : badge(sv.text, sv.cls);
+      /* 三种"没值"的处置不同，提示必须分开写：说成一句"未接入"，
+         现场会去查一张根本还没接进来的点表。 */
+      const hint = st.kind === 'cfg'
+        ? '测点已在点表里登记，实时值需接入现场采集后才有'
+        : st.kind === 'absent'
+          ? `台账里有 ${f.part.dev}，采集侧还没有这台设备的行 —— 接进采集后才有读数`
+          : st.kind === 'alarm'
+            ? `${f.part.dev} 在采，但这一拍没取到值 —— 先看设备通信与品质位`
+            : '每行是中文测点名；灰色小字为现场点表里的设备点名，用于对账';
 
-      detailHost.appendChild(h('div', { class: 'grid g3' }, [
+      bodyHost.appendChild(h('div', { class: 'grid g3' }, [
         card('当前值', null, h('div', { class: 'kpi-v' }, [stBadge])),
         card('测点数', null, h('div', { class: 'kpi-v', text: `${f.part.n} 个` })),
         card('实时源', null, h('div', { class: 'kpi-v muted mono', text: f.part.dev || '—' })),
       ]));
-      detailHost.appendChild(card(
+      bodyHost.appendChild(card(
         `${f.area.name} · ${f.part.name}`,
-        st.kind === 'cfg'
-          ? '测点已在点表里定义，实时值需经 13/ Modbus 接入后才有'
-          : `设备侧点名见下表（第 1 层，17/ 全点表）`,
-        table([
-          { title: '测点（现场口径）', key: 'n' },
-          { title: '设备点名', key: 'd', mono: true },
-          { title: '单位', key: 'u', mono: true },
-        ], f.part.points)));
+        hint,
+        h('div', null, [
+          h('div', { class: 'muted', style: 'font-size:11.5px;margin-bottom:6px',
+            text: '点名前缀：MEAS 遥测量 · STA 遥信状态 · CMD 遥调控制 · DP 设备点' }),
+          table([
+            { title: '测点', render: p => h('div', null, [
+                h('div', { text: p.n }),
+                h('div', { class: 'mono muted', style: 'font-size:11px;margin-top:2px', text: p.d }),
+              ]) },
+            { title: '单位', key: 'u', mono: true },
+          ], f.part.points),
+        ])));
     }
 
-    function draw() { drawSvg(); drawDetail(); }
+    function draw() {
+      drawSvg();
+      if (lastCabInfo) showCabDetail(lastCabInfo);
+      else drawDetail();
+    }
     draw();
 
     return h('div', { class: 'grid' }, [
-      card('柜体装配视图', '3D 等轴测 · 部件造型随功能', svgHost),
+      card('储能舱剖析', '集装箱式储能舱 · 左键旋转 / 滚轮缩放 / 拖动分解', svgHost),
       h('div', { class: 'grid' }, [
-        card('部件详情', '测点定义来自 部件测点映射表.csv', detailHost),
-        card('图例', '三种颜色是有语义的，不是配色', h('div', { class: 'grid g3' }, [
-          h('div', { class: 'lgd' }, [h('i', { class: 'sw sw-live' }), h('span', { text: '有实时数据源' })]),
-          h('div', { class: 'lgd' }, [h('i', { class: 'sw sw-cfg' }), h('span', { text: '无实时源（需 13/ 接入）' })]),
-          h('div', { class: 'lgd' }, [h('i', { class: 'sw sw-bad' }), h('span', { text: '取不到值 / 告警' })]),
-        ])),
+        card('部件详情',
+          '点清单或 3D 舱体；绿点 有实测 · 蓝 未接入采集 · 红 取不到值 · 灰 无实时源',
+          detailHost),
+        card('实物依据', '现场设备图（本地静态资源）',
+          h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' },
+            ['ess-01.jpg', 'ess-02.jpg', 'ess-03.jpg'].map((f, i) =>
+              h('img', { src: 'assets/refs/' + f,
+                alt: ['舱体剖视', '系统分解', '消防透视'][i],
+                style: 'width:31%;border-radius:6px;border:1px solid #2b3f5e' })))),
       ]),
     ]);
   }
@@ -1647,13 +2175,48 @@ const Pages = (() => {
                                  placeholder: '新设备号', style: 'width:130px' });
       const newType = h('select', { class: 'pm-in' }, ['PCS', 'BMS', 'METER', 'PV',
         'TRANSFORMER', 'LOAD', 'GATEWAY'].map(x => h('option', { value: x, text: x })));
+
+      /* 型号模板（v1.10）：选中它 = 建台时点表**一次性带出**，不用再手填 32 行。
+         为什么不把模板做成"必选"：现场有大量老设备是用内置表 + 现场调地址的，
+         强制选型号会让它们建不了台。默认「不选」= 改造前的老行为。
+         ★ v1.11 角色分档：这里**只列 station 完整表**。meter/pcs/bms/inverter
+           是稀疏档模板（只有 2~10 行），C++ 采集侧硬锁 32 行，选了必失败——
+           把它们放进来等于给用户一个"选了才报错"的陷阱，不如根本不出现。
+           稀疏档要先在模板库里按角色拼装成完整 32 行站级表，再用于建台。 */
+      const tplPick = h('select', { class: 'pm-in' },
+        [h('option', { value: '', text: '（不选型号，沿用内置表）' })]);
+      try {
+        const tr = await API.meterTemplates();
+        const buildable = (tr.templates || []).filter(
+          t => (t.role || 'station') === 'station');
+        buildable.forEach(t => tplPick.appendChild(h('option', {
+          value: t.template_id,
+          text: `${t.vendor} ${t.model}（${t.point_rows || 0} 点）`,
+        })));
+        if (!buildable.length) {
+          tplPick.appendChild(h('option', {
+            value: '',
+            text: (tr.templates || []).length
+              ? '（只有角色稀疏档，需先拼装成完整表）'
+              : '（模板库还是空的）',
+            disabled: true }));
+        }
+      } catch (e) {
+        // 模板库读不到**不该挡住建台**：如实标出来，而不是让新增按钮消失
+        tplPick.appendChild(h('option', { value: '',
+          text: '（型号模板库读取失败，仍可建台后手填点表）', disabled: true }));
+      }
+
       const addBtn = h('button', { class: 'btn-sm primary', text: '新增设备',
                                    disabled: !canWrite });
       addBtn.addEventListener('click', async () => {
         try {
-          const r = await API.createDevice({ device_id: newId.value.trim(),
-                                            device_type: newType.value });
-          toast(`设备 ${r.device.device_id} 已创建`, 'ok');
+          const body = { device_id: newId.value.trim(),
+                         device_type: newType.value };
+          if (tplPick.value) body.template_id = tplPick.value;
+          const r = await API.createDevice(body);
+          toast(`设备 ${r.device.device_id} 已创建`
+                + (r.template ? `，已带出 ${r.template.points} 点点表` : ''), 'ok');
           devices.push(r.device);
           st.id = r.device.device_id;
           await load();
@@ -1661,7 +2224,7 @@ const Pages = (() => {
       });
       // 返回节点数组而不是一整条 bar：空库时包进自己的 bar，正常时并进 head 那一条
       const newCtl = () => [h('span', { class: 'muted', text: '新增' }),
-                            newId, newType, addBtn];
+                            newId, newType, tplPick, addBtn];
 
       if (!st.id) {
         root.appendChild(card('还没有设备', '先新增一台，再配它的接入参数与点表',
@@ -1779,21 +2342,15 @@ const Pages = (() => {
         ]),
         h('p', { class: 'pm-note', html:
           '从站号取值范围 <span class="mono">1..247</span>（0 是广播地址，不能作为正常从站）。'
-          + '填了设备地址即视为启用 —— 这是现场直觉，不必再去勾选。' }),
+          + '填了设备地址即视为启用。' }),
         h('p', { class: 'pm-note', html:
-          '<strong>对端形态</strong>：真实源 = 现场设备（用它填的 IP/端口）；'
-          + '模拟源 = 设备模拟器（用它自己的地址，默认 '
+          '<strong>对端形态</strong>：真实源 = 现场设备（IP/端口）；'
+          + '模拟源 = 设备模拟器（默认 '
           + '<span class="mono">127.0.0.1:1502</span>）。'
-          + '两种走的是<strong>同一套 Modbus 主站代码</strong>，差别只在连谁 —— '
-          + '所以调试期常见的「PCS 接模拟器、电表接真机」不需要两套实现。'
           + '切到模拟源<strong>不会</strong>清空真实地址，切回来不用重填。' }),
         h('p', { class: 'pm-note', html:
-          '保存后接入参数会与点表一起原子落盘到 '
-          + '<span class="mono">config/point-map/active.conn</span>，'
-          + '现场进程启动时直接读它 —— '
-          + '<span class="mono">main_field.exe --device modbus</span> 与 '
-          + '<span class="mono">modbus_probe.exe</span> 都**不必再手敲 IP**。'
-          + '把地址清空会同时删掉该文件，避免端侧拿到一个已作废的地址。' }),
+          '保存后接入参数与点表一起落盘，端侧进程启动时读取。'
+          + '清空地址会同时删除该文件，避免端侧拿到作废地址。' }),
       ]));
 
       /* --- 点表工具栏 --- */
@@ -1950,6 +2507,37 @@ const Pages = (() => {
     stale:    { t: '已停写', k: 'b-warn' },
     failed:   { t: '异常',   k: 'b-bad' },
   };
+
+  /* 设备运行状态的显示名 —— 台账里的 status 是 'online'/'offline'，
+     实时快照里的 status 是 NORMAL/WARNING/… 两套码混用，所以下面查找时
+     大小写各试一次。★ 查不到就**原样显示**：看到一个没翻的英文码，说明
+     后端加了新状态；把它硬翻成「正常」才是错的。
+     与 DS_STATE / LEVEL_TEXT 同一套「code → 人话」口径。 */
+  const DEV_STATE = {
+    online: { t: '在线', k: 'b-ok' }, offline: { t: '离线', k: 'b-mute' },
+    NORMAL: { t: '正常', k: 'b-ok' }, READY: { t: '就绪', k: 'b-info' },
+    INIT: { t: '初始化', k: 'b-mute' }, SELF_CHECK: { t: '自检中', k: 'b-info' },
+    WARNING: { t: '预警', k: 'b-warn' }, DERATED: { t: '降额', k: 'b-warn' },
+    FAULT: { t: '故障', k: 'b-bad' }, EMERGENCY: { t: '紧急', k: 'b-bad' },
+    HOLD_LAST: { t: '保持上一拍', k: 'b-mute' },
+  };
+  function devStateBadge(code) {
+    const v = String(code == null ? '' : code);
+    const hit = DEV_STATE[v] || DEV_STATE[v.toUpperCase()] || null;
+    return hit ? badge(hit.t, hit.k) : badge(v || '—', 'b-mute');
+  }
+
+  /* 配置路径的显示口径：只留项目根以下那一段（config/… 或 data/…）。
+     ★ 后端给的是绝对路径 —— 它要用来对账，字段不动；但
+       C:/Users/<用户名>/Desktop/BMS/… 这种本机目录不该出现在界面上：
+       它既泄露了部署位置，对操作者也没有信息量（他关心的是"哪个配置"，
+       不是"这台机器把项目放在哪个盘"）。 */
+  function relPath(p) {
+    const s = String(p == null ? '' : p);
+    const m = /(?:^|[\\/])((?:config|data)[\\/].*)$/.exec(s);
+    // 分隔符统一成正斜杠：Windows 后端给的是反斜杠，印出来一个页面两种写法
+    return (m ? m[1] : s).replace(/\\/g, '/');
+  }
 
   function endOf(ds, id) {
     const arr = (ds && ds.ends) || [];
@@ -2242,7 +2830,7 @@ const Pages = (() => {
       ]));
       host.appendChild(h('p', { class: 'pm-note', html:
         '端侧读取点 <span class="mono">'
-        + String(up.file || 'config/point-map/active.upstream')
+        + relPath(up.file || 'config/point-map/active.upstream')
             .replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]))
         + '</span>，由 <span class="mono">' + (up.reader || 'P3/build/iec104_gateway.exe')
         + '</span> 在<strong>启动时</strong>读取。平台保存后不会热更新已跑着的网关 —— '
@@ -3000,7 +3588,7 @@ const Pages = (() => {
       draw();
       clear(msgHost);
       msgHost.appendChild(h('p', { class: 'pm-note', style: 'margin:0 0 6px', html:
-        '保存后原子写到 <span class="mono">' + String(pm.active_path || 'config/point-map/active.pointmap.csv')
+        '保存后原子写到 <span class="mono">' + relPath(pm.active_path || 'config/point-map/active.pointmap.csv')
           .replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch])) +
         '</span>，P3 网关<strong>启动时</strong>读它（先 <span class="mono">--point-map</span>，'
         + '再约定路径，都没有才用内置默认表）。' }));
@@ -3090,11 +3678,10 @@ const Pages = (() => {
     return card('一 · 调度主站接入', 'EMS 作从站 · IEC 104 · 等调度连进来',
       h('div', null, [
         h('p', { class: 'pm-note', html:
-          '接入这件事分九步走完：<strong>管辖权 → 报送资料 → 号段下发 → '
+          '接入分九步：<strong>管辖权 → 报送资料 → 号段下发 → '
           + '通信通道 → 安全防护 → 站内配置 → 三级联调 → 遥控遥调传动 → '
-          + '报告与投运</strong>。九步里只有「站内配置」会改本机的配置'
-          + '（监听口 / CA / 转发表），其余八步是台账 —— 通道、证书、联调、'
-          + '传动都发生在软件外面，软件替不了。' }),
+          + '报告与投运</strong>。只有「站内配置」改本机配置'
+          + '（监听口 / CA / 转发表）。' }),
         h('div', { class: 'pm-bar', style: 'margin-top:12px' }, [
           btnOpen, btnReset,
           h('div', { class: 'pm-grow' }),
@@ -3253,7 +3840,15 @@ const Pages = (() => {
       { title: '额定容量', num: true,
         render: r => { const v = devOf(r).capacity_kwh;
                        return (v === null || v === undefined) ? '—' : fmt.num(v, 1) + ' kWh'; } },
-      { title: '状态', render: r => stateBadge((devOf(r).status || '').toUpperCase()) },
+      /* 状态按**实时行**判，不看台账常量 —— 台账里的 status 是入库时写死的
+         'online'，拿它当健康度就会出现「卡片写无实时源、清册写在线」，
+         同一页两个结论。有行但没有状态位（BMS 只上送 soc/温度）算在线：
+         数据在就是在线，缺状态位不等于离线。 */
+      { title: '状态', render: r => {
+          const x = rt[r.device_id];
+          if (!x) return badge('无实时源', 'b-mute');
+          return x.status ? devStateBadge(x.status) : badge('在线', 'b-ok');
+        } },
       { title: '当前功率', num: true,
         render: r => { const x = rt[r.device_id];
                        return (x && x.power_kw !== null && x.power_kw !== undefined)
@@ -3293,6 +3888,9 @@ const Pages = (() => {
                           : badge('未配置 · 回落内置默认表', 'b-warn'))) },
       { title: '动作', render: r => editBtn(r.device_id) },
     ]), pmRows, { empty: '还没有设备 —— 在「逐台编辑」弹层里新增一台' });
+    /* 11 列挤在一个容器里：状态列改成中文（「无实时源」比 online 宽一倍）之后
+       整张表开始折行，行高变得参差不齐，比挤更难读。这张表改成不折行 + 横向滚。 */
+    pmTable.classList.add('tbl-wide');
 
     return card('二 · 站内设备接入', 'EMS 作主站 · Modbus TCP · 主动连设备',
       h('div', null, [
@@ -3324,15 +3922,15 @@ const Pages = (() => {
           `每台一份 · 共 ${accItems.length} 份 · IP / 端口 / 从站号 / 节奏`),
         paramTable,
         h('p', { class: 'pm-note', html:
-          '「目标」是端侧<strong>实际会去连</strong>的地址：真实源用设备地址、'
-          + '模拟源用替身地址 —— 不是把两栏都列一遍。'
-          + `共 ${accItems.length} 台，改哪一台点哪一行的「编辑」（打开弹层）。` }),
+          '「目标」是端侧<strong>实际会连</strong>的地址：真实源用设备地址、'
+          + '模拟源用替身地址。'
+          + `共 ${accItems.length} 台，改哪一台点哪一行的「编辑」。` }),
         acc ? null : h('p', { class: 'pm-note', text:
           '接入明细接口不可用（/api/access）—— 每台的目标与点数看不到。' }),
         // 整片切：按设备逐台记形态，切完仍可单台改。
         h('div', { class: 'pm-bar', style: 'margin-top:12px' }, [
           h('span', { class: 'muted', style: 'font-size:12px',
-                      text: '整片切（按设备逐台记，切完仍可单台改）' }),
+                      text: '整片切（切完仍可单台改）' }),
           mkApply('real'), mkApply('sim'),
           h('div', { class: 'pm-grow' }),
         ]),
@@ -3359,12 +3957,11 @@ const Pages = (() => {
                    : null),
         ]),
         h('p', { class: 'pm-note', html:
-          '形态<strong>按设备逐台记</strong>（在下面 ②点表 里点「编辑」逐台改）：'
-          + '调试期"PCS 接真机、电表先接模拟器"是常态，整站一个开关表达不了。'
-          + '上面两个按钮只是整片切，切完仍可单台调整。' }),
+          '形态<strong>按设备逐台记</strong>（在下面 ②点表 点「编辑」改）；'
+          + '上面的按钮只是整片切。' }),
         h('p', { class: 'pm-note', html:
           '端侧读取点 <span class="mono">'
-          + String(dn.file || 'config/point-map/active.conn').replace(/[&<>]/g,
+          + relPath(dn.file || 'config/point-map/active.conn').replace(/[&<>]/g,
               ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]))
           + '</span>，由 <span class="mono">' + (dn.reader || '07/build/main_field.exe')
           + '</span> 在<strong>启动时</strong>读取。' }),
@@ -3385,18 +3982,14 @@ const Pages = (() => {
             '库里还没有设备 —— 这一页没有行可点，新增入口在弹层里' }),
         ]),
         h('p', { class: 'pm-note', html:
-          '前八列是<strong>清册</strong>（这台什么型号、额定多少、现在多少功率），'
-          + '后面才是<strong>点表</strong>（读哪些寄存器）。合在一行，'
-          + '是因为判断"这台的点表该不该改"要先看"这台是什么、有没有在采" —— '
-          + '拆成两张表，人就只能靠设备号自己在脑子里对。' }),
+          '前八列是<strong>清册</strong>（型号、额定值、当前功率），'
+          + '后面是<strong>点表</strong>（读哪些寄存器）。' }),
         h('p', { class: 'pm-note', html:
-          '「接入形态」是<strong>每台设备</strong>自己的接入源，与上面两部分的'
-          + '当前形态可能不一致 —— 不一致时以每台自己的为准（采集器按设备逐台连）。' }),
+          '「接入形态」是<strong>每台设备</strong>自己的接入源，与上面的整片切'
+          + '可能不一致；以每台自己的为准。' }),
         h('p', { class: 'pm-note', html:
           '表本身的列（表 / 地址 / 编码 / <strong>字序</strong> / 缩放 / 可写）'
-          + '不在这一页铺开：9 列 × 32 行会把整页撑成一条缝。'
-          + '点「编辑」打开<strong>跟页面一样大</strong>的「逐台编辑」弹层去改，'
-          + '改完关掉就回到这一行。行序即索引，不能删行或换序。' }),
+          + '点「编辑」在弹层里改。行序即索引，不能删行或换序。' }),
       ]), 'pm-card');
   }
 
@@ -3984,17 +4577,691 @@ const Pages = (() => {
     // 模拟输入源：**页尾一个面板管两端** —— 见 simSourcePanel 的注释。
     const simPanel = simSourcePanel(canWrite, redrawAll);
 
+    /* ===== 设备卡片网格（仿 iSolarCloud 设备列表）：每台一张卡 =====
+       状态徽标 + 关键指标 2×2。指标按设备类型挑真实有的字段：
+       - 实时值来自 /api/realtime 的 byId（没取到的写 —，不编数）
+       - 铭牌值来自 /api/devices（rated_power_kw / capacity_kwh）
+       点卡片 = 打开该台的逐台编辑（复用既有弹层，不加新交互路径）。 */
+    const DEV_TYPE_NAME = {
+      meter: '关口电表', pv: '光伏逆变器', load: '负载', pcs: 'PCS',
+      bms: 'BMS', transformer: '变压器', ems: '本地控制器',
+    };
+    /* 一台设备的「在线/告警」**唯一**判据 —— 卡片徽标与筛选胶囊都读它。
+       ★ 曾经这里读 rt.state，而 /api/realtime 返回的键叫 status，于是永远
+         落到台账常量 device.status='online'：六台全"正常"，连一行实时数据
+         都没有的 TR-01 也"正常"。判据分叉 = 同一屏两种"正常"。
+       有实时行但没状态位（BMS 只给 soc/温度，不给开关状态）算在线：
+       数据在就是在线，缺状态位不等于离线 —— 所以徽标文案取「在线」而非编一个状态。 */
+    function devState(dev) {
+      const rt = byId[dev.device_id];
+      const raw = (rt && rt.status) || '';
+      const hit = raw ? (DEV_STATE[raw] || DEV_STATE[raw.toUpperCase()] || null) : null;
+      const cat = /FAULT|EMERGENCY|WARNING|DERATED/.test(raw) ? 'alarm'
+        : /^offline$/i.test(raw) ? 'offline'
+        : rt ? 'ok' : 'offline';
+      const text = hit ? hit.t : rt ? '在线' : '无实时源';
+      const kind = hit ? hit.k : rt ? 'b-ok' : 'b-mute';
+      return { raw, cat, text, kind, hasRt: !!rt };
+    }
+    function devCardGrid(items, byId) {
+      const cards = (items || []).map(dev => {
+        const rt = byId[dev.device_id] || {};
+        const vs = devState(dev);
+        const type = (dev.device_type || '').toLowerCase();
+        // 每类设备挑它真实有的运行量；一个都取不到才回落铭牌（不拿 0 充数）
+        // ★ 键名照 /api/realtime 的返回体写：power_kw / soc / temperature_c / status
+        const metrics = [];
+        if (rt.power_kw !== undefined && rt.power_kw !== null) metrics.push(['有功功率', fmt.kw(rt.power_kw)]);
+        if (rt.soc !== undefined && rt.soc !== null) metrics.push(['SOC', fmt.soc(rt.soc)]);
+        if (rt.temperature_c !== undefined && rt.temperature_c !== null) metrics.push(['温度', fmt.num(rt.temperature_c) + ' °C']);
+        /* 「在线/离线」已经由徽标表达，指标格只留给真正的运行态（正常/预警/故障…），
+           否则同一张卡上会写两遍「在线」，看的人要猜这两处是不是两件事。 */
+        if (vs.raw && !/^(online|offline)$/i.test(vs.raw)) metrics.push(['工作状态', vs.text]);
+        if (!metrics.length) {
+          metrics.push(['额定功率', dev.rated_power_kw != null ? fmt.kw(dev.rated_power_kw) : '—']);
+          metrics.push(['容量', dev.capacity_kwh != null ? fmt.kwh(dev.capacity_kwh) : '—']);
+        }
+        const m2 = metrics.slice(0, 4);
+        while (m2.length < 2) m2.push(['', '—']);
+        return h('div', { class: 'devcard', title: '点击打开逐台编辑',
+          onclick: () => { if (dev.device_id) access.select(dev.device_id); else editorModal.open(); } }, [
+          h('div', { class: 'dc-head' }, [
+            h('span', { class: 'dc-name', text: dev.device_id || '未命名设备' }),
+            badge(vs.text, vs.kind),
+          ]),
+          h('div', { class: 'dc-type', text: DEV_TYPE_NAME[type] || dev.device_type || '—' }),
+          h('div', { class: 'dc-grid' }, m2.map(([k, v]) =>
+            h('div', { class: 'dc-m' }, [h('span', { class: 'k', text: k }), h('span', { class: 'v', text: v })]))),
+          h('div', { class: 'dc-foot', text:
+            `额定 ${dev.rated_power_kw != null ? fmt.kw(dev.rated_power_kw) : '—'} · 容量 ${dev.capacity_kwh != null ? fmt.kwh(dev.capacity_kwh) : '—'}` }),
+        ]);
+      });
+      return h('div', { class: 'devcards' }, cards);
+    }
+
     /* 逐台编辑不在这里 —— 它在弹层里（editorModal），点任一行的「编辑」打开。 */
+
+    /* ===== 状态过滤胶囊条（仿 image52）：全部/正常/告警/离线 + 计数 =====
+       判据唯一来源是 devState()：FAULT/EMERGENCY 与 WARNING/DERATED 都算告警，
+       没有实时行才算离线/未接入 —— 台账里的 status 不能拿来充实时健康度。 */
+    const allItems = d.items || [];
+    // 分类直接取 devState 的 cat —— 与卡片徽标同一判据，不许各写一套
+    const classify = (dev) => devState(dev).cat;
+    const counts = { all: allItems.length, ok: 0, alarm: 0, offline: 0 };
+    allItems.forEach(dev => { counts[classify(dev)]++; });
+    const FP_ICONS = {
+      all:     { ic: '▦', bg: 'var(--accent-soft)',  fg: 'var(--accent)' },
+      ok:      { ic: '✓', bg: 'rgba(22,163,74,.12)', fg: 'var(--ok)' },
+      alarm:   { ic: '!', bg: 'rgba(220,38,38,.10)', fg: 'var(--bad)' },
+      offline: { ic: '◌', bg: 'var(--chrome-3)',     fg: 'var(--text-3)' },
+    };
+    const FP_LABEL = { all: '全部', ok: '正常', alarm: '告警', offline: '离线/未接入' };
+    const gridHost = h('div');
+    let curFilter = 'all';
+    const pillsHost = h('div', { class: 'filter-pills' });
+    function drawPills() {
+      clear(pillsHost);
+      ['all', 'ok', 'alarm', 'offline'].forEach(k => {
+        const meta = FP_ICONS[k];
+        const pill = h('div', { class: `fpill${curFilter === k ? ' active' : ''}`,
+          onclick: () => { curFilter = k; drawPills(); drawGrid(); } }, [
+          h('span', { class: 'fp-ic', style: `background:${meta.bg};color:${meta.fg}`, text: meta.ic }),
+          h('span', { class: 'fp-t' }, [
+            h('div', { class: 'l', text: FP_LABEL[k] }),
+            h('div', { class: 'n', text: String(counts[k]) }),
+          ]),
+          h('span', { class: 'fp-arrow', text: '›' }),
+        ]);
+        pillsHost.appendChild(pill);
+      });
+    }
+    function drawGrid() {
+      const items = curFilter === 'all' ? allItems : allItems.filter(x => classify(x) === curFilter);
+      clear(gridHost);
+      gridHost.appendChild(items.length ? devCardGrid(items, byId)
+        : h('div', { class: 'empty', text: '该分类下暂无设备' }));
+    }
+    drawPills(); drawGrid();
+
+    /* 厂家型号模板库（v1.10）—— 需求②的"容器"。
+       模板是**跨设备**的：一款型号建 N 台，所以它不挂在某一台设备下面，
+       而是单独一张卡 + 一个列表弹层。删除模板**不影响**已建好的设备
+       （那些设备已经把点表抄进自己的 device_point_map 与 <设备号>.csv）。 */
+    let tpls = [];
+    let tplErr = '';
+    try { tpls = (await API.meterTemplates()).templates || []; }
+    catch (e) { tpls = null; tplErr = e.message; }
+
+    const tplModalBody = h('div');
+    const tplAsmBar = h('div', { class: 'pm-bar',
+      style: 'gap:8px;padding:10px 0;border-bottom:1px solid var(--chrome-3)' });
+    const tplAsmOut = h('div', { style: 'max-height:360px;overflow:auto' });
+    const tplModal = modal({ key: 'meter-tpl', title: '厂家型号模板库',
+      sub: '一款型号一份定义 · station 完整表可建台 · 稀疏档先拼装对账' });
+    tplModal.body.appendChild(tplModalBody);
+    tplModal.body.appendChild(tplAsmBar);
+    tplModal.body.appendChild(tplAsmOut);
+
+    /* ★ v1.11 角色分档：稀疏档（2~10 行）不能建台，C++ 硬锁 32 行。
+       但"不能建台"不等于"没用"——它们的价值是在这里按 idx 拼成站级视图，
+       让人看清哪些点已人工确认、哪些还没接。后端只读拼装 API 已就绪，
+       前端不接就等于用户只能手搓 curl，功能等于不存在。 */
+    const tplPicked = new Set();
+    const asmBtn = h('button', { class: 'btn-sm primary', text: '拼装选中（0）',
+      disabled: true, onclick: async () => {
+        const ids = [...tplPicked];
+        if (!ids.length) { toast('先勾选至少一份模板', 'bad'); return; }
+        asmBtn.disabled = true;
+        asmBtn.textContent = '拼装中…';
+        clear(tplAsmOut);
+        try {
+          const r = await API.assembleTemplates(ids);
+          tplAsmOut.appendChild(h('p', { class: 'muted',
+            style: 'margin:10px 0;font-size:12px;line-height:1.7', text:
+            `只读对账：已接入 ${r.provided}/32 · 未接入 ${r.missing} · 冲突 ${r.conflicts}。`
+            + '不建台、不改设备点表；未接入的点不补 0。' }));
+          (r.view.rows || []).forEach(row => {
+            tplAsmOut.appendChild(h('div', { class: 'pm-bar',
+              style: 'padding:4px 0;border-bottom:1px solid var(--chrome-3)' }, [
+              h('span', { class: 'muted', style: 'font-size:12px;width:26px',
+                          text: String(row.idx).padStart(2, '0') }),
+              h('span', { style: 'font-size:12.5px', text: row.name }),
+              h('span', { class: 'pm-grow' }),
+              row.provided
+                ? badge(`已接入 · ${row.table_kind || '—'} · ${row.address ?? '—'}`, 'b-ok')
+                : badge('未接入', 'b-warn'),
+              h('span', { class: 'muted', style: 'font-size:11px;width:130px',
+                          text: row.source_template || '' }),
+            ]));
+          });
+        } catch (e) {
+          // 同 idx 冲突由后端 409 显式报；这里不吞、不替人挑一个继续
+          toast(e.message, 'bad');
+        } finally {
+          asmBtn.disabled = false;
+          asmBtn.textContent = `拼装选中（${tplPicked.size}）`;
+        }
+      } });
+    tplAsmBar.appendChild(h('span', { class: 'muted', style: 'font-size:12px',
+      text: '勾选多份模板 → 按 idx 拼成 32 行站级对账（稀疏档专用）' }));
+    tplAsmBar.appendChild(h('span', { class: 'pm-grow' }));
+    tplAsmBar.appendChild(asmBtn);
+
+    function drawTplList() {
+      clear(tplModalBody);
+      if (!tpls || !tpls.length) {
+        tplModalBody.appendChild(h('div', { class: 'empty',
+          text: tplErr
+            ? `读取模板库失败：${tplErr}`
+            : '还没有模板。用「导入模板文件」导入现成的 .json，或用「从 PDF 生成模板」从手册提取。' }));
+        return;
+      }
+      tpls.forEach(t => {
+        const isStation = (t.role || 'station') === 'station';
+        tplModalBody.appendChild(h('div', { class: 'pm-bar',
+          style: 'border-bottom:1px solid var(--chrome-3);padding:8px 0' }, [
+          h('input', { type: 'checkbox', title: '勾选参与拼装对账',
+            onchange: e => {
+              if (e.target.checked) tplPicked.add(t.template_id);
+              else tplPicked.delete(t.template_id);
+              asmBtn.textContent = `拼装选中（${tplPicked.size}）`;
+              asmBtn.disabled = tplPicked.size === 0;
+            } }),
+          h('span', { text: `${t.vendor} ${t.model}` }),
+          badge(isStation ? '完整表 · 可建台' : '稀疏档 · 需拼装',
+                isStation ? 'b-ok' : 'b-warn'),
+          badge(`${t.point_rows || 0} 点`, (t.point_rows || 0) === 32 ? 'b-ok' : 'b-warn'),
+          h('span', { class: 'muted', text: t.meter_type || '—' }),
+          h('span', { class: 'pm-grow' }),
+          h('span', { class: 'muted', style: 'font-size:12px',
+                      text: t.source || '来源未记录' }),
+          canWrite ? h('button', { class: 'btn-sm', text: '删除',
+            onclick: async () => {
+              // 二次确认：删模板虽然不影响已建设备，但会丢掉"以后新台照它建"的能力
+              if (!window.confirm(
+                `删除模板「${t.vendor} ${t.model}」？\n\n`
+                + '已按它建好的设备**不受影响**（点表已各自落盘）。\n'
+                + '删除后新建设备不能再选这个型号。')) return;
+              try {
+                await API.deleteTemplate(t.template_id);
+                tplPicked.delete(t.template_id);
+                asmBtn.textContent = `拼装选中（${tplPicked.size}）`;
+                asmBtn.disabled = tplPicked.size === 0;
+                tpls = tpls.filter(x => x.template_id !== t.template_id);
+                drawTplList();
+                toast(`模板「${t.vendor} ${t.model}」已删除`, 'ok');
+              } catch (e) { toast(e.message, 'bad'); }
+            } }) : null,
+        ]));
+      });
+    }
+    drawTplList();
+    ctx.onDispose(() => tplModal.close());
+
+    /* ---------------- PDF → 点表向导（v1.12）----------------
+       用户全程在界面上点：选文件 → 抽取 → 质检 → 32 行映射 → 出模板 → 入库。
+       ★ 后端仍是真实工具链：14/ 起子进程调 tools/pdf2meter，PyMuPDF 不进 14/。
+       ★ 32 行不增删不换序；未勾选的点在稀疏档里直接不进模板，绝不补 0。 */
+    const WZ_STEPS = ['选择 PDF', '开始抽取', '质检', '映射骨架', '出模板', '入库'];
+    const wz = { step: 0, sid: '', file: null, vendor: '', model: '',
+      meterType: '', role: 'meter', pages: '', password: '',
+      regs: null, qc: null, rows: null, tpl: null };
+    const wzSteps = h('div', { class: 'pm-bar',
+      style: 'gap:6px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--chrome-3)' });
+    const wzBody = h('div', { style: 'max-height:56vh;overflow:auto;padding:10px 0' });
+    const wzFoot = h('div', { class: 'pm-bar',
+      style: 'gap:8px;padding:10px 0;border-top:1px solid var(--chrome-3)' });
+    const pdfModal = modal({ key: 'pdf2meter', title: '从 PDF 生成点表模板',
+      sub: '选文件 → 抽取 → 质检 → 人工确认 32 行 → 出模板 → 入库' });
+    pdfModal.body.appendChild(wzSteps);
+    pdfModal.body.appendChild(wzBody);
+    pdfModal.body.appendChild(wzFoot);
+    ctx.onDispose(() => pdfModal.close());
+
+    const wzNote = (text, kind) => h('p', {
+      class: 'muted',
+      style: 'margin:8px 0;line-height:1.7;' + (kind === 'bad' ? 'color:var(--bad,#e06c75)' : ''),
+      text: text });
+    const wzField = (label, attrs, width) => h('label', {
+      style: `display:inline-flex;flex-direction:column;gap:4px;margin-right:10px;width:${width || 210}px` }, [
+      h('span', { class: 'muted', style: 'font-size:12px', text: label }),
+      h('input', attrs),
+    ]);
+    function readB64(file) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => {
+          const s = String(fr.result || '');
+          resolve(s.slice(s.indexOf(',') + 1));
+        };
+        fr.onerror = () => reject(new Error('读取 PDF 失败'));
+        fr.readAsDataURL(file);
+      });
+    }
+    function wzReset() {
+      wz.step = 0; wz.sid = ''; wz.file = null; wz.regs = null;
+      wz.qc = null; wz.rows = null; wz.tpl = null; wz.candidates = null;
+    }
+    function wzStepsDraw() {
+      clear(wzSteps);
+      WZ_STEPS.forEach((name, i) => {
+        wzSteps.appendChild(h('span', {
+          class: 'badge ' + (i === wz.step ? 'b-ok' : (i < wz.step ? '' : 'b-warn')),
+          style: 'font-size:11px', text: `${i + 1}. ${name}` }));
+        if (i < WZ_STEPS.length - 1) {
+          wzSteps.appendChild(h('span', { class: 'muted', style: 'font-size:11px', text: '→' }));
+        }
+      });
+    }
+    function wzFootDraw(buttons) {
+      clear(wzFoot);
+      (buttons || []).forEach(b => wzFoot.appendChild(b));
+      if (wz.sid) {
+        wzFoot.appendChild(h('span', { class: 'pm-grow' }));
+        wzFoot.appendChild(h('button', { class: 'btn-sm', text: '丢弃会话',
+          onclick: async () => {
+            try { await API.p2mDiscard(wz.sid); } catch (e) { /* 已过期也要能重置 */ }
+            wzReset(); drawWiz();
+          } }));
+      }
+    }
+    function wzBtn(text, fn, primary) {
+      return h('button', { class: 'btn-sm' + (primary ? ' primary' : ''), text,
+        onclick: async (ev) => {
+          const b = ev.currentTarget;
+          b.disabled = true;
+          try { await fn(); } catch (e) { toast(e.message || String(e), 'bad'); }
+          finally { if (b.isConnected) b.disabled = false; }
+        } });
+    }
+    function drawWiz() {
+      wzStepsDraw();
+      clear(wzBody);
+      if (!canWrite) {
+        wzBody.appendChild(wzNote('当前账号只有查看权限。生成模板需要 operator 及以上。', 'bad'));
+        wzFootDraw([]);
+        return;
+      }
+      if (wz.step === 0) {
+        const fileChip = h('span', { class: 'muted', style: 'font-size:12px', text: '未选择文件' });
+        wzBody.appendChild(h('div', { class: 'pm-bar', style: 'gap:8px;flex-wrap:wrap' }, [
+          h('input', { type: 'file', accept: '.pdf,application/pdf',
+            onchange: e => {
+              wz.file = e.target.files && e.target.files[0] || null;
+              fileChip.textContent = wz.file
+                ? `${wz.file.name} · ${(wz.file.size / 1024).toFixed(0)} KB` : '未选择文件';
+            } }), fileChip,
+        ]));
+        wzBody.appendChild(wzNote('只处理有文本层的 PDF；纯扫描件会如实报「本页无文本层」，不做 OCR。单文件上限 25 MB。'));
+        const roleSel = h('select', { onchange: e => { wz.role = e.target.value; } }, [
+          h('option', { value: 'meter', text: '电表（稀疏档）' }),
+          h('option', { value: 'pcs', text: 'PCS（稀疏档）' }),
+          h('option', { value: 'bms', text: 'BMS（稀疏档）' }),
+          h('option', { value: 'inverter', text: '逆变器（稀疏档）' }),
+          h('option', { value: 'station', text: '站级主控（完整 32 行）' }),
+        ]);
+        roleSel.value = wz.role;
+        wzBody.appendChild(h('div', { style: 'display:flex;flex-wrap:wrap;margin-top:10px' }, [
+          wzField('厂家（必填）', { value: wz.vendor, onchange: e => { wz.vendor = e.target.value; },
+            placeholder: '如：安科瑞' }),
+          wzField('型号（必填）', { value: wz.model, onchange: e => { wz.model = e.target.value; },
+            placeholder: '如：DTSD1352' }),
+          wzField('表类型', { value: wz.meterType, onchange: e => { wz.meterType = e.target.value; },
+            placeholder: '如：三相多功能表' }),
+        ]));
+        wzBody.appendChild(h('div', { style: 'display:flex;flex-wrap:wrap' }, [
+          h('label', { style: 'display:inline-flex;flex-direction:column;gap:4px;margin-right:10px;width:210px' }, [
+            h('span', { class: 'muted', style: 'font-size:12px', text: '设备角色' }), roleSel ]),
+          wzField('页码范围（可空）', { value: wz.pages, onchange: e => { wz.pages = e.target.value; },
+            placeholder: '如 14-28' }, 210),
+        ]));
+        wzFootDraw([wzBtn('上传 PDF', async () => {
+          if (!wz.file) { toast('先选择 PDF 文件', 'bad'); return; }
+          if (!wz.vendor.trim() || !wz.model.trim()) {
+            toast('厂家和型号必填：模板号由这两项生成', 'bad'); return;
+          }
+          if (wz.file.size > 25 * 1024 * 1024) { toast('PDF 超过 25 MB', 'bad'); return; }
+          const up = await API.p2mUpload({
+            filename: wz.file.name, pdf_b64: await readB64(wz.file),
+            pages: wz.pages, password: wz.password });
+          wz.sid = up.session_id;
+          wz.step = 1;
+          drawWiz();
+        }, true)]);
+        return;
+      }
+      if (wz.step === 1) {
+        wzBody.appendChild(wzNote(`会话 ${wz.sid} · 文件 ${wz.file ? wz.file.name : '—'}`));
+        wzBody.appendChild(wzNote('抽取会把厂家口径的寄存器清单读出来（名称 / 地址 / 类型 / 倍率 / 占用寄存器）。'));
+        wzFootDraw([
+          wzBtn('返回', () => { wz.step = 0; drawWiz(); }),
+          wzBtn('开始抽取', async () => {
+            wz.regs = await API.p2mExtract(wz.sid);
+            wz.step = 2; drawWiz();
+          }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 2) {
+        const r = wz.regs || {};
+        wzBody.appendChild(h('div', { class: 'pm-bar', style: 'gap:8px;flex-wrap:wrap' }, [
+          badge(`抽出 ${r.rows || 0} 行`, 'b-ok'),
+          badge(`扫描 ${r.pages_scanned || 0} 页`, ''),
+          badge(`无文本层 ${r.pages_no_text || 0} 页`, r.pages_no_text ? 'b-warn' : ''),
+          badge(`识别不出编码 ${r.unsupported_encoding || 0} 行`,
+            (r.unsupported_encoding || 0) ? 'b-warn' : ''),
+        ]));
+        wzBody.appendChild(wzNote(`识别型号：${r.model || '—'} · 跳过 ${(r.skipped || []).length} 页（原因见下）`));
+        (r.skipped || []).slice(0, 8).forEach(s => {
+          wzBody.appendChild(wzNote(`第 ${s.page} 页：${s.why}`));
+        });
+        const tb = h('table', { style: 'width:100%;border-collapse:collapse;font-size:12px' });
+        tb.appendChild(h('thead', null, h('tr', null, [
+          h('th', { text: '页' }), h('th', { text: '点名（厂家口径）' }),
+          h('th', { text: '地址' }), h('th', { text: '类型' }),
+          h('th', { text: '倍率' }), h('th', { text: '备注' }),
+        ])));
+        const body = h('tbody');
+        (r.registers || []).slice(0, 40).forEach(x => {
+          body.appendChild(h('tr', null, [
+            h('td', { text: String(x.page ?? '—') }),
+            h('td', { text: x.name || '—' }),
+            h('td', { text: x.address === null || x.address === undefined ? '—' : String(x.address) }),
+            h('td', { text: x.dtype_raw || x.encoding || '—' }),
+            h('td', { text: x.scale_raw || '—' }),
+            h('td', { text: x.note || '—' }),
+          ]));
+        });
+        tb.appendChild(body);
+        wzBody.appendChild(tb);
+        if ((r.registers || []).length > 40) {
+          wzBody.appendChild(wzNote(`仅显示前 40 行，完整 ${r.rows} 行在服务端会话里，映射步骤可继续用。`));
+        }
+        wzFootDraw([
+          wzBtn('重新抽取', async () => {
+            wz.regs = await API.p2mExtract(wz.sid); drawWiz();
+          }),
+          wzBtn('下一步：质检', () => { wz.step = 3; drawWiz(); }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 3) {
+        wzBody.appendChild(wzNote('质检只做机械核对：点名混入页眉、地址重复、编码系统接不了。它不会替您改数。'));
+        wzFootDraw([
+          wzBtn('返回', () => { wz.step = 2; drawWiz(); }),
+          wzBtn('运行质检', async () => {
+            wz.qc = await API.p2mQc(wz.sid);
+            wz.step = 4; drawWiz();
+          }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 4 && wz.qc && !wz.rows) {
+        const q = wz.qc;
+        wzBody.appendChild(h('div', { class: 'pm-bar', style: 'gap:8px' }, [
+          badge(`PASS ${q.pass}`, 'b-ok'),
+          badge(`SUSPECT ${q.suspect}`, q.suspect ? 'b-warn' : ''),
+          badge(q.needs_review ? '需人工复核' : '无机械疑点',
+            q.needs_review ? 'b-warn' : 'b-ok'),
+        ]));
+        wzBody.appendChild(h('pre', {
+          style: 'white-space:pre-wrap;max-height:260px;overflow:auto;font-size:12px;line-height:1.6',
+          text: q.report || '—' }));
+        wzFootDraw([
+          wzBtn('返回', () => { wz.step = 3; drawWiz(); }),
+          wzBtn('下一步：映射骨架', async () => {
+            const sk = await API.p2mSkeleton(wz.sid);
+            wz.rows = sk.rows;
+            wz.candidates = sk.candidates;
+            drawWiz();
+          }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 4) {
+        const nHit = Number(wz.candidates || 0);
+        wzBody.appendChild(h('div', { class: 'pm-bar', style: 'gap:8px' }, [
+          badge(`按名字匹配 ${nHit} / 32 行`, nHit ? 'b-ok' : 'b-warn'),
+          h('span', { class: 'muted', style: 'font-size:12px',
+            text: nHit ? '其余行 addr 需手工填；候选只作提示，不自动确认'
+                       : '厂家点名与系统点名对不上，32 行 addr 全空是正常的 —— 请对照手册逐行手填，工具不猜点名' }),
+        ]));
+        wzBody.appendChild(wzNote(
+          '固定 32 行，行序即索引，不能增删换序。填 addr / 表 / 编码 / 字序 / 倍率，'
+          + '逐行核对后勾 checked。cand_* 是工具猜的候选，只作提示。'
+          + '稀疏档只勾选手册里真有的点，未勾选的不进模板、不补 0。'));
+        const tb = h('table', { style: 'width:100%;border-collapse:collapse;font-size:11.5px' });
+        tb.appendChild(h('thead', null, h('tr', null, ['#', '系统点名', 'addr', '表', '编码', '字序', '倍率', '确认'].map(
+          t => h('th', { text: t })))));
+        const body = h('tbody');
+        wz.rowEls = [];
+        (wz.rows || []).forEach((row, i) => {
+          const addr = h('input', { value: row.addr || '', style: 'width:58px',
+            title: row.cand_addr ? `候选 ${row.cand_addr}（${row.cand_name || '按名字猜的'}）` : '手册地址' });
+          const table = h('select', { style: 'width:62px' }, ['IR', 'HR', 'DI', 'CO'].map(
+            v => h('option', { value: v, text: v })));
+          table.value = row.table || 'IR';
+          const enc = h('select', { style: 'width:66px' }, ['f32', 'u16', 'i16', 'bit'].map(
+            v => h('option', { value: v, text: v })));
+          enc.value = row.encoding || 'f32';
+          const word = h('select', { style: 'width:58px' }, [
+            h('option', { value: 'high', text: 'high' }), h('option', { value: 'low', text: 'low' })]);
+          word.value = row.word_order || 'high';
+          const scale = h('input', { value: row.scale || '0', style: 'width:52px' });
+          const checked = h('input', { type: 'checkbox' });
+          checked.checked = String(row.checked || '').toLowerCase() === 'yes';
+          wz.rowEls.push({ addr, table, enc, word, scale, checked });
+          body.appendChild(h('tr', null, [
+            h('td', { text: String(row.idx ?? i) }),
+            h('td', { text: row.name, title: row.note || '' }),
+            h('td', null, addr), h('td', null, table), h('td', null, enc),
+            h('td', null, word), h('td', null, scale),
+            h('td', null, checked),
+          ]));
+        });
+        tb.appendChild(body);
+        wzBody.appendChild(tb);
+        wzBody.appendChild(wzNote('站级档必须 32 行全部确认；稀疏档至少要勾一行。填 0 地址之前先确认手册里这个寄存器真是 0 号。'));
+        wzFootDraw([
+          wzBtn('返回质检', () => { wz.step = 3; drawWiz(); }),
+          wzBtn('重新生成骨架', () => { wz.rows = null; drawWiz(); }),
+          wzBtn('填入候选地址', () => {
+            (wz.rows || []).forEach((r, i) => {
+              const el = wz.rowEls[i];
+              if (el && !el.addr.value.trim() && r.cand_addr) el.addr.value = r.cand_addr;
+            });
+            toast('候选已填入 addr；checked 仍需逐行人工确认', 'ok');
+          }),
+          wzBtn('下一步：出模板', async () => {
+            wz.rows = (wz.rows || []).map((r, i) => {
+              const e = wz.rowEls[i];
+              return { ...r, addr: e.addr.value.trim(), table: e.table.value,
+                encoding: e.enc.value, word_order: e.word.value,
+                scale: e.scale.value.trim(),
+                checked: e.checked.checked ? 'yes' : '' };
+            });
+            wz.step = 5; drawWiz();
+          }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 5) {
+        const n = (wz.rows || []).filter(r => String(r.checked) === 'yes').length;
+        wzBody.appendChild(wzNote(`已确认 ${n} / 32 行 · 角色 ${wz.role} · ${wz.vendor} ${wz.model}`));
+        wzBody.appendChild(wzNote('出模板只校验、只落在服务端会话；真正入库是下一步的显式按钮，不会自动写库。'));
+        wzFootDraw([
+          wzBtn('返回改映射', () => { wz.step = 4; drawWiz(); }),
+          wzBtn('预检出模板', async () => {
+            const r = await API.p2mTemplate(wz.sid, {
+              vendor: wz.vendor, model: wz.model, meter_type: wz.meterType,
+              role: wz.role, rows: wz.rows });
+            // ★ 后端返回 {session_id, template, csv_text}；只取内层 template。
+            //   直接把整个响应送进 createTemplate 会因缺 vendor/model 被 400，
+            //   而界面上只弹一个 toast —— 这是"看起来走完了、其实没入库"的静默失败。
+            wz.tpl = r.template || r;
+            wz.step = 6; drawWiz();
+          }, true),
+        ]);
+        return;
+      }
+      if (wz.step === 6) {
+        const t = wz.tpl || {};
+        wzBody.appendChild(h('div', { style: 'line-height:2;font-size:13px' }, [
+          h('div', { text: `模板号：${t.template_id || '—'}` }),
+          h('div', { text: `厂家 / 型号：${t.vendor || '—'} / ${t.model || '—'}` }),
+          h('div', { text: `角色：${t.role || '—'} · 点数：${(t.points || []).length}` }),
+          h('div', { text: `来源：${t.source || '—'}` }),
+        ]));
+        const replace = h('input', { type: 'checkbox' });
+        wzBody.appendChild(h('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px;font-size:12px' }, [
+          replace, h('span', { text: '同模板号已存在时覆盖（默认不覆盖，避免顶掉别人的模板）' }),
+        ]));
+        wzFootDraw([
+          wzBtn('返回改映射', () => { wz.step = 4; drawWiz(); }),
+          wzBtn('确认入库', async () => {
+            await API.createTemplate({ ...t, replace: replace.checked });
+            try {
+              tpls = (await API.meterTemplates()).templates || [];
+              drawTplList();
+              const sub = tplCard.querySelector('.card-head .sub');
+              if (sub) sub.textContent = `${tpls.length} 份型号定义`;
+            } catch (e) { /* 入库已成功，列表刷新失败不该回滚 */ }
+            toast(`模板「${t.vendor} ${t.model}」已入库`, 'ok');
+            wzReset(); pdfModal.close();
+          }, true),
+        ]);
+      }
+    }
+    drawWiz();
+
+    /* 导入现成模板文件：选 .json → 解析预览 → 显式覆盖 → 入库。
+       与 PDF 向导的区别：文件已是成品，不需要抽/质检/逐行确认，
+       但**校验一点不能少**——交给后端 metertpl.create 同一套判据，
+       前端只负责把 JSON 文本解析成对象并显示摘要，不自己判点表对错。 */
+    const imBody = h('div', { style: 'max-height:56vh;overflow:auto;padding:10px 0' });
+    const imFoot = h('div', { class: 'pm-bar',
+      style: 'gap:8px;padding:10px 0;border-top:1px solid var(--chrome-3)' });
+    const imModal = modal({ key: 'meter-tpl-import', title: '导入现成模板文件',
+      sub: '选 .json 文件 → 预览摘要 → 入库（校验与出模板同一套判据）' });
+    imModal.body.appendChild(imBody);
+    imModal.body.appendChild(imFoot);
+    ctx.onDispose(() => imModal.close());
+    const im = { file: null, parsed: null, err: '' };
+    function imReset() { im.file = null; im.parsed = null; im.err = ''; }
+    function imNote(text, kind) {
+      return h('p', { class: 'muted',
+        style: 'margin:8px 0;line-height:1.7;' + (kind === 'bad' ? 'color:var(--bad,#e06c75)' : ''),
+        text: text });
+    }
+    function imDraw() {
+      clear(imBody); clear(imFoot);
+      // ① 选文件
+      imBody.appendChild(h('div', { style: 'display:flex;flex-direction:column;gap:6px' }, [
+        h('span', { class: 'muted', style: 'font-size:12px', text: '模板 JSON 文件（make_template.py --out 或本系统导出）' }),
+        h('input', { type: 'file', accept: '.json,application/json',
+          onchange: e => {
+            im.file = e.target.files && e.target.files[0] || null;
+            im.parsed = null; im.err = '';
+            imDraw();
+          } }),
+      ]));
+      imBody.appendChild(imNote(
+        '导入只写模板库，不改动已经用旧模板建好的设备；要同步某台设备，用「按模板重建点表」。'));
+      if (im.file) {
+        imBody.appendChild(imNote('已选：' + im.file.name + '（' + im.file.size + ' 字节）'));
+      }
+      if (im.err) imBody.appendChild(imNote('解析失败：' + im.err, 'bad'));
+      if (im.parsed) {
+        const p = im.parsed;
+        const pts = Array.isArray(p.points) ? p.points.length : 0;
+        imBody.appendChild(h('div', { style: 'margin-top:10px;padding:10px;'
+          + 'border:1px solid var(--chrome-3);line-height:1.9;font-size:12.5px' }, [
+          h('div', null, [h('span', { class: 'muted', text: '模板号　' }),
+            h('span', { text: String(p.template_id || '（生成时按厂家+型号算）') })]),
+          h('div', null, [h('span', { class: 'muted', text: '厂家/型号　' }),
+            h('span', { text: `${p.vendor || '—'} / ${p.model || '—'}` })]),
+          h('div', null, [h('span', { class: 'muted', text: '角色　' }),
+            badge((p.role || 'station') === 'station'
+              ? '完整表 · 可建台' : '稀疏档 · 需拼装',
+              (p.role || 'station') === 'station' ? 'b-ok' : 'b-warn')]),
+          h('div', null, [h('span', { class: 'muted', text: '点表行数　' }),
+            h('span', { text: String(pts) })]),
+        ]));
+        const chk = h('input', { type: 'checkbox' });
+        imBody.appendChild(h('label', {
+          style: 'display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:12.5px' }, [
+          chk, h('span', { class: 'muted', text: '同号模板已存在时覆盖（默认不覆盖，防顶掉现场在用的）' }),
+        ]));
+        imFoot.appendChild(h('button', { class: 'btn-sm', text: '重选文件', onclick: () => {
+          imReset(); imDraw();
+        } }));
+        imFoot.appendChild(h('button', { class: 'btn-sm primary', text: '确认入库',
+          onclick: async () => {
+            try {
+              const r = await API.importTemplate({ ...p, replace: chk.checked });
+              await drawTplList();
+              imReset(); imModal.close();
+              toast(`已入库：${r.template.template_id}（${r.template.point_count} 点）`, 'ok');
+            } catch (e) {
+              // 校验失败/撞号显式报，弹层不关——让用户看清原因再决定
+              im.err = e.message; imDraw();
+            }
+          } }));
+        return;
+      }
+      imFoot.appendChild(h('button', { class: 'btn-sm', text: '取消',
+        onclick: () => { imReset(); imModal.close(); } }));
+      imFoot.appendChild(h('button', { class: 'btn-sm primary', text: '解析预览',
+        onclick: async () => {
+          if (!im.file) { toast('先选择模板 JSON 文件', 'bad'); return; }
+          if (im.file.size > 5 * 1024 * 1024) { toast('模板文件超过 5 MB', 'bad'); return; }
+          try {
+            const text = await im.file.text();
+            const obj = JSON.parse(text);
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+              throw new Error('文件应是 JSON 对象（含 vendor / model / points）');
+            }
+            im.parsed = obj; im.err = '';
+          } catch (e) {
+            im.err = e.message; im.parsed = null;
+          }
+          imDraw();
+        } }));
+    }
+    imDraw();
+
+    const tplCard = card('厂家型号模板库',
+      tpls === null ? '读取失败' : `${tpls.length} 份型号定义`,
+      h('div', null, [
+        h('p', { class: 'muted', style: 'margin:0 0 10px;line-height:1.8', text: tplErr
+          ? `读取模板库失败：${tplErr}`
+          : '同一型号的多台表共用一份定义：在「逐台编辑 → 新增」选 station 完整表，'
+            + '点表 32 行自动带出。PCS / BMS / 电表等稀疏档不能建台，'
+            + '在库里勾选多份拼装成 32 行对账视图，看清哪些点已确认、哪些还没接。' }),
+        h('div', { class: 'pm-bar', style: 'gap:8px;flex-wrap:wrap' }, [
+          h('button', { class: 'btn-sm', text: '打开模板库', onclick: () => tplModal.open() }),
+          canWrite ? h('button', { class: 'btn-sm', text: '导入模板文件',
+            onclick: () => imModal.open() }) : null,
+          canWrite ? h('button', { class: 'btn-sm primary', text: '从 PDF 生成模板',
+            onclick: () => pdfModal.open() }) : null,
+        ]),
+      ]));
+
     return h('div', { class: 'grid' }, [
+      h('div', null, [
+        h('div', { style: 'display:flex;align-items:baseline;gap:10px;margin:2px 0 10px' }, [
+          h('h2', { style: 'margin:0;font-size:15px', text: '设备总览' }),
+          h('span', { class: 'muted', style: 'font-size:12px',
+            text: `${allItems.length} 台 · 点卡片进入逐台编辑 · 指标取自实时数据，未接入的显示铭牌` }),
+        ]),
+        pillsHost,
+        h('div', { style: 'height:12px' }),
+        gridHost,
+      ]),
       srcHost,
-      card('点表口径', null, h('div', { style: 'font-size:12.5px;line-height:1.9' }, [
-        h('p', { style: 'margin:0 0 8px', html:
-          '点名与索引取自 <span class="mono">07/src/rtdb/ems_point_table.h</span>，' +
-          '<strong>本项目不另抄一份</strong>。' }),
-        h('p', { class: 'muted', style: 'margin:0', html:
-          '本项目曾因手抄品质常量出过事故（<span class="mono">P3/docs/README.md §7.1</span>：' +
-          '值全对、测试全绿，只是调度画面上 24 个点全灰）。' }),
-      ])),
+      card('点表口径', null, h('p', { style: 'margin:0;font-size:12.5px;line-height:1.9', html:
+        '点名与索引取自实时库点表。' })),
+      tplCard,
       simPanel,
     ]);
   }
@@ -4003,6 +5270,38 @@ const Pages = (() => {
   async function users(ctx) {
     ctx.setSub('用户、角色与操作审计（仅 admin）');
     const host = h('div');
+
+    /* 管理员重置他人口令（A1：把 /api/users/{id}/password 接到界面）。
+       ★ 必须带「强制下次改密」勾选：默认勾上（= 对方下次登录先改密，符合等保），
+         管理员可手动关掉（= 直接生效，用于临时放行/测试账号）。 */
+    function resetPassword(userId, username) {
+      const m = modal({ title: '重置口令', sub: `目标用户：${username}（ID ${userId}）`, key: 'reset-pw' });
+      const pw = h('input', { type: 'password', placeholder: '新口令（≥8位，含三类字符）', style: 'width:100%' });
+      const again = h('input', { type: 'password', placeholder: '再输一遍新口令', style: 'width:100%' });
+      const mc = h('input', { type: 'checkbox', checked: true });
+      mc.id = 'rp-must-change';
+      const err = h('div', { class: 'muted', style: 'min-height:18px;margin:4px 0' });
+      const okBtn = h('button', { class: 'btn primary', text: '确认重置', style: 'margin-top:10px' });
+      okBtn.addEventListener('click', async () => {
+        if (pw.value !== again.value) { err.textContent = '两次输入的新口令不一致'; return; }
+        if (!pw.value) { err.textContent = '请填写新口令'; return; }
+        okBtn.disabled = true; okBtn.textContent = '提交中…';
+        try {
+          const r = await API.resetUserPassword(userId, pw.value, mc.checked);
+          m.close();
+          toast(`已重置 ${username} 的口令${mc.checked ? '（下次登录强制改密）' : '（直接生效）'}`, 'ok');
+          draw();
+        } catch (e) { err.textContent = e.message; okBtn.disabled = false; okBtn.textContent = '确认重置'; }
+      });
+      clear(m.body);
+      m.body.appendChild(h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, [
+        pw, again,
+        h('label', { style: 'display:flex;align-items:center;gap:6px;font-size:13px' },
+          [mc, h('span', { text: '强制对方下次登录改密' })]),
+        err, okBtn,
+      ]));
+      m.open();
+    }
 
     async function draw() {
       const [us, au] = await Promise.all([API.users(), API.audit(100)]);
@@ -4015,10 +5314,13 @@ const Pages = (() => {
             { title: '角色', render: r => badge(r.role, r.role === 'admin' ? 'b-bad' : (r.role === 'operator' ? 'b-warn' : 'b-info')) },
             { title: '姓名', key: 'display_name' },
             { title: '启用', render: r => badge(r.enabled ? '是' : '否', r.enabled ? 'b-ok' : 'b-mute') },
+            { title: '操作', render: r => h('button', { class: 'btn-sm',
+                text: '重置口令',
+                onclick: () => resetPassword(r.user_id, r.username) }) },
           ], us.items, { wrap: false }),
           h('div', { style: 'display:flex;gap:8px;margin-top:14px;flex-wrap:wrap' }, [
             (() => { const i = h('input', { type: 'text', placeholder: '用户名', style: 'width:110px' }); i.id = 'nu-name'; return i; })(),
-            (() => { const i = h('input', { type: 'password', placeholder: '口令(≥6位)', style: 'width:130px' }); i.id = 'nu-pass'; return i; })(),
+            (() => { const i = h('input', { type: 'password', placeholder: '口令(≥8位，含三类字符)', style: 'width:190px' }); i.id = 'nu-pass'; return i; })(),
             (() => { const s = h('select', null, [
               h('option', { value: 'viewer', text: 'viewer' }),
               h('option', { value: 'operator', text: 'operator' }),
@@ -4032,6 +5334,9 @@ const Pages = (() => {
                     role: $('#nu-role').value,
                   });
                   toast('用户已创建', 'ok');
+                  // 清空输入，避免连建时残留上次的口令误触发
+                  $('#nu-name').value = '';
+                  $('#nu-pass').value = '';
                   draw();
                 } catch (e) { toast(e.message, 'bad'); }
               });
@@ -4053,6 +5358,639 @@ const Pages = (() => {
     return host;
   }
 
-  return { overview, realtime, curves, alarms, strategies, economics, report,
-           structure, wiring, devices, users };
+  /* ===================================================================
+     系统自检（第 12 页）—— 把「系统此刻到底健不健康」变成一眼可见
+     -------------------------------------------------------------------
+     为什么加这一页（不是"多一个页面显得全面"）：
+       ① 14/ 平台库有 20 张表，现场真正接进来的只有仿真产物那几张。
+          哪些表是空的、数据从哪来、最近一次入库是什么时候，过去只能开
+          SQLite 查。**表空不是「0 = 正常」，而是「这条链路没接」**——
+          藏在库里就是典型的静默失败。本页把 0 行显式标出来。
+       ② A5 审计哈希链后端有 /api/audit/verify（14/src/api.py:951），
+          但前端从来没有入口，运维无法在界面上证明日志没被改过。
+     全部复用已有接口，不引入新的后端依赖；所有文本走 textContent。
+     =================================================================== */
+  async function system(ctx) {
+    ctx.setSub('服务健康 / 数据接入 / 审计链完整性');
+    const host = h('div');
+
+    const NOTE = { style: 'font-size:12px;color:var(--text-3);line-height:1.65;margin:8px 0' };
+    const note = (s) => h('p', Object.assign({}, NOTE, { text: s }));
+
+    /* 把任意后端响应摊成「字段 / 值」两列。★ 刻意不硬编码字段名：
+       engine / data-source / sim-source 的返回结构会随版本加字段，
+       写死几个 key 会静默漏掉新状态，通铺才能"加了就看得见"。 */
+    function kvTable(obj) {
+      const rows = Object.entries(obj || {})
+        .filter(([, v]) => v === null || ['string', 'number', 'boolean'].includes(typeof v))
+        .map(([k, v]) => ({ k, v: v === null ? '—' : String(v) }));
+      return table([
+        { title: '字段', key: 'k', mono: true },
+        { title: '值', key: 'v', mono: true },
+      ], rows, { empty: '接口未返回标量字段' });
+    }
+
+    async function draw() {
+      clear(host);
+      /* 单项失败不能让整页白屏：各自降级成 {_err}，其余卡片照常画。 */
+      const [hp, eng, ds, ss, soe, ota, ph, aux] = await Promise.all([
+        API.health().catch(e => ({ _err: e.message })),
+        API.engine().catch(e => ({ _err: e.message })),
+        API.dataSource().catch(e => ({ _err: e.message })),
+        API.simSource().catch(e => ({ _err: e.message })),
+        API.soe({ limit: 50 }).catch(e => ({ _err: e.message })),
+        API.otaStatus().catch(e => ({ _err: e.message })),
+        API.procHealth().catch(e => ({ _err: e.message })),
+        API.auxPoints().catch(e => ({ _err: e.message })),
+      ]);
+
+      if (hp._err) {
+        host.appendChild(card('服务健康', '平台 API',
+          h('div', { class: 'empty', text: '读取失败：' + hp._err })));
+        return;
+      }
+
+      // ① 服务与库
+      host.appendChild(card('服务健康', hp.service || 'ems-platform-api', table([
+        { title: '项', key: 'k', mono: true },
+        { title: '值', key: 'v', mono: true },
+      ], [
+        { k: '状态', v: hp.ok ? '正常' : '异常' },
+        { k: '模块', v: hp.module || '—' },
+        { k: 'schema 版本', v: hp.schema_version || '—' },
+        { k: '数据库文件', v: hp.db || '—' },
+        { k: '最近入库时间', v: hp.imported_at || '—' },
+        { k: '入库来源', v: hp.import_source || '—' },
+      ])));
+
+      // ② 数据表接入情况 —— 本页核心：0 行必须显式标出
+      const tb = Object.entries(hp.tables || {})
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([name, n]) => ({ name, n }));
+      host.appendChild(card('数据接入', `${tb.length} 张表 · 0 行 = 该链路尚未接入`,
+        h('div', {}, [
+          table([
+            { title: '数据表', key: 'name', mono: true },
+            { title: '行数', key: 'n', num: true },
+            { title: '状态', render: r => r.n < 0
+                ? badge('表缺失', 'b-bad')
+                : (r.n === 0 ? badge('空表 · 未接入', 'b-warn') : badge('有数据', 'b-ok')) },
+          ], tb),
+          note('0 行不等于「正常无数据」：它代表这张表对应的链路还没把数据送进平台库。'
+             + '本页把空表显式列出，避免数据缺失被当成静默的正常态。'),
+        ])));
+
+      // ③ 已入库场景
+      host.appendChild(card('已入库场景', `${(hp.scenarios || []).length} 个`, table([
+        { title: '场景', key: 'name' },
+        { title: '步数', key: 'steps', num: true },
+        { title: '日志行数', key: 'log_rows', num: true },
+        { title: '不变量', render: r => badge(r.invariants_all_ok ? '全通过' : '有失败',
+                                             r.invariants_all_ok ? 'b-ok' : 'b-bad') },
+        { title: '入库时间', key: 'imported_at', mono: true },
+      ], hp.scenarios || [])));
+
+      // ③.5 SOE 事件流（20/ soe.log 接入）：空表显式标「未接入」，不伪造数据
+      {
+        const soeRows = (soe && !soe._err && soe.items) || [];
+        const soeBody = h('div');
+        if (soe._err) {
+          soeBody.appendChild(note('读取失败：' + soe._err));
+        } else if (!soeRows.length) {
+          soeBody.appendChild(note('SOE 事件流尚未接入：soe_event 表为 0 行。'
+            + '运行时 20/ 会产出 soe.log，用 `14/ importer --soe <soe.log>` 导入后，'
+            + '这里会显示「站里发生过什么」的按时间线性记录（SET/CLEAR 配对）。'));
+        } else {
+          soeBody.appendChild(table([
+            { title: 'seq', key: 'seq', num: true },
+            { title: '时刻', render: r => fmt.num(r.ts, 1) },
+            { title: '等级', render: r => badge(r.level,
+              r.level === 'ERROR' || r.level === 'FATAL' ? 'b-bad'
+              : r.level === 'WARN' ? 'b-warn' : 'b-mute') },
+            { title: '来源', key: 'source', mono: true },
+            { title: '事件码', key: 'code', mono: true },
+            { title: '类型', render: r => badge(r.kind, r.kind === 'SET' ? 'b-warn' : 'b-ok') },
+            { title: '说明', key: 'message' },
+          ], soeRows.slice(0, 50)));
+          soeBody.appendChild(note(`共 ${soe.total} 条 · 显示最近 ${soeRows.length} 条。`
+            + '等级/来源/事件码分布见下。'));
+          // 等级 × 来源 × SET/CLEAR 分布
+          const dist = h('div', { class: 'grid g3' }, [
+            card(null, '按等级', table(
+              [{ title: '等级', key: 'level' }, { title: '条数', key: 'n', num: true }],
+              soe.by_level || [], { empty: '无' })),
+            card(null, '按来源', table(
+              [{ title: '来源', key: 'source', mono: true }, { title: '条数', key: 'n', num: true }],
+              soe.by_source || [], { empty: '无' })),
+            card(null, '发生/恢复', table(
+              [{ title: '类型', key: 'kind' }, { title: '条数', key: 'n', num: true }],
+              soe.by_kind || [], { empty: '无' })),
+          ]);
+          soeBody.appendChild(dist);
+        }
+        host.appendChild(card('SOE 事件流', '20/ soe.log → soe_event 表', soeBody));
+      }
+
+      // ③.6 OTA 状态与版本（22/ 离线升级器只读视图）
+      {
+        const otaBody = h('div');
+        if (ota._err) {
+          otaBody.appendChild(note('读取失败：' + ota._err));
+        } else if (!ota.deployed) {
+          otaBody.appendChild(note('OTA 尚未部署：未检测到 VERSION / ota/state.json / current。'
+            + '离线升级器（22/）上线后，这里会显示「当前版本 / 升级状态 / 可用版本」。'
+            + '升级动作由 22/src/ota.py 这个独立 CLI 执行，平台只读、不触发。'));
+        } else {
+          otaBody.appendChild(table([
+            { title: '项', key: 'k', mono: true },
+            { title: '值', key: 'v', mono: true },
+          ], [
+            { k: '部署根', v: ota.ota_root || '—' },
+            { k: '当前版本目录', v: ota.current_version || '—' },
+            { k: 'git commit', v: (ota.version && ota.version.git_commit) || '—' },
+            { k: '构建时间', v: (ota.version && ota.version.build_time) || '—' },
+            { k: '版本文件数', v: (ota.version && ota.version.file_count != null)
+                ? String(ota.version.file_count) : '—' },
+            { k: '升级状态', v: ota.upgrade_state || '—' },
+            { k: '升级错误', v: ota.upgrade_error || '—' },
+            { k: '可用版本', v: (ota.available_versions || []).join(', ') || '—' },
+          ]));
+          otaBody.appendChild(note('升级状态机（IDLE/PREPARED/VERIFIED/DONE/FAILED）由'
+            + ' 22/ 维护；平台只读展示，任何升级动作都经 22/src/ota.py CLI 执行。'));
+        }
+        host.appendChild(card('OTA 状态与版本', '22/ 离线升级器 · 只读', otaBody));
+      }
+
+      // ③.7 进程健康（19/ supervisor 落的 procs.json 只读视图）
+      {
+        const phBody = h('div');
+        if (ph._err) {
+          phBody.appendChild(note('读取失败：' + ph._err));
+        } else if (!ph.supervising || !(ph.procs && ph.procs.length)) {
+          phBody.appendChild(note('守护器（19/ supervisor）未在运行：未检测到 procs.json。'
+            + '现场部署后，这里会显示 4 个被守护进程（rtdb_initializer / device_side /'
+            + ' ems_side / iec104_gateway）的实时运行态。'));
+        } else {
+          phBody.appendChild(table([
+            { title: '进程', key: 'name', mono: true },
+            { title: '运行', render: r => badge(r.running ? '在跑' : '停', r.running ? 'b-ok' : 'b-bad') },
+            { title: '就绪', render: r => badge(r.ready ? '是' : '否', r.ready ? 'b-ok' : 'b-warn') },
+            { title: 'PID', render: r => r.pid != null ? String(r.pid) : '—', mono: true },
+            { title: '启动次数', key: 'starts', num: true },
+            { title: '退出次数', key: 'exits', num: true },
+            { title: '连续失败', key: 'fail_streak', num: true },
+            { title: '关键进程', render: r => r.essential ? badge('是', 'b-info') : badge('否', 'b-mute') },
+          ], ph.procs));
+          phBody.appendChild(note(ph.stale
+            ? '⚠ 状态文件已陈旧（>10s 未更新），守护器可能已停或卡死，请现场排查。'
+            : '状态文件实时刷新（1 s 节流）。守护器只管拉起/回收，平台只读展示。'));
+        }
+        host.appendChild(card('进程健康', '19/ supervisor · procs.json 只读', phBody));
+      }
+
+      // ③.8 辅助系统点表（17/ 选配模块 mod_*.json 定义层）
+      {
+        const auxBody = h('div');
+        if (aux._err) {
+          auxBody.appendChild(note('读取失败：' + aux._err));
+        } else if (!aux.items || !aux.items.length) {
+          auxBody.appendChild(note('辅助点表尚未入库：aux_point 表为 0 行。'
+            + '重新跑一次数据导入（import_all）即可把 17/data/mod_*.json 的 26 个'
+            + '辅助点定义读进来。'));
+        } else {
+          const deviceName = { fire: '消防', hvac: '温控', sec: '安防', switch: '开关' };
+          auxBody.appendChild(note(`共 ${aux.count} 个辅助点定义（`
+            + Object.entries(aux.by_device || {})
+                .map(([d, n]) => `${deviceName[d] || d} ${n}`).join(' / ')
+            + `）。当前只接入「点表定义层」，运行值待 RT_DB 跨进程桥接（与 C1 同源）。`));
+          auxBody.appendChild(table([
+            { title: '点名', key: 'name', mono: true },
+            { title: '设备', render: r => deviceName[r.device] || r.device },
+            { title: '区', key: 'zone', mono: true },
+            { title: '类型', render: r => badge(r.ptype === 'analog' ? '模拟' : '数字',
+              r.ptype === 'analog' ? 'b-info' : 'b-mute') },
+            { title: '单位', key: 'unit', mono: true },
+            { title: '范围', render: r => `${fmt.num(r.lo, 2)} ~ ${fmt.num(r.hi, 2)}` },
+            { title: '默认', render: r => fmt.num(r.def_val, 2) },
+          ], aux.items));
+        }
+        host.appendChild(card('辅助系统点表', '17/ 消防·温控·安防·开关（定义层）', auxBody));
+      }
+
+      // ④ 引擎 / 上端数据源 / 模拟源 —— 通铺，不猜字段名
+      host.appendChild(card('运行态', '引擎 / 上端数据源 / 模拟源', h('div', {}, [
+        h('h3', { text: '引擎' }), kvTable(eng),
+        h('h3', { text: '上端数据源' }), kvTable(ds),
+        h('h3', { text: '模拟源' }), kvTable(ss),
+      ])));
+
+      // ⑤ 审计链（A5）：平台 59 条路由里唯一「后端有、前端没接」的接口
+      const vHost = h('div');
+      const vBtn = h('button', { class: 'btn primary', text: '立即校验审计链' });
+      vBtn.addEventListener('click', async () => {
+        vBtn.disabled = true;
+        clear(vHost);
+        vHost.appendChild(note('校验中…'));
+        try {
+          const r = await API.auditVerify();
+          clear(vHost);
+          vHost.appendChild(table([
+            { title: '项', key: 'k', mono: true },
+            { title: '值', key: 'v', mono: true },
+          ], [
+            { k: '结论', v: r.intact ? '完好（未被篡改）' : '检出断链' },
+            { k: '首处断链记录 id', v: (r.first_break_id === null || r.first_break_id === undefined)
+                ? '—' : String(r.first_break_id) },
+          ]));
+          vHost.appendChild(note(r.intact
+            ? '哈希链自检通过。注意：本次校验本身也会记一条审计记录。'
+            : '审计链不完整：日志疑似被绕过平台直接改写，请立即联系运维排查。'));
+          toast(r.intact ? '审计链完好' : '审计链已损坏', r.intact ? 'ok' : 'bad');
+        } catch (e) {
+          clear(vHost);
+          vHost.appendChild(note('校验失败：' + (e.message || '未知错误')
+            + '（该接口要求 admin 权限；viewer / operator 请由管理员执行）'));
+        } finally {
+          vBtn.disabled = false;
+        }
+      });
+      host.appendChild(card('审计链完整性', '需 admin 权限', h('div', {}, [
+        note('平台按哈希链逐条校验审计日志。'
+           + '链断说明有人绕过平台直接改过库，这是审计留痕的兜底检查。'),
+        vBtn, vHost,
+      ])));
+    }
+
+    await draw();
+    return host;
+  }
+
+
+  /* ======================= 14. 策略与运维配置中心 =======================
+     按《iSolarCloud 阳光云 O&M 用户手册》关联对照表落地的 12 项能力。
+     ★ 本页有输入框与文本域，刻意不进 app.js 的 LIVE_PAGES ——
+       5 s 自动重渲染会把正在敲的内容冲掉（判据是「有没有输入控件」）。
+     ★ 字段定义全部由 GET /api/ops/overview 下发，前端不写死第二份清单；
+       runtime_bound=false 的项如实标注「实时层待桥接」，不冒充已生效。
+     ★ 全程用 h() / table() 建 DOM，不用 innerHTML（渲染纪律的硬断言）。
+     ===================================================================== */
+  async function opscenter(ctx) {
+    ctx.setSub('12 项能力 / 配置编辑 / 只读回看 / 故障确认');
+    const host = h('div');
+
+    const SMALL = { style: 'font-size:12px;color:var(--text-3);line-height:1.7;margin:6px 0' };
+    const note = (s) => h('p', Object.assign({}, SMALL, { text: s }));
+    const CTRL = 'width:100%;padding:6px 8px;background:var(--card-2);'
+      + 'color:var(--text);border:1px solid var(--line);border-radius:6px;'
+      + 'font:inherit;box-sizing:border-box';
+    const BTNROW = 'margin-top:10px;display:flex;gap:8px;flex-wrap:wrap';
+
+    function btn(label, fn, primary) {
+      return h('button', {
+        class: primary ? 'btn-primary' : 'btn-ghost',
+        type: 'button', text: label, onclick: fn,
+      });
+    }
+    function field(label, ctrl) {
+      return h('div', { class: 'field' }, [
+        h('label', { text: label, style: 'font-size:12px;color:var(--text-2)' }),
+        ctrl,
+      ]);
+    }
+    function input(v, type) {
+      return h('input', {
+        type: type || 'text',
+        value: v === undefined || v === null ? '' : String(v),
+        style: CTRL,
+      });
+    }
+    function select(v, opts) {
+      return h('select', { style: CTRL }, (opts || []).map(o => h('option', {
+        value: String(o), text: String(o),
+        selected: String(o) === String(v === undefined ? '' : v) ? 'selected' : null,
+      })));
+    }
+    function textarea(v, rows) {
+      return h('textarea', {
+        rows: rows || 3, style: CTRL + ';resize:vertical',
+        text: typeof v === 'string' ? v : JSON.stringify(v || [], null, 2),
+      });
+    }
+    function setCtrl(el, v) {
+      if (!el) return;
+      el.value = v === undefined || v === null ? '' :
+        (typeof v === 'object' ? JSON.stringify(v, null, 2) : String(v));
+    }
+    function heat(arr) {
+      const box = h('div', { style: 'display:flex;gap:3px;flex-wrap:wrap;margin:8px 0' });
+      const vals = arr.map(x => Number(x.peak_grid_kw || 0));
+      const mx = Math.max(1, ...vals);
+      arr.forEach(x => {
+        const a = Math.min(1, Number(x.peak_grid_kw || 0) / mx);
+        box.appendChild(h('div', {
+          title: x.hour + ':00 · ' + fmt.num(x.peak_grid_kw, 1) + ' kW',
+          text: String(x.hour),
+          style: 'width:26px;height:26px;border-radius:4px;font-size:9px;'
+            + 'display:flex;align-items:center;justify-content:center;'
+            + 'color:var(--text);background:rgba(240,160,60,'
+            + (0.15 + a * 0.8).toFixed(2) + ')',
+        }));
+      });
+      if (!arr.length) {
+        box.appendChild(h('span', { class: 'empty', text: '无时序数据（未接入）' }));
+      }
+      return box;
+    }
+
+    /* 按后端下发的字段元数据生成一套「列表 + 表单」编辑器。
+       六类配置共用这一段，避免六份几乎一样的重复实现。 */
+    function editor(kind, spec, rows) {
+      const pk = spec.pk;
+      const draft = {};
+      const form = h('div', { class: 'g2' });
+      spec.fields.forEach(fd => {
+        let ctrl;
+        if (fd.type === 'bool') ctrl = select(fd.default, ['0', '1']);
+        else if (fd.type === 'select') ctrl = select(fd.default, fd.options);
+        else if (fd.type === 'json') ctrl = textarea(fd.default, 3);
+        else ctrl = input(fd.default, fd.type === 'number' ? 'number' : 'text');
+        draft[fd.key] = ctrl;
+        form.appendChild(field(fd.label + (fd.required ? ' *' : ''), ctrl));
+      });
+
+      function fill(row) {
+        spec.fields.forEach(fd => {
+          setCtrl(draft[fd.key], row ? row[fd.key] : fd.default);
+        });
+      }
+
+      const listBox = h('div');
+      function renderList(data) {
+        clear(listBox);
+        if (!data.length) {
+          listBox.appendChild(h('div', {
+            class: 'empty', text: '暂无配置（保存后会出现在这里）',
+          }));
+          return;
+        }
+        data.forEach(r => {
+          const desc = spec.fields.filter(f => f.key !== pk)
+            .map(f => f.label + '=' + (f.type === 'json' ? '(JSON)'
+              : String(r[f.key] === undefined || r[f.key] === null ? '—' : r[f.key])))
+            .join(' · ');
+          listBox.appendChild(h('div', {
+            style: 'padding:8px 10px;border-bottom:1px solid var(--line);'
+              + 'display:flex;gap:10px;align-items:center;flex-wrap:wrap',
+          }, [
+            h('b', { text: String(r[pk]), style: 'color:var(--accent)' }),
+            h('span', {
+              text: desc,
+              style: 'font-size:12px;color:var(--text-3);flex:1;min-width:180px',
+            }),
+            btn('编辑', () => fill(r)),
+            btn('删除', async () => {
+              try {
+                await API.opsDelPolicy(kind, r[pk]);
+                toast('已删除 ' + r[pk], 'ok');
+                await draw();
+              } catch (e) { toast('删除失败：' + (e.message || e), 'bad'); }
+            }),
+          ]));
+        });
+      }
+      renderList(rows);
+
+      return card(spec.label + ' · ' + spec.capability,
+        '主键 ' + pk + ' · 带 * 为必填项', h('div', {}, [
+          listBox, form,
+          h('div', { style: BTNROW }, [
+            btn('保存 / 新增', async () => {
+              const item = {};
+              let bad = '';
+              spec.fields.forEach(fd => {
+                const el = draft[fd.key];
+                const raw = el.value === undefined ? '' : el.value;
+                if (fd.type === 'json') {
+                  try { item[fd.key] = JSON.parse(raw || '[]'); }
+                  catch (e) { bad = fd.label + ' 不是合法 JSON'; }
+                } else if (fd.type === 'number') {
+                  item[fd.key] = Number(raw || 0);
+                } else if (fd.type === 'bool') {
+                  item[fd.key] = raw === '1' ? 1 : 0;
+                } else {
+                  item[fd.key] = String(raw || '');
+                }
+              });
+              if (bad) { toast(bad, 'bad'); return; }
+              try {
+                await API.opsSavePolicy(kind, item);
+                toast('已保存 ' + (item[pk] || ''), 'ok');
+                await draw();
+              } catch (e) { toast('保存失败：' + (e.message || e), 'bad'); }
+            }, true),
+            btn('清空表单', () => fill(null)),
+          ]),
+        ]));
+    }
+
+    async function draw() {
+      clear(host);
+      const sc = ctx.scenario || 'normal';
+      /* 单项失败不能让整页白屏；各自降级成 {_err}，其余卡片照常画。 */
+      const [ov, rv, al] = await Promise.all([
+        API.opsOverview().catch(e => ({ _err: e.message })),
+        API.opsReview(sc).catch(e => ({ _err: e.message })),
+        API.alarms(sc, { limit: 8 }).catch(e => ({ _err: e.message })),
+      ]);
+      if (ov._err) {
+        host.appendChild(card('策略与运维配置中心', '平台 API',
+          h('div', { class: 'empty', text: '读取失败：' + ov._err })));
+        return;
+      }
+
+      // ① 12 项能力总览 —— 逐项标注是否真实接入运行时
+      const caps = ov.capabilities || [];
+      host.appendChild(card('12 项能力总览',
+        '7 项可增加 / 5 项可修改 · 判定依据见关联对照表',
+        h('div', {}, [
+          note(ov.layer_note || ''),
+          table([
+            { title: '编号', key: 'id', mono: true },
+            { title: '类型', key: 'group' },
+            { title: '功能', key: 'title' },
+            { title: '手册页', key: 'source' },
+            { title: '运行时接入', key: 'bound' },
+          ], caps.map(c => ({
+            id: c.id, group: c.group, title: c.title, source: c.source,
+            bound: c.runtime_bound ? '已接入（平台内闭环）' : '平台侧配置 / 实时层待桥接',
+          })), { empty: '后端未返回能力清单' }),
+          note('「已接入」指在本平台内真实改变了状态或参与只读回算；「待桥接」指配置已可存可改，'
+            + '但尚未建立到实时控制回路的下发通道，不宣称已影响实时控制。'),
+        ])));
+
+      // ② 通用配置 + 两个导出按钮
+      const cfgDraft = {};
+      const cfgFields = h('div', { class: 'g2' });
+      Object.entries(ov.config_keys || {}).forEach(([k, spec]) => {
+        const cur = (ov.config || {})[k];
+        const ctrl = spec.options ? select(cur, spec.options) : input(cur, 'text');
+        cfgDraft[k] = ctrl;
+        cfgFields.appendChild(field(k + ' · ' + (spec.note || ''), ctrl));
+      });
+      host.appendChild(card('通用配置',
+        'M3 调试档位 / M5 升级前置门 / 采样目标粒度 / 回溯开关',
+        h('div', {}, [
+          cfgFields,
+          h('div', { style: BTNROW }, [
+            btn('保存配置', async () => {
+              const body = {};
+              Object.entries(cfgDraft).forEach(([k, el]) => { body[k] = el.value; });
+              try {
+                await API.opsSetConfig(body);
+                toast('配置已保存', 'ok');
+                await draw();
+              } catch (e) { toast('保存失败：' + (e.message || e), 'bad'); }
+            }, true),
+            btn('导出 tou_config.h', async () => {
+              const r = await API.opsTouHeader();
+              toast(r && r.ok ? '已导出编译期电价常量头（需重编译 07/ 生效）'
+                : ('导出失败：' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'bad');
+            }),
+            btn('导出 precheck.json', async () => {
+              const r = await API.opsPrecheck();
+              toast(r && r.ok ? '已导出升级前置门规则（拷到现场 ota/ 目录生效）'
+                : ('导出失败：' + ((r && r.error) || '')), r && r.ok ? 'ok' : 'bad');
+            }),
+          ]),
+          note('★ 调试档位只决定「是否额外做影子演算并留回执」；现场没有真实执行器，'
+            + '任何档位都不会把指令伪装成下发成功（accepted 恒为 false）。'),
+        ])));
+
+      // ③ 六类配置编辑器
+      Object.entries(ov.kinds || {}).forEach(([k, spec]) => {
+        host.appendChild(editor(k, spec, (ov.items || {})[k] || []));
+      });
+
+      // ④ 四项只读回看
+      if (rv._err) {
+        host.appendChild(card('只读回看', '平台 API',
+          h('div', { class: 'empty', text: '读取失败：' + rv._err })));
+      } else {
+        const d = rv.demand || {};
+        host.appendChild(card('A5 需量回看', '最大需量 + 按小时热力网格',
+          h('div', {}, [
+            h('div', {
+              class: 'kpi-v',
+              text: d.max_demand_kw === null || d.max_demand_kw === undefined
+                ? '—' : fmt.num(d.max_demand_kw, 1) + ' kW',
+            }),
+            note(d.data_note || ''), heat(d.heatmap || []),
+          ])));
+
+        const s = rv.seconds || {};
+        host.appendChild(card('A6 原始测点曲线', '实际粒度由相邻时标差算出',
+          h('div', {}, [
+            h('div', {
+              text: '实际 ' + (s.actual_granularity_s === null
+                || s.actual_granularity_s === undefined ? '—' : s.actual_granularity_s)
+                + ' s　/　目标 ' + (s.target_granularity_s === null
+                || s.target_granularity_s === undefined ? '—' : s.target_granularity_s) + ' s',
+            }),
+            note(s.data_note || ''),
+            table([
+              { title: 't_s', key: 't_s', mono: true },
+              { title: '电网 kW', key: 'p_grid_kw', mono: true },
+              { title: 'SOC', key: 'soc', mono: true },
+            ], (s.points || []).slice(-12), { empty: '无采样点（未接入）' }),
+          ])));
+
+        const a = rv.audit || {};
+        host.appendChild(card('M4 策略变更回溯', '审计流水按策略相关动作筛选',
+          h('div', {}, [
+            note(a.data_note || ''),
+            table([
+              { title: '时间', key: 'ts', mono: true },
+              { title: '用户', key: 'username' },
+              { title: '动作', key: 'action', mono: true },
+              { title: '目标', key: 'target' },
+            ], (a.items || []).slice(0, 20), { empty: '暂无策略相关审计' }),
+          ])));
+
+        const e = rv.econ || {};
+        host.appendChild(card('M2 收益偏差',
+          '实际 / 无储能基线 / 预期目标 / 偏差',
+          h('div', {}, [
+            h('div', { class: 'g4' }, [
+              kpi('实际净收益', fmt.num(e.actual_benefit_cny, 1), '元', ''),
+              kpi('无储能基线', fmt.num(e.no_storage_baseline_cny, 1), '元', ''),
+              kpi('预期目标', fmt.num(e.expected_target_cny, 1), '元', ''),
+              kpi('偏差', fmt.num(e.deviation_cny, 1), '元', ''),
+            ]),
+            note(e.data_note || ''),
+          ])));
+      }
+
+      // ⑤ 故障确认闭环（真实写 alarm，支持批量 + 必填处理意见）
+      const picked = new Set();
+      const opinion = h('textarea', {
+        rows: 2, style: CTRL + ';resize:vertical',
+      });
+      const ackBox = h('div');
+      if (al._err) {
+        ackBox.appendChild(h('div', {
+          class: 'empty', text: '告警读取失败：' + al._err,
+        }));
+      } else {
+        (al.items || []).forEach(a => {
+          const cb = h('input', { type: 'checkbox' });
+          cb.addEventListener('change', () => {
+            if (cb.checked) picked.add(a.alarm_id);
+            else picked.delete(a.alarm_id);
+          });
+          ackBox.appendChild(h('label', {
+            style: 'display:block;padding:4px 0;font-size:12px;color:var(--text-2)',
+          }, [
+            cb, ' #' + a.alarm_id + ' · ' + (a.level || '') + ' · '
+              + (a.alarm_type || a.description || ''),
+          ]));
+        });
+        if (!(al.items || []).length) {
+          ackBox.appendChild(h('div', {
+            class: 'empty', text: '当前数据集没有告警',
+          }));
+        }
+      }
+      host.appendChild(card('A2 故障确认闭环',
+        '关闭故障必须填处理意见，支持批量',
+        h('div', {}, [
+          ackBox, field('处理意见 *', opinion),
+          h('div', { style: BTNROW }, [
+            btn('确认所选', async () => {
+              if (!picked.size) { toast('请先勾选告警', 'bad'); return; }
+              if (!opinion.value.trim()) { toast('处理意见必填', 'bad'); return; }
+              try {
+                const r = await API.opsAckAlarms({
+                  ids: Array.from(picked), note: opinion.value.trim(),
+                });
+                toast('已确认 ' + r.acked + ' 条', 'ok');
+                await draw();
+              } catch (e) { toast('确认失败：' + (e.message || e), 'bad'); }
+            }, true),
+          ]),
+          note('确认结果会写入告警的处理状态、处理意见、确认人与确认时间，并进入审计链。'),
+        ])));
+
+      host.appendChild(h('div', { class: 'foot' }, [
+        h('span', {
+          text: '本页配置在平台侧保存与生效；标注「实时层待桥接」的项目目前只完成存储与编辑，'
+            + '不改变实时控制回路的运行结果。',
+        }),
+      ]));
+    }
+
+    await draw();
+    return host;
+  }
+
+  return { overview, bigscreen, realtime, curves, alarms, strategies, economics, report, structure, wiring, devices, users, system, opscenter };
 })();

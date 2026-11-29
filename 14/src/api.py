@@ -26,15 +26,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import accessconf  # noqa: E402
 import auth  # noqa: E402
+import auxpoints  # noqa: E402
 import connconf  # noqa: E402
+import dr  # noqa: E402
+import iec104_client  # noqa: E402  （下发通道影子验证，v1.13）
+import compute  # noqa: E402  （智算功率协同包，v1.13）
+import vpp_resource  # noqa: E402  （VPP 完整化，v1.14）
 import emsdb  # noqa: E402
 import engine  # noqa: E402
+import otastatus  # noqa: E402
 import pointmap  # noqa: E402
+import prochealth  # noqa: E402
 import simconf  # noqa: E402
 import simproc  # noqa: E402
 import simrun  # noqa: E402
 import uplinkconf  # noqa: E402
 import upmapconf  # noqa: E402
+import metertpl  # noqa: E402
+import opsconfig  # noqa: E402
+import pdf2meter  # noqa: E402
 
 # 默认数据场景。只在"引擎模式也拿不出数据集"时兜底（见 scenario_of）。
 DEFAULT_SCENARIO = "normal"
@@ -318,6 +328,10 @@ def h_device_one(conn, query, body, user, params) -> tuple[int, dict]:
     if not d:
         raise ApiError(f"设备不存在: {dev_id}", 404)
     sc = resolve_scenario(conn, query)
+    # ★ latest_realtime 当前恒为 null：`realtime_data` 表全仓库无 INSERT 写入方
+    #   （只有这里一处读）。前端已弃用本字段，装配视图改读 /api/realtime 的
+    #   devMap。接真机后由 importer --live 补写 realtime_data，此字段才真正有值。
+    #   在写入方落地前，它是「表已建、无生产者」的占位，不是"设备没有实时数据"。
     last = emsdb.query_one(
         conn, "SELECT ts, power_kw, soc, temperature_c, quality_ok FROM"
               " realtime_data WHERE device_id = ? AND ts = (SELECT MAX(ts)"
@@ -604,6 +618,92 @@ def h_alarm_summary(conn, query, body, user, params) -> tuple[int, dict]:
                  "by_source": by_source, "timeline": timeline}
 
 
+def h_soe(conn, query, body, user, params) -> tuple[int, dict]:
+    """SOE 事件流（20/ soe.log 接入平台库后的只读视图）。
+
+    ★ 与 alarm 不同：soe_event 是运行时日志流（SET/CLEAR 配对、事件码），
+      没有 scenario 维度 —— 它是「这个站发生过什么」的按时间线性记录，
+      不归属某份仿真数据。所以这里不调 resolve_scenario，也不加 scenario_id 过滤。
+    ★ 空表 = 该链路尚未接入（soe.log 还没导进来），**如实返回空**，
+      不伪造数据。前端按 0 行显式标「未接入」。
+    """
+    level = q1(query, "level")
+    source = q1(query, "source")
+    code = q1(query, "code")
+    limit = max(1, min(2000, qi(query, "limit", 100)))
+    offset = max(0, qi(query, "offset", 0))
+
+    where: list[str] = []
+    args: list = []
+    if level:
+        where.append("level = ?")
+        args.append(level)
+    if source:
+        where.append("source = ?")
+        args.append(source)
+    if code:
+        where.append("code = ?")
+        args.append(code)
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+
+    total = emsdb.query_value(conn, f"SELECT COUNT(*) FROM soe_event{w}", args, 0)
+    rows = emsdb.query(
+        conn, f"SELECT * FROM soe_event{w} ORDER BY seq DESC LIMIT ? OFFSET ?",
+        args + [limit, offset])
+
+    # 分布：等级 × 来源 计数（给前端画概览用，不筛自己维度）
+    by_level = emsdb.query(
+        conn, "SELECT level, COUNT(*) AS n FROM soe_event"
+              " GROUP BY level ORDER BY n DESC")
+    by_source = emsdb.query(
+        conn, "SELECT source, COUNT(*) AS n FROM soe_event"
+              " GROUP BY source ORDER BY n DESC")
+    # SET / CLEAR 配对数（「发生→恢复」回路完整性的一个粗判据）
+    by_kind = emsdb.query(
+        conn, "SELECT kind, COUNT(*) AS n FROM soe_event GROUP BY kind")
+    return 200, {"total": total, "limit": limit, "offset": offset,
+                 "items": rows, "by_level": by_level,
+                 "by_source": by_source, "by_kind": by_kind}
+
+
+def h_ota_status(conn, query, body, user, params) -> tuple[int, dict]:
+    """OTA 状态与版本（22/ 离线升级器的只读视图）。
+
+    ★ 只读挂载：不写、不触发、不改升级状态机。升级动作由 22/src/ota.py
+      这个独立 CLI 执行（离线、零网络，27 号令第十五条合规形态），平台只把
+      「当前版本 / 升级状态 / 可用版本」读出来给运维看。
+    ★ 未部署时如实报 deployed=false（不伪造「已部署」）。
+    """
+    return 200, otastatus.read_status()
+
+
+def h_proc_health(conn, query, body, user, params) -> tuple[int, dict]:
+    """进程健康（19/ supervisor 落的 procs.json 只读视图）。
+
+    ★ 只读挂载：不碰守护器。supervising=false = 守护器没在跑（或没部署），
+      如实报，不伪造「4 进程都在跑」。
+    """
+    return 200, prochealth.read_health()
+
+
+def h_aux_points(conn, query, body, user, params) -> tuple[int, dict]:
+    """辅助系统点表（17/ 选配模块 mod_*.json 的点表定义层）。
+
+    ★ 只返回点表定义（点名/类型/单位/默认值/范围），不含运行值 ——
+      运行值在 RT_DB 里，跨进程桥接尚未闭合（与 C1 同源），如实标注。
+    """
+    pts = auxpoints.list_aux_points(conn)
+    by_device: dict[str, int] = {}
+    for p in pts:
+        by_device[p["device"]] = by_device.get(p["device"], 0) + 1
+    return 200, {
+        "count": len(pts),
+        "by_device": by_device,
+        "items": pts,
+        "runtime_bridged": False,   # 运行值是否已接入（当前恒 False，待 RT_DB 桥接）
+    }
+
+
 # ---------------------------------------------------------------------
 # 策略配置
 # ---------------------------------------------------------------------
@@ -819,8 +919,52 @@ def h_command_send(conn, query, body, user, params) -> tuple[int, dict]:
     if row and row["state_gated"]:
         verdict = "gated"
 
+    # M3 调试档位（可切换）：变的是「是否额外做一次影子演算并留回执」，
+    # **不是**「是否真的动了设备」。现场没有真实执行器，任何档位都不许
+    # 把 accepted 改成 True —— 那会把「记录意图」伪装成「下发成功」。
+    exec_mode = opsconfig.config_get(conn, "command_exec_mode", "dry_run")
+    shadow = None
+    if exec_mode == "shadow":
+        shadow = {"would_send_kw": target, "verdict": verdict,
+                  "permission_range": {"lower_kw": lo, "upper_kw": hi},
+                  "recorded": True,
+                  "note": "影子演算：只推算并记录，未向任何设备下发"}
+        auth.audit(conn, user["username"], "command_shadow", device_id,
+                   f"target={target} kW, verdict={verdict}, mode=shadow")
     auth.audit(conn, user["username"], "command_send", device_id,
-               f"target={target} kW, verdict={verdict} (边界 {lo}..{hi})")
+               f"target={target} kW, verdict={verdict} (边界 {lo}..{hi}), mode={exec_mode}")
+
+    # ---- v1.13 下发通道影子验证 ----
+    # ★ 硬契约：以下逻辑**只增加一个 dispatch 字段**，绝不改 accepted=False。
+    #   默认 off：不碰网关，行为与历史完全一致。
+    #   shadow：真实发命令并校验回执，但只报告"链路通不通"，不声称设备已执行。
+    dispatch_info = {"mode": "off", "attempted": False}
+    disp_mode = opsconfig.config_get(conn, "command_dispatch_mode", "off")
+    if disp_mode == "shadow":
+        dispatch_info["mode"] = "shadow"
+        dispatch_info["attempted"] = True
+        ext_mode = opsconfig.config_get(conn, "command_gateway_ext_mode", "0") == "1"
+        dispatch_info["gateway_ext_declared"] = ext_mode
+        try:
+            link = uplinkconf.load_file()
+            host = str(link.get("master_host") or "127.0.0.1")
+            port = int(link.get("listen_port") or 2404)
+            ca = int(link.get("common_addr") or 1)
+        except Exception as e:
+            host, port, ca = "127.0.0.1", 2404, 1
+            dispatch_info["config_note"] = f"上端链路配置不可用，用默认值：{e}"
+        res = iec104_client.dispatch_setpoint(host, port, ca, 6001, target)
+        dispatch_info.update(res.as_dict())
+        # ★ 诚实判据：肯定确认(ok) 只代表网关受理；只有 ext 模式声明为真时
+        #   才标 landed=True，否则 landed=False + 原因（实测 DRY-RUN 也回肯定）。
+        dispatch_info["landed"] = bool(res.ok and ext_mode)
+        if res.ok and not ext_mode:
+            dispatch_info["land_note"] = (
+                "网关回肯定确认，但未声明 --ext-rt-db；DRY-RUN 也回肯定，故不声称已落地")
+        auth.audit(conn, user["username"], "command_dispatch_shadow", device_id,
+                   f"target={target} ok={res.ok} landed={dispatch_info['landed']} "
+                   f"reason={res.reason}")
+
     return 200, {
         "accepted": False,
         "executor": "none",
@@ -829,6 +973,9 @@ def h_command_send(conn, query, body, user, params) -> tuple[int, dict]:
         "device_id": device_id,
         "permission_range": {"lower_kw": lo, "upper_kw": hi},
         "verdict": verdict,
+        "exec_mode": exec_mode,
+        "shadow": shadow,
+        "dispatch": dispatch_info,
     }
 
 
@@ -1054,20 +1201,25 @@ def _sync_conn_file(device_id: str, c: dict, now: str, username: str) -> dict:
 
     host 为空时删除旧文件：客户把地址清掉就是「这台先不接」，
     留着一个旧地址会让端侧下一拍去连一台已经换掉的设备。
+
+    ★ 多设备（v1.6）：写 **两份** —— `<device_id>.conn` 是权威、给按台采集用；
+      `active.conn` 是「主表快照」，只给还没升级的老工具兜底（13/ 的集合
+      加载器在有 `<id>.conn` 时会明确忽略它）。两份内容同源，来自这一次保存。
     """
-    path = connconf.conn_path()
+    path = connconf.conn_path_for(device_id)
     host = str(c.get("host") or "").strip()
     # ★ 删除判据只对「真实源」成立（v1.5）：接模拟源时 host 本来就可以是空的
     #   —— 调试期常见「模拟器已经能跑、真机还没到货」。此时文件必须照写，
     #   否则端侧读不到文件、回落默认表去连一个不存在的设备。
     if not host and str(c.get("source_kind") or "real") != "sim":
-        if os.path.isfile(path):
-            os.unlink(path)
-        return {"path": path, "bytes": 0, "removed": True}
+        removed = connconf.remove_for_device(device_id)
+        return {"path": path, "bytes": 0, "removed": removed}
 
     row = dict(c)
+    # device_id 必须逐字落进文件：13/ 的集合加载器要求文件名 stem == 文件内
+    # device_id，缺了它会判「设备号不一致」并整体拒绝（这是有意的）。
     row.update({"device_id": device_id, "saved_at": now, "username": username})
-    saved = connconf.save(row)
+    saved = connconf.save_for_device(device_id, row)
     saved["removed"] = False
     return saved
 
@@ -1151,7 +1303,8 @@ def h_point_map_put(conn, query, body, user, params) -> tuple[int, dict]:
     # 先把旧文件读进内存：出任何问题都能原样退回去
     target = pointmap.device_path(device_id)
     act = pointmap.active_path()
-    prev = _file_snapshot((target, act, connconf.conn_path()))
+    prev = _file_snapshot((target, act, connconf.conn_path_for(device_id),
+                           connconf.conn_path()))
 
     saved = None
     cp = None
@@ -1288,7 +1441,10 @@ def h_conn_put(conn, query, body, user, params) -> tuple[int, dict]:
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # 落盘也要跟库一起成败：先备好旧文件，任何一步失败都整体退回
-    prev = _file_snapshot((connconf.conn_path(),))
+    #   ★ 多设备（v1.6）：这一台自己的 `<id>.conn` 与主表快照 `active.conn`
+    #     都要备份 —— 只备份后者会让回滚把这一台的文件留下半新半旧。
+    prev = _file_snapshot((connconf.conn_path_for(device_id),
+                           connconf.conn_path()))
     cp = None
     try:
         conn.execute(
@@ -1530,10 +1686,13 @@ _UPLINK_DOWN_KINDS = {"SET_FLOAT", "CMD_SINGLE", "CMD_DOUBLE"}
 
 
 def _current_conn_row(conn) -> dict:
-    """active.conn 是**单台**文件：选哪台的参数落盘？
+    """主表快照（active.conn）该写的**那一台**。
 
     优先「当前文件里那台」——切形态时不该顺手把落盘对象换成另一台设备；
     没有文件时取第一台已启用的，再没有取第一台。
+
+    ★ 多设备（v1.6）下本函数只用于决定 `active.conn` 的内容（老工具兜底），
+      真正的权威文件是逐台的 `<id>.conn`，由 `_rewrite_conn_for_kind` 全量重写。
     """
     rows = emsdb.query(conn, "SELECT * FROM device_conn ORDER BY device_id")
     if not rows:
@@ -1554,23 +1713,67 @@ def _current_conn_row(conn) -> dict:
 
 
 def _rewrite_conn_for_kind(conn, kind: str, now: str, who: str) -> dict:
-    """把 active.conn 按新形态重写一遍（或按规则删掉）。"""
-    cp = connconf.conn_path()
-    row = _current_conn_row(conn)
-    if not row:
-        return {"path": cp, "bytes": 0, "removed": not os.path.isfile(cp),
-                "skipped": "库里没有任何接入记录"}
-    r = dict(row)
-    r["source_kind"] = kind
-    if kind == "real" and not str(r.get("host") or "").strip():
+    """把**每一台**设备的接入参数按新形态重写一遍（多设备形态）。
+
+    改动前的行为：只重写 `active.conn` 里那一台。多设备装配下这会让
+    「切到模拟源」只对一台生效 —— 其余各台的文件还是 real，采集进程按
+    旧文件去连真机，界面上却是「已启用模拟源」。所以这里必须逐台。
+
+    返回汇总：{"devices":N, "files":[...], "removed":[...], "primary":路径|null}。
+    ★ 报告里带 devices 计数：调用方/接口回显据此说清"改了几台"，
+      而不是笼统的 ok。
+    """
+    rows = emsdb.query(conn, "SELECT * FROM device_conn ORDER BY device_id")
+    primary = None
+    files, removed, skipped = [], [], []
+
+    if not rows:
+        # 库里没有任何接入记录：只有一份孤立的 active.conn，按"无从重写"报
+        cp = connconf.conn_path()
+        return {"devices": 0, "files": [], "removed": [],
+                "primary": None,
+                "skipped": "库里没有任何接入记录",
+                "path": cp, "bytes": 0, "removed_any": False}
+
+    for row in rows:
+        did = str(row.get("device_id") or "")
+        r = dict(row)
+        r["source_kind"] = kind
+        host = str(r.get("host") or "").strip()
+        # 真实源但该设备没有地址 ⇒ 不落盘（端侧读不到就当「这台先不接」）
+        if kind == "real" and not host:
+            if did and connconf.remove_for_device(did):
+                removed.append(did)
+            else:
+                skipped.append(did)
+            continue
+        try:
+            n = connconf.normalize(r)
+        except connconf.ConnConfError as e:
+            # 不静默跳过：某台参数坏了就不该假装整站切完了
+            raise ApiError(
+                f"设备 {did} 的接入参数无法按「{kind}」重写：{e.message}", 400)
+        # active.conn 只写一次（第一台），避免 N 次覆盖同一个文件
+        saved = connconf.save_for_device(
+            did, dict(n, saved_at=now, username=who),
+            also_primary=(primary is None))
+        if primary is None:
+            primary = saved.get("primary_path")
+        files.append({"device_id": did,
+                      "path": saved["path"], "bytes": saved["bytes"]})
+
+    if not files:
+        # 一台都没写成（全被删）：把老快照也收掉，免得端侧拿着上一轮的真机地址
+        cp = connconf.conn_path()
         if os.path.isfile(cp):
             os.unlink(cp)
-        return {"path": cp, "bytes": 0, "removed": True,
-                "note": "真实源但该设备没有地址 ⇒ 不落盘（端侧读不到就当「这台先不接」）"}
-    n = connconf.normalize(r)
-    saved = connconf.save(dict(n, saved_at=now, username=who))
-    saved["removed"] = False
-    return saved
+
+    return {"devices": len(rows), "files": files,
+            "removed": removed, "skipped": skipped,
+            "primary": primary,
+            "path": primary or connconf.conn_path(),
+            "bytes": sum(f["bytes"] for f in files),
+            "removed_any": bool(removed) and not files}
 
 
 def _upstream_kind(conn) -> str:
@@ -2431,7 +2634,13 @@ def _apply_sim(conn, kind: str | None, idx: int, now: str, who: str) -> None:
 
 
 def h_device_create(conn, query, body, user, params) -> tuple[int, dict]:
-    """新增设备台账。没有它，客户在界面上就没有可配置的设备（FK 约束）。"""
+    """新增设备台账。没有它，客户在界面上就没有可配置的设备（FK 约束）。
+
+    ★ v1.10（需求②）：body 可带 `template_id` —— 选型号建台，点表与默认
+      通信参数**一次性带出**，不用再手填 32 行寄存器。
+      不带 template_id 时行为与改造前**逐字一致**（沿用内置基线，等用户
+      自己去点表页配）。这条向后兼容是刻意的：老客户的建台习惯不该被改。
+    """
     did = str(body.get("device_id") or "").strip()
     if not did or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z_-]{0,31}", did):
         raise ApiError("设备号只允许字母数字与 _ -，且以字母数字开头（1..32 位）", 400)
@@ -2441,17 +2650,264 @@ def h_device_create(conn, query, body, user, params) -> tuple[int, dict]:
     if dtype not in ("PCS", "BMS", "METER", "PV", "TRANSFORMER", "LOAD", "GATEWAY"):
         raise ApiError(
             "设备类型应为 PCS/BMS/METER/PV/TRANSFORMER/LOAD/GATEWAY", 400)
-    conn.execute(
-        "INSERT INTO device(device_id, device_type, manufacturer, model,"
-        " rated_power_kw, capacity_kwh, status, location, note)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
-        (did, dtype, body.get("manufacturer"), body.get("model"),
-         body.get("rated_power_kw"), body.get("capacity_kwh"),
-         "offline", body.get("location"), body.get("note")))
-    conn.commit()
-    auth.audit(conn, user["username"], "device_create", did, dtype)
-    return 201, {"ok": True, "device": emsdb.query_one(
+
+    # ---- 可选：按型号模板建台 ----
+    tid = str(body.get("template_id") or "").strip()
+    tpl = rows = None
+    if tid:
+        import metertpl
+        try:
+            tpl = metertpl.get(conn, tid)
+            rows = metertpl.points_for_device(conn, tid)
+        except metertpl.MeterTplError as e:
+            raise ApiError(e.message, e.status)
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    who = user["username"] if user else "-"
+    manufacturer = body.get("manufacturer") or (tpl["vendor"] if tpl else None)
+    model = body.get("model") or (tpl["model"] if tpl else None)
+
+    prev = _file_snapshot((pointmap.device_path(did),)) if rows else {}
+    try:
+        conn.execute(
+            "INSERT INTO device(device_id, device_type, manufacturer, model,"
+            " rated_power_kw, capacity_kwh, status, location, note)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (did, dtype, manufacturer, model,
+             body.get("rated_power_kw"), body.get("capacity_kwh"),
+             "offline", body.get("location"), body.get("note")))
+
+        if rows:
+            # 点表与台账在**同一个事务**里：只建台账不带点表，用户会以为
+            # "选型号就已经配好了"，再去点表页看到的是空白。
+            saved = pointmap.save(did, rows, {
+                "device_id": did, "host": "-", "port": "-", "unit_id": "-",
+                "saved_at": now, "username": who,
+            })
+            conn.execute("DELETE FROM device_point_map WHERE device_id = ?", (did,))
+            emsdb.executemany(conn, pointmap.DB_INSERT_SQL,
+                              pointmap.to_db_rows(did, rows))
+            conn.execute(
+                "INSERT INTO device_conn(device_id, protocol, host, port,"
+                " unit_id, point_map_path, point_map_rows, point_map_saved_at,"
+                " updated_at, enabled)"
+                " VALUES(?,?,?,?,?,?,?,?,?,0)"
+                " ON CONFLICT(device_id) DO UPDATE SET"
+                "   protocol = excluded.protocol,"
+                "   point_map_path = excluded.point_map_path,"
+                "   point_map_rows = excluded.point_map_rows,"
+                "   point_map_saved_at = excluded.point_map_saved_at,"
+                "   updated_at = excluded.updated_at",
+                (did, tpl["protocol"], None, int(tpl["default_port"]),
+                 int(tpl["default_unit"]), saved["path"], len(rows), now, now))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        if prev:
+            _file_restore(prev)
+        if isinstance(e, ApiError):
+            raise
+        raise ApiError(f"建台失败，已整体回滚：{e}", 500)
+
+    auth.audit(conn, who, "device_create", did,
+               f"{dtype}" + (f" template={tid}" if tid else ""))
+    out = {"ok": True, "device": emsdb.query_one(
         conn, "SELECT * FROM device WHERE device_id = ?", (did,))}
+    if tpl:
+        out["template"] = {"template_id": tpl["template_id"],
+                           "vendor": tpl["vendor"], "model": tpl["model"],
+                           "points": len(rows)}
+    return 201, out
+
+
+# ---------------------------------------------------------------------
+# 厂家型号模板库（v1.10，需求②）
+#
+# 为什么单独一组接口而不是挂在 /api/devices 下：
+#   模板是**跨设备**的：一款型号可以建 N 台。挂在设备下会让"删掉那台设备
+#   要不要删模板"变成一个说不清的问题。
+# ---------------------------------------------------------------------
+def h_meter_templates(conn, query, body, user, params) -> tuple[int, dict]:
+    """GET /api/meter-templates —— 模板列表（不含点表行）。
+
+    ★ 不带点表：一份 32 行 × 几十份会把列表页拖成几 MB。
+      要看某份的点表走 GET /api/meter-templates/<id>。
+    """
+    import metertpl
+    items = metertpl.list_all(conn)
+    return 200, {"ok": True, "templates": items, "count": len(items),
+                 # 前端建台弹层直接拿这个填下拉，不用硬编码字段名
+                 "defaults": {"protocol": "modbus_tcp", "default_port": 502,
+                              "default_unit": 1}}
+
+
+def h_meter_template(conn, query, body, user, params) -> tuple[int, dict]:
+    """GET /api/meter-templates/<id> —— 单份模板（含点表）。"""
+    import metertpl
+    try:
+        return 200, {"ok": True, "template": metertpl.get(
+            conn, params["template_id"])}
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+
+
+def h_meter_templates_assemble(conn, query, body, user, params) -> tuple[int, dict]:
+    """POST /api/meter-templates/assemble —— 多份档模板按 idx 拼成站级 32 行视图。
+
+    body: {'template_ids': [id1, id2, ...]}
+    只读模板库、不建台、不改设备点表——产出是「哪些点有了、哪些没接」的对账视图。
+    冲突（同一 idx 被两份模板占据）返回 409，不静默取其一。
+    """
+    import metertpl
+    ids = body.get("template_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ApiError("需要 template_ids（非空数组）", 400)
+    try:
+        view = metertpl.assemble(conn, [str(x) for x in ids])
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+    return 200, {"ok": True, "view": view,
+                 "provided": view["provided"], "missing": view["missing"],
+                 "conflicts": len(view["conflicts"])}
+
+
+def h_meter_template_create(conn, query, body, user, params) -> tuple[int, dict]:
+    """POST /api/meter-templates —— 新建（或显式覆盖）一份模板。"""
+    import metertpl
+    who = user["username"] if user else "-"
+    replace = str(body.get("replace") or "").lower() in ("1", "true", "yes")
+    try:
+        t = metertpl.create(conn, body, who, replace=replace)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, who, "meter_template_create", t["template_id"],
+               f"{t['vendor']} {t['model']} points={len(t['points'])}")
+    return 201, {"ok": True, "template": t}
+
+
+def h_meter_template_import(conn, query, body, user, params) -> tuple[int, dict]:
+    """POST /api/meter-templates/import —— 导入一份现成的模板 JSON 文件入库。
+
+    ★ 与 POST /api/meter-templates 的区别只在**入口**：这个文件可能来自
+      另一台机器（make_template.py --out）、或本系统详情接口导出——后者
+      的点表列名是 `table_kind`，而入库契约是 `table`。不归一化就会出现
+      "导出的文件导不回去"，而且报错在字段层，用户看不懂。
+
+    ★ 校验 / 覆盖 / 上限 / 审计后段全部走 metertpl.create，与 PDF 向导
+      入库、直接建模板**同一套判据**——不另写一套校验（两套必走样）。
+    覆盖默认关：顶掉一份现场正在用的模板，比多一份难查得多。
+    """
+    import metertpl
+    who = user["username"] if user else "-"
+    if not isinstance(body, dict) or not body:
+        raise ApiError("导入内容为空或不是 JSON 对象", 400)
+    replace = str(body.get("replace") or "").lower() in ("1", "true", "yes")
+    # 详情接口导出 → 入库：列名 table_kind → table（只认这一处差异）。
+    # 保留原字段名不影响 validate_meta（它按白名单取字段），只处理点表行。
+    raw_pts = body.get("points")
+    if isinstance(raw_pts, list):
+        fixed = []
+        for row in raw_pts:
+            if isinstance(row, dict) and "table" not in row and "table_kind" in row:
+                row = dict(row)
+                row["table"] = row.pop("table_kind")
+            fixed.append(row)
+        body = dict(body)
+        body["points"] = fixed
+    try:
+        t = metertpl.create(conn, body, who, replace=replace)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, who, "meter_template_import", t["template_id"],
+               f"{t['vendor']} {t['model']} role={t['role']} "
+               f"points={len(t['points'])} replace={replace}")
+    return 201, {"ok": True, "template": t,
+                 "note": "已按导入文件入库；已建好的设备不会被改动，"
+                         "需要同步请用「按模板重建点表」"}
+
+
+def h_meter_template_update(conn, query, body, user, params) -> tuple[int, dict]:
+    """PUT /api/meter-templates/<id> —— 改模板。
+
+    ★ 明确不影响已建好的设备：现场往往已经按旧表调试过，静默改会让
+      "昨天还对的读数"今天变成错的，而且没有任何记录。
+      要同步到设备，走「按模板重建点表」这个显式动作。
+    """
+    import metertpl
+    who = user["username"] if user else "-"
+    try:
+        t = metertpl.update(conn, params["template_id"], body, who)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, who, "meter_template_update", t["template_id"],
+               f"{t['vendor']} {t['model']} points={len(t['points'])}")
+    return 200, {"ok": True, "template": t,
+                 "note": "已建好的设备不会被改动；需要同步请用「按模板重建点表」"}
+
+
+def h_meter_template_delete(conn, query, body, user, params) -> tuple[int, dict]:
+    """DELETE /api/meter-templates/<id> —— 删模板（已建好的设备不受影响）。"""
+    import metertpl
+    who = user["username"] if user else "-"
+    try:
+        info = metertpl.delete(conn, params["template_id"])
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, who, "meter_template_delete", info["deleted"],
+               f"{info['vendor']} {info['model']} devices={info['devices_referencing']}")
+    return 200, {"ok": True, "deleted": info} 
+
+
+def h_device_points_from_template(conn, query, body, user, params) -> tuple[int, dict]:
+    """POST /api/devices/<id>/point-map/from-template —— 按模板重建这台设备的点表。
+
+    这是模板 → 设备的**显式**同步动作（改模板不会自动改设备）。
+    与手填点表走同一条落盘路径（`pointmap.save` + `device_point_map` 全量替换），
+    所以 13/ 读到的仍是那一份 `<设备号>.csv`，不存在两套文件格式。
+    """
+    import metertpl
+    did = params["device_id"]
+    _device_or_404(conn, did)
+    tid = str(body.get("template_id") or "").strip()
+    if not tid:
+        raise ApiError("需要 template_id", 400)
+    try:
+        rows = metertpl.points_for_device(conn, tid)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    who = user["username"] if user else "-"
+    target = pointmap.device_path(did)
+    prev = _file_snapshot((target, pointmap.active_path(),
+                           connconf.conn_path_for(did)))
+    try:
+        saved = pointmap.save(did, rows, {
+            "device_id": did,
+            "host": (_conn_row(conn, did) or {}).get("host") or "-",
+            "port": (_conn_row(conn, did) or {}).get("port") or "-",
+            "unit_id": (_conn_row(conn, did) or {}).get("unit_id") or "-",
+            "saved_at": now, "username": who + f"（模板 {tid}）",
+        })
+        conn.execute("DELETE FROM device_point_map WHERE device_id = ?", (did,))
+        emsdb.executemany(conn, pointmap.DB_INSERT_SQL,
+                          pointmap.to_db_rows(did, rows))
+        conn.execute(
+            "UPDATE device_conn SET point_map_path = ?, point_map_rows = ?,"
+            " point_map_saved_at = ?, updated_at = ? WHERE device_id = ?",
+            (saved["path"], len(rows), now, now, did))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        _file_restore(prev)
+        if isinstance(e, ApiError):
+            raise
+        raise ApiError(f"按模板重建点表失败，已整体回滚：{e}", 500)
+
+    auth.audit(conn, who, "point_map_from_template", did,
+               f"template={tid} rows={len(rows)}")
+    return 200, {"ok": True, "saved": saved, "template_id": tid,
+                 "rows": len(rows), "summary": _pm_summary(rows)}
 
 
 # ---------------------------------------------------------------------
@@ -2570,8 +3026,340 @@ def h_sim_run_delete(conn, query, body, user, params) -> tuple[int, dict]:
         raise ApiError(str(e), 400)
 
 
+
+# ---------------------------------------------------------------------
+# 策略与运维配置中心（schema v1.9）
+#
+# 12 项能力的业务实现全部在 opsconfig.py，这里只做 HTTP 边界：
+#   * ConfigError 是可预期的用户输入错误 → 400，不能冒泡成 500；
+#   * 所有写操作进审计链（auth.audit），与平台既有写接口同一口径；
+#   * 只读接口 viewer，写接口 operator。
+# ---------------------------------------------------------------------
+def h_ops_overview(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, opsconfig.list_all(conn)
+
+
+def h_ops_policy_upsert(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = opsconfig.policy_upsert(
+            conn, str(body.get("kind") or ""), body.get("item") or {},
+            user["username"])
+        auth.audit(conn, user["username"], "ops_policy_upsert",
+                   res["kind"] + "/" + res["id"],
+                   str(res["item"].get("name", ""))[:200])
+        return 200, res
+    except opsconfig.ConfigError as e:
+        return 400, {"error": e.message}
+
+
+def h_ops_policy_delete(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        kind = str(q1(query, "kind") or body.get("kind") or "")
+        rid = str(q1(query, "id") or body.get("id") or "")
+        res = opsconfig.policy_delete(conn, kind, rid)
+        auth.audit(conn, user["username"], "ops_policy_delete",
+                   kind + "/" + rid, "")
+        return 200, res
+    except opsconfig.ConfigError as e:
+        return 400, {"error": e.message}
+
+
+def h_ops_config_set(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = opsconfig.config_set(conn, body, user["username"])
+        auth.audit(conn, user["username"], "ops_config_set", "ops_config",
+                   json.dumps(res["changed"], ensure_ascii=False)[:300])
+        return 200, res
+    except opsconfig.ConfigError as e:
+        return 400, {"error": e.message}
+
+
+def h_ops_review(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, opsconfig.review(conn, query)
+
+
+def h_ops_alarm_ack(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = opsconfig.ack_alarms(conn, body, user["username"])
+        auth.audit(conn, user["username"], "ops_alarm_ack",
+                   ",".join(str(i) for i in res["ids"]), res["note"][:200])
+        return 200, res
+    except opsconfig.ConfigError as e:
+        return 400, {"error": e.message}
+
+
+def h_ops_tou_header(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = opsconfig.tou_header(conn, str(q1(query, "tpl") or ""))
+        auth.audit(conn, user["username"], "ops_tou_export", res["tpl_id"],
+                   json.dumps(res["prices"], ensure_ascii=False))
+        return 200, res
+    except opsconfig.ConfigError as e:
+        return 400, {"error": e.message}
+
+
+def h_ops_ota_precheck(conn, query, body, user, params) -> tuple[int, dict]:
+    cfg = opsconfig.ota_precheck_json(conn)
+    auth.audit(conn, user["username"], "ops_precheck_export", "ota/precheck.json",
+               json.dumps(cfg, ensure_ascii=False))
+    return 200, {"__raw__": True,
+                 "body": json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+                 "filename": "precheck.json",
+                 "content_type": "application/json; charset=utf-8"}
+
+
+# ---------------------------------------------------------------------
+# 需求响应 VPP 场景包（v1.12）—— 业务实现全在 dr.py，这里只做 HTTP 边界：
+#   * DrError（可预期输入错误）→ 400，不冒泡成 500；
+#   * 写操作进审计链；只读 viewer，写 operator。
+# ---------------------------------------------------------------------
+def h_dr_overview(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, dr.overview(conn)
+
+
+def h_dr_events(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, {"events": dr.list_events(conn)}
+
+
+def h_dr_event_create(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = dr.create_event(conn, body, user["username"])
+        auth.audit(conn, user["username"], "dr_event_create", res["event_id"],
+                   json.dumps({"aggregate_mw": res["aggregate_mw"],
+                               "regulation_mw": res["regulation_mw"]},
+                              ensure_ascii=False))
+        return 200, res
+    except dr.DrError as e:
+        return 400, {"error": e.message}
+
+
+def h_dr_event_detail(conn, query, body, user, params) -> tuple[int, dict]:
+    ev = dr.get_event(conn, params["event_id"])
+    if not ev:
+        return 404, {"error": "事件不存在"}
+    return 200, {"event": ev, "samples": dr.list_samples(conn, params["event_id"]),
+                 "settlement": dr.get_settlement(conn, params["event_id"])}
+
+
+def h_dr_event_status(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = dr.set_event_status(
+            conn, params["event_id"], str(body.get("status") or ""))
+        auth.audit(conn, user["username"], "dr_event_status", params["event_id"],
+                   str(res["status"]))
+        return 200, res
+    except dr.DrError as e:
+        return 400, {"error": e.message}
+
+
+def h_dr_sample_add(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = dr.add_sample(conn, params["event_id"], body)
+        return 200, res
+    except dr.DrError as e:
+        return 400, {"error": e.message}
+
+
+def h_dr_settle(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = dr.settle(conn, params["event_id"], user["username"])
+        auth.audit(conn, user["username"], "dr_settle", params["event_id"],
+                   json.dumps({"passed": res["passed"],
+                               "response_time_s": res["response_time_s"],
+                               "max_dev_pct": res["max_dev_pct"]},
+                              ensure_ascii=False))
+        return 200, res
+    except dr.DrError as e:
+        return 400, {"error": e.message}
+
+
+# ---------------------------------------------------------------------
+# 智算功率协同包（v1.13）
+# ---------------------------------------------------------------------
+def h_compute_overview(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, compute.overview(conn)
+
+
+def h_compute_samples(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, {"samples": compute.list_load_samples(conn)}
+
+
+def h_compute_sample_add(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        gpu = body.get("gpu_power_kw")
+        if gpu == "":            # 空串按缺测处理，留 NULL 不 0 填充
+            gpu = None
+        res = compute.add_load_sample(
+            conn, str(body.get("sample_id") or ""),
+            body.get("ts"), gpu, str(body.get("source") or ""),
+            body.get("granularity_s"), str(body.get("note") or ""))
+        auth.audit(conn, user["username"], "compute_sample_add",
+                   str(body.get("sample_id") or ""),
+                   f"gpu_power_kw={res['gpu_power_kw']} source={res['source']}")
+        return 200, res
+    except compute.ComputeError as e:
+        return 400, {"error": e.message}
+
+
+def h_compute_envelopes(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, {"envelopes": compute.list_envelopes(conn)}
+
+
+def h_compute_envelope_build(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = compute.build_envelope(
+            conn, str(body.get("envelope_id") or ""),
+            body.get("ts"), body.get("raw_target_kw"), body.get("prev_kw"),
+            body.get("ramp_kw_per_s"), body.get("dt_s"),
+            str(body.get("note") or ""))
+        auth.audit(conn, user["username"], "compute_envelope_build",
+                   str(body.get("envelope_id") or ""),
+                   json.dumps({"raw": res["raw_target_kw"],
+                               "limited": res["limited_kw"],
+                               "applied": res["applied"]}, ensure_ascii=False))
+        return 200, res
+    except compute.ComputeError as e:
+        return 400, {"error": e.message}
+
+
+# ---------------------------------------------------------------------
+# VPP 完整化：资源档案 + 负荷预测（v1.14）
+# ---------------------------------------------------------------------
+def h_vppres_overview(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, vpp_resource.overview(conn)
+
+
+def h_vppres_resources(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, {"resources": vpp_resource.list_resources(conn)}
+
+
+def h_vppres_resource_add(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        res = vpp_resource.register_resource(
+            conn, str(body.get("resource_id") or ""), str(body.get("name") or ""),
+            str(body.get("resource_type") or "unknown"), body.get("capacity_mw"),
+            str(body.get("device_id") or ""), str(body.get("note") or ""))
+        auth.audit(conn, user["username"], "vpp_resource_add",
+                   str(body.get("resource_id") or ""),
+                   f"capacity_mw={res['capacity_mw']} type={res['resource_type']}")
+        return 200, res
+    except vpp_resource.VppResourceError as e:
+        return 400, {"error": e.message}
+
+
+def h_vppres_forecasts(conn, query, body, user, params) -> tuple[int, dict]:
+    return 200, {"forecasts": emsdb.query(
+        conn, "SELECT * FROM vpp_forecast ORDER BY target_ts DESC LIMIT 100")}
+
+
+def h_vppres_forecast_add(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        pred = body.get("pred_kw")
+        if pred == "":
+            pred = None
+        res = vpp_resource.add_forecast(
+            conn, str(body.get("forecast_id") or ""), str(body.get("horizon") or ""),
+            body.get("target_ts"), pred, str(body.get("source") or ""))
+        auth.audit(conn, user["username"], "vpp_forecast_add",
+                   str(body.get("forecast_id") or ""),
+                   f"horizon={res['horizon']} pred_kw={res['pred_kw']}")
+        return 200, res
+    except vpp_resource.VppResourceError as e:
+        return 400, {"error": e.message}
+
+
+# ---------------------------------------------------------------------
+# PDF → 点表向导（设备管理页「从 PDF 生成模板」）
+# ---------------------------------------------------------------------
+def h_pdf2meter_upload(conn, query, body, user, params) -> tuple[int, dict]:
+    """上传 PDF 并建立会话。PDF 走 base64 JSON（server.py 只解析 JSON）。"""
+    try:
+        r = pdf2meter.create_session(
+            body.get("filename", ""), body.get("pdf_b64", ""),
+            str(body.get("pages") or ""), str(body.get("password") or ""))
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, user["username"], "pdf2meter_upload", r["session_id"],
+               f"{r['filename']} bytes={r['bytes']}")
+    return 201, r
+
+
+def h_pdf2meter_get(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        return 200, {"session": pdf2meter.get_session(params["sid"])}
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+
+
+def h_pdf2meter_extract(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        r = pdf2meter.extract(params["sid"])
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, user["username"], "pdf2meter_extract", params["sid"],
+               f"rows={r['rows']} skipped={len(r['skipped'])}")
+    return 200, r
+
+
+def h_pdf2meter_qc(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        return 200, pdf2meter.qc(params["sid"])
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+
+
+def h_pdf2meter_skeleton(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        return 200, pdf2meter.skeleton(params["sid"])
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+
+
+def h_pdf2meter_template(conn, query, body, user, params) -> tuple[int, dict]:
+    """出模板：只校验、只落会话文件；真正入库走 POST /api/meter-templates。"""
+    try:
+        return 200, pdf2meter.build_template(params["sid"], body)
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+
+
+def h_pdf2meter_discard(conn, query, body, user, params) -> tuple[int, dict]:
+    try:
+        r = pdf2meter.discard(params["sid"])
+    except pdf2meter.P2MError as e:
+        raise ApiError(e.message, e.status)
+    auth.audit(conn, user["username"], "pdf2meter_discard", params["sid"], "")
+    return 200, r
+
+
 ROUTES: list[Route] = [
     ("GET",  re.compile(r"/api/health"), h_health, None),
+    # 需求响应 VPP 场景包（v1.12）：带 event_id 的具体路径排在集合路径之后无歧义
+    ("GET",  re.compile(r"/api/dr/overview"), h_dr_overview, "viewer"),
+    ("GET",  re.compile(r"/api/dr/events"), h_dr_events, "viewer"),
+    ("POST", re.compile(r"/api/dr/events"), h_dr_event_create, "operator"),
+    ("GET",  re.compile(r"/api/dr/events/(?P<event_id>[\w\-]+)"),
+     h_dr_event_detail, "viewer"),
+    ("PUT",  re.compile(r"/api/dr/events/(?P<event_id>[\w\-]+)/status"),
+     h_dr_event_status, "operator"),
+    ("POST", re.compile(r"/api/dr/events/(?P<event_id>[\w\-]+)/samples"),
+     h_dr_sample_add, "operator"),
+    ("POST", re.compile(r"/api/dr/events/(?P<event_id>[\w\-]+)/settle"),
+     h_dr_settle, "operator"),
+    # 智算功率协同包（v1.13）
+    ("GET",  re.compile(r"/api/compute/overview"), h_compute_overview, "viewer"),
+    ("GET",  re.compile(r"/api/compute/samples"), h_compute_samples, "viewer"),
+    ("POST", re.compile(r"/api/compute/samples"), h_compute_sample_add, "operator"),
+    ("GET",  re.compile(r"/api/compute/envelopes"), h_compute_envelopes, "viewer"),
+    ("POST", re.compile(r"/api/compute/envelopes"), h_compute_envelope_build, "operator"),
+    # VPP 完整化（v1.14）
+    ("GET",  re.compile(r"/api/vpp-resource/overview"), h_vppres_overview, "viewer"),
+    ("GET",  re.compile(r"/api/vpp-resource/resources"), h_vppres_resources, "viewer"),
+    ("POST", re.compile(r"/api/vpp-resource/resources"), h_vppres_resource_add, "operator"),
+    ("GET",  re.compile(r"/api/vpp-resource/forecasts"), h_vppres_forecasts, "viewer"),
+    ("POST", re.compile(r"/api/vpp-resource/forecasts"), h_vppres_forecast_add, "operator"),
     ("POST", re.compile(r"/api/login"), h_login, None),
     ("POST", re.compile(r"/api/logout"), h_logout, None),
     ("GET",  re.compile(r"/api/me"), h_me, None),
@@ -2581,6 +3369,41 @@ ROUTES: list[Route] = [
 
     ("GET",  re.compile(r"/api/devices"), h_devices, "viewer"),
     ("POST", re.compile(r"/api/devices"), h_device_create, "operator"),
+
+    # 厂家型号模板库（v1.10，需求②）：一款型号一份定义，跨设备复用
+    ("GET",  re.compile(r"/api/meter-templates"), h_meter_templates, "viewer"),
+    ("POST", re.compile(r"/api/meter-templates"), h_meter_template_create, "operator"),
+    # ★ assemble 必须排在 detail 之前：assemble 是合法的 \w+，排在后面会被
+    #   /(?P<template_id>[\w\-]+) 抢先匹配成"模板 id=assemble"，报 404。
+    ("POST", re.compile(r"/api/meter-templates/assemble"),
+     h_meter_templates_assemble, "viewer"),
+    ("POST", re.compile(r"/api/meter-templates/import"),
+     h_meter_template_import, "operator"),
+    ("GET",  re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)"),
+     h_meter_template, "viewer"),
+    ("PUT",  re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)"),
+     h_meter_template_update, "operator"),
+    ("DELETE", re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)"),
+     h_meter_template_delete, "operator"),
+    # PDF → 点表向导：会话 + 抽取 + 质检 + 骨架 + 预检出模板 + 丢弃
+    # ★ 最终入库复用上面的 POST /api/meter-templates，不把管理员口令交给前端
+    ("POST", re.compile(r"/api/pdf2meter/sessions"), h_pdf2meter_upload, "operator"),
+    ("GET",  re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)"),
+     h_pdf2meter_get, "operator"),
+    ("DELETE", re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)"),
+     h_pdf2meter_discard, "operator"),
+    ("POST", re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/extract"),
+     h_pdf2meter_extract, "operator"),
+    ("POST", re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/qc"),
+     h_pdf2meter_qc, "operator"),
+    ("POST", re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/skeleton"),
+     h_pdf2meter_skeleton, "operator"),
+    ("POST", re.compile(r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/template"),
+     h_pdf2meter_template, "operator"),
+
+    # 模板 → 设备：显式重建点表（改模板不会自动改设备）
+    ("POST", re.compile(r"/api/devices/(?P<device_id>[\w\-]+)/point-map/from-template"),
+     h_device_points_from_template, "operator"),
 
     # 设备接入（v1.2）—— 具体路径放在 /api/devices/{id} 之前，读起来更清楚
     ("GET",  re.compile(r"/api/devices/(?P<device_id>[\w\-]+)/point-map\.csv"),
@@ -2629,6 +3452,10 @@ ROUTES: list[Route] = [
 
     ("GET",  re.compile(r"/api/alarms/summary"), h_alarm_summary, "viewer"),
     ("GET",  re.compile(r"/api/alarms"), h_alarms, "viewer"),
+    ("GET",  re.compile(r"/api/soe"), h_soe, "viewer"),
+    ("GET",  re.compile(r"/api/ota/status"), h_ota_status, "viewer"),
+    ("GET",  re.compile(r"/api/proc/health"), h_proc_health, "viewer"),
+    ("GET",  re.compile(r"/api/aux-points"), h_aux_points, "viewer"),
 
     ("GET",  re.compile(r"/api/strategies"), h_strategies, "viewer"),
     ("PUT",  re.compile(r"/api/strategies/(?P<strategy_id>[\w\-]+)"),
@@ -2664,11 +3491,21 @@ ROUTES: list[Route] = [
     ("GET",  re.compile(r"/api/audit/verify"), h_audit_verify, "admin"),
     ("GET",  re.compile(r"/api/users"), h_users, "admin"),
     ("POST", re.compile(r"/api/users"), h_user_create, "admin"),
-    ("PUT",  re.compile(r"/api/users/(?P<user_id>\d+)/password"),
+    ("PUT",  re.compile(r"/api/users/(?P<user_id>[\w\-]+)/password"),
      h_user_password, "admin"),
     ("POST", re.compile(r"/api/me/password"), h_me_password, "viewer"),
 
     ("GET",  re.compile(r"/api/export/(?P<kind>\w+)"), h_export, "viewer"),
+
+    # ---- v1.9 策略与运维配置中心（关联对照表 12 项能力）----
+    ("GET",  re.compile(r"/api/ops/overview"), h_ops_overview, "viewer"),
+    ("POST", re.compile(r"/api/ops/policies"), h_ops_policy_upsert, "operator"),
+    ("DELETE", re.compile(r"/api/ops/policies"), h_ops_policy_delete, "operator"),
+    ("PUT",  re.compile(r"/api/ops/config"), h_ops_config_set, "operator"),
+    ("GET",  re.compile(r"/api/ops/review"), h_ops_review, "viewer"),
+    ("POST", re.compile(r"/api/ops/alarms/ack"), h_ops_alarm_ack, "operator"),
+    ("GET",  re.compile(r"/api/ops/export/tou-header"), h_ops_tou_header, "viewer"),
+    ("GET",  re.compile(r"/api/ops/export/ota-precheck"), h_ops_ota_precheck, "viewer"),
 ]
 
 

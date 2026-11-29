@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三维设备视图 · 离线预览</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#080e1a;color:#dce8f8;
+     font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:12px 20px;
+       border-bottom:1px solid #20304a;background:#0b1424}
+header h1{margin:0;font-size:16px;font-weight:650}
+header .sub{color:#7f95b5;font-size:12px}
+.tabs{display:flex;gap:8px}
+.tab{font:13px inherit;color:#a9bedb;background:transparent;border:1px solid #2b3f5e;
+     border-radius:6px;padding:5px 12px;cursor:pointer}
+.tab.on{color:#0a1020;background:#4fc3f7;border-color:#4fc3f7}
+main{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:14px;padding:14px 20px;
+     height:calc(100vh - 120px);min-height:520px}
+#stage{position:relative;min-height:420px;border:1px solid #1d2c46;border-radius:10px;overflow:hidden}
+aside{overflow:auto;border:1px solid #1d2c46;border-radius:10px;padding:14px;background:#0b1424}
+aside h2{margin:0 0 4px;font-size:16px}
+aside .en{color:#7f95b5;font-size:12px;margin-bottom:12px}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid #1a2840;font-size:12.5px}
+.kv span{color:#7f95b5}.kv b{font-weight:600;text-align:right}
+.tip{color:#8ea6c8;font-size:12px;margin-top:12px;line-height:1.7}
+.refs{display:flex;gap:6px;margin-top:14px}
+.refs img{width:32%;border-radius:5px;border:1px solid #2b3f5e;cursor:zoom-in}
+#state{margin:0 20px 8px;font-size:12px;color:#9fe0f0}
+#state.bad{color:#ff8a9c}
+footer{padding:8px 20px 14px;color:#6d82a3;font-size:11.5px}
+#lightbox{position:fixed;inset:0;background:rgba(3,8,18,.92);display:grid;place-items:center;cursor:zoom-out}
+#lightbox img{max-width:94vw;max-height:92vh;border-radius:8px}
+</style>
+</head>
+<body>
+<header>
+  <h1>三维设备视图</h1>
+  <div class="tabs">
+    <button class="tab on" data-scene="site">站级能流</button>
+    <button class="tab" data-scene="cabinet">储能舱剖析</button>
+  </div>
+  <span class="sub">离线预览 · 产品界面里这两张图分别位于「总览 / 大屏总览」与「装配视图」</span>
+</header>
+<div id="state">数据接入中…</div>
+<main>
+  <div id="stage"></div>
+  <aside>
+    <div id="info"><h2>点击设备查看信息</h2><div class="en">左键旋转 · 滚轮缩放 · 右键平移 · 双击复位</div></div>
+    <div class="refs" id="refs">
+      <img src="assets/refs/ess-01.jpg" alt="舱体剖视">
+      <img src="assets/refs/ess-02.jpg" alt="系统分解">
+      <img src="assets/refs/ess-03.jpg" alt="消防透视">
+    </div>
+  </aside>
+</main>
+<footer>造型依据现场设备图；量测来自平台当前数据集，未接入时一律标「未接入」。零外部依赖。</footer>
+<div id="lightbox" hidden><img id="lightboxImg" alt="现场设备图"></div>
+<script src="assets/api.js"></script>
+<script src="assets/orbit3d.js"></script>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const host=$('#stage'), info=$('#info'), stateEl=$('#state');
+let inst=null, scene='site';
+
+function setState(txt,bad){stateEl.textContent=txt;stateEl.classList.toggle('bad',!!bad);}
+function showInfo(id,d){
+  info.replaceChildren();
+  const h2=document.createElement('h2');
+  h2.textContent=d?d.name:'点击设备查看信息';
+  info.appendChild(h2);
+  if(!d)return;
+  const en=document.createElement('div');en.className='en';en.textContent=d.en||'';
+  info.appendChild(en);
+  [['当前读数',d.val||'未接入'],['状态',d.st||'—'],
+   ['关联测点',(d.pts||[]).join(' · ')]].forEach(([k,v])=>{
+    const r=document.createElement('div');r.className='kv';
+    const s=document.createElement('span');s.textContent=k;
+    const b=document.createElement('b');b.textContent=v;
+    r.appendChild(s);r.appendChild(b);info.appendChild(r);
+  });
+  const tip=document.createElement('div');tip.className='tip';tip.textContent=d.note||'';
+  info.appendChild(tip);
+}
+function mount(){
+  if(typeof Orbit3D==='undefined'){
+    host.textContent='三维视图引擎未加载 · 请检查部署目录是否完整';
+    setState('引擎缺失',true);return;
+  }
+  inst=Orbit3D.acquire('preview',host,{scene:scene,onPick:showInfo});
+}
+async function loadData(){
+  if(typeof API==='undefined'){
+    if(inst)inst.update(null,'平台接口客户端未加载 · 请检查部署目录是否完整');
+    setState('平台接口客户端未加载 · 请检查部署目录是否完整',true);return;
+  }
+  try{
+    const ov=await API.overview();
+    if(inst)inst.update(ov);
+    setState('数据已接入 · 平台当前数据集',false);
+  }catch(e){
+    if(inst)inst.update(null);
+    const why=(e&&e.status===404)
+      ? '当前数据集暂无数据 · 请在「设备管理」启动采集或导入数据集'
+      : '数据未接入 · '+((e&&e.message)||'读取失败');
+    setState(why,true);
+  }
+}
+if(typeof API!=='undefined'){
+  API.setUnauthorizedHandler(()=>{
+    if(inst)inst.update(null,'登录状态已失效 · 请返回平台重新登录');
+    setState('登录状态已失效 · 请返回平台重新登录',true);
+  });
+}
+document.querySelectorAll('.tab').forEach(b=>b.addEventListener('click',()=>{
+  scene=b.dataset.scene;
+  document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('on',x===b));
+  if(inst)inst.setScene(scene);
+}));
+document.querySelectorAll('#refs img').forEach(im=>
+  im.addEventListener('click',()=>{$('#lightboxImg').src=im.src;$('#lightbox').hidden=false;}));
+$('#lightbox').addEventListener('click',()=>{$('#lightbox').hidden=true;});
+mount();
+loadData();
+setInterval(loadData,15000);
+</script>
+</body>
+</html>

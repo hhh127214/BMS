@@ -465,6 +465,36 @@ def main() -> int:
             t.ok(os.path.isfile(os.path.join(e2e_root, "log", "supervisor.log")),
                  "H 守护器日志落盘")
 
+        # =============================================================
+        t.section("I 运行态状态落盘（procs.json，平台只读挂载）")
+        # =============================================================
+        root_i = write_root(tmp, [
+            {"name": "w", "args": ["-u", "@FAKE@",
+                                   "w", "30", "1", "0.05"],
+             "ready_pattern": r"\[FAKE\] ready", "ready_timeout_s": 5,
+             "depends_on": []},
+        ])
+        rc, out, log, _ = run_sup(root_i, 2.5)
+        t.eq(rc, 0, "I 退出码 0")
+        status_path = os.path.join(root_i, "log", "procs.json")
+        t.ok(os.path.isfile(status_path), "★ 运行后落 procs.json（观测点）")
+        d = json.load(open(status_path, "r", encoding="utf-8"))
+        t.eq(d.get("supervising"), False, "★ run 结束后 supervising=false（不残留『还在跑』）")
+        t.ok("procs" in d and isinstance(d["procs"], list), "procs.json 结构含 procs 列表")
+        t.ok(any(p.get("name") == "w" for p in d["procs"]),
+             "★ procs 列表含被守护进程 w")
+        # ★ 运行中态的反向守卫：直接 new 一个 Supervisor 并手动 _dump_status，
+        #   验证 snapshot 的 running 语义与 supervising=true（不是恒 false）。
+        cfg_i = SV.load_config(root_i, None)
+        s_i = SV.Supervisor(root_i, cfg_i)
+        snap = s_i._status_snapshot()
+        t.eq(snap["supervising"], True, "★ _status_snapshot 在运行态 supervising=true")
+        t.ok(all("running" in p and "ready" in p and "essential" in p
+                 for p in snap["procs"]), "snapshot 每进程含 running/ready/essential")
+        s_i._dump_status()
+        d2 = json.load(open(status_path, "r", encoding="utf-8"))
+        t.eq(d2.get("supervising"), True, "★ _dump_status 落 supervising=true")
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

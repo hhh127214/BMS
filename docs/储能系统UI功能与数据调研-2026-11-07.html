@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>市面储能系统 UI 功能与数据展示调研 · 2026-11-07</title>
+<style>
+:root{
+  --bg:#0d1218; --bg2:#111821; --panel:#17212c; --panel2:#1c2835;
+  --line:#26333f; --line2:#324452;
+  --ink:#e6edf3; --ink2:#adbdca; --ink3:#7d8d9c;
+  --accent:#4a9eff; --accent2:#7bc3ff;
+  --ok:#3fb950; --warn:#d29922; --bad:#f85149;
+  --purple:#b48cf0; --teal:#39c5a8; --orange:#f0a35e;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:14px;line-height:1.65}
+a{color:var(--accent2);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:1280px;margin:0 auto;padding:0 24px 80px}
+
+/* header */
+header{border-bottom:1px solid var(--line);background:linear-gradient(180deg,#121c26,#0d1218);padding:34px 0 22px;margin-bottom:0}
+h1{margin:0 0 8px;font-size:26px;letter-spacing:.3px}
+.lede{color:var(--ink2);margin:0 0 18px;max-width:900px;font-size:13.5px}
+.stats{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 14px;min-width:110px}
+.stat b{display:block;font-size:20px;color:var(--accent2);line-height:1.2}
+.stat span{font-size:11.5px;color:var(--ink3)}
+.searchbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#q{flex:1;min-width:260px;background:var(--bg2);border:1px solid var(--line2);color:var(--ink);
+  border-radius:8px;padding:10px 14px;font-size:14px;outline:none}
+#q:focus{border-color:var(--accent)}
+.hint{color:var(--ink3);font-size:12px}
+
+/* tabs */
+nav{position:sticky;top:0;z-index:20;background:rgba(13,18,24,.96);backdrop-filter:blur(8px);
+  border-bottom:1px solid var(--line);display:flex;gap:2px;overflow-x:auto;padding:0 24px;margin-bottom:24px}
+nav button{background:none;border:0;border-bottom:2px solid transparent;color:var(--ink3);
+  padding:13px 16px;font-size:13.5px;cursor:pointer;white-space:nowrap;font-family:inherit}
+nav button:hover{color:var(--ink)}
+nav button.on{color:var(--accent2);border-bottom-color:var(--accent)}
+
+section{display:none} section.on{display:block}
+h2{font-size:19px;margin:4px 0 6px}
+h3{font-size:15px;margin:26px 0 10px;color:var(--accent2);border-left:3px solid var(--accent);padding-left:10px}
+.sub{color:var(--ink3);font-size:12.5px;margin:0 0 16px}
+
+.note{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--warn);
+  border-radius:6px;padding:12px 16px;margin:14px 0;font-size:13px;color:var(--ink2)}
+.note.ok{border-left-color:var(--ok)} .note.info{border-left-color:var(--accent)}
+.note b{color:var(--ink)}
+
+/* cards grid */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:14px 16px}
+.card:hover{border-color:var(--line2)}
+.card h4{margin:0 0 6px;font-size:14px;color:var(--ink)}
+.card .meta{font-size:11.5px;color:var(--ink3);margin-bottom:8px}
+.card p{margin:0 0 8px;font-size:12.5px;color:var(--ink2)}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.chip{background:var(--panel2);border:1px solid var(--line2);color:var(--ink2);
+  border-radius:4px;padding:2px 7px;font-size:11px}
+.chip.a{color:var(--accent2);border-color:#2d5836;background:#12251c}
+.chip.v{color:var(--ok);border-color:#2b5233;background:#122219}
+.chip.q{color:var(--warn);border-color:#57451f;background:#241d10}
+
+/* tables */
+table{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--panel);
+  border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th{background:var(--panel2);color:var(--ink2);text-align:left;padding:9px 12px;
+  font-weight:600;font-size:12px;border-bottom:1px solid var(--line2);white-space:nowrap}
+td{padding:8px 12px;border-bottom:1px solid var(--line);color:var(--ink2);vertical-align:top}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:#1b2733}
+td b{color:var(--ink);font-weight:600}
+.mono{font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:11.5px}
+.tag{display:inline-block;border-radius:4px;padding:1px 7px;font-size:11px;white-space:nowrap}
+.t-yes{background:#12251c;color:var(--ok);border:1px solid #2b5233}
+.t-part{background:#241d10;color:var(--warn);border:1px solid #57451f}
+.t-no{background:#2a1618;color:var(--bad);border:1px solid #5a2a2c}
+.t-info{background:#12202e;color:var(--accent2);border:1px solid #264a6b}
+
+/* link list */
+.lk{display:flex;gap:10px;align-items:flex-start;background:var(--panel);border:1px solid var(--line);
+  border-radius:7px;padding:10px 13px;margin-bottom:7px}
+.lk:hover{border-color:var(--line2);background:var(--panel2)}
+.lk .n{flex:1;min-width:0}
+.lk .t{font-size:13px;color:var(--ink);font-weight:600;word-break:break-all}
+.lk .u{font-size:11px;color:var(--ink3);word-break:break-all;margin-top:2px}
+.lk .d{font-size:11.5px;color:var(--ink2);margin-top:3px}
+.lk .badge{font-size:10.5px;padding:2px 7px;border-radius:4px;white-space:nowrap;flex-shrink:0}
+.b-v{background:#12251c;color:var(--ok);border:1px solid #2b5233}
+.b-q{background:#241d10;color:var(--warn);border:1px solid #57451f}
+.empty{color:var(--ink3);padding:30px;text-align:center;font-size:13px}
+.foot{margin-top:40px;padding-top:18px;border-top:1px solid var(--line);color:var(--ink3);font-size:12px}
+ul.tight{margin:6px 0 0;padding-left:20px;color:var(--ink2);font-size:12.5px}
+ul.tight li{margin:3px 0}
+.kv{display:grid;grid-template-columns:120px 1fr;gap:6px 12px;font-size:12.5px;color:var(--ink2)}
+.kv b{color:var(--ink3);font-weight:500}
+@media(max-width:700px){.wrap{padding:0 14px 60px}header{padding:24px 14px 18px}nav{padding:0 14px}}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <h1>市面储能系统 UI · 功能与数据展示调研</h1>
+    <p class="lede">面向工商业储能 EMS / BESS 监控平台的界面功能盘点。覆盖国内外 <b>30+ 厂商/开源项目</b>、<b>10 大功能域</b>、
+    <b>70+ 监视数据项</b>、<b>12 项标准判据</b>，并给出与本项目 <span class="mono">15/</span> 现有 11 个页面的逐项对照。
+    资料采集于 2026-11-07，链接按「本轮检索亲自命中 / 调研检索所得」分级标注。</p>
+    <div class="stats" id="stats"></div>
+    <div class="searchbar">
+      <input id="q" placeholder="搜索功能、数据项、厂商、标准号…（跨全部页签过滤）">
+      <span class="hint">支持关键词即时过滤；点链接会在新标签打开</span>
+    </div>
+  </div>
+</header>
+
+<nav id="tabs">
+  <button data-s="feat" class="on">① 功能全景</button>
+  <button data-s="metric">② 数据项对账表</button>
+  <button data-s="product">③ 产品图鉴</button>
+  <button data-s="links">④ 网站清单（可点开）</button>
+  <button data-s="gap">⑤ 与 15/ 对照缺口</button>
+  <button data-s="std">⑥ 规范判据</button>
+</nav>
+
+<div class="wrap">
+
+<section id="feat" class="on">
+  <h2>功能全景：市面储能 UI 的 10 大功能域</h2>
+  <p class="sub">按「一个完整 EMS 前端通常划成哪些模块」归并。每条标注典型出处，便于追到原始产品。点击页签上方的搜索框可过滤。</p>
+  <div id="featBody"></div>
+</section>
+
+<section id="metric">
+  <h2>数据项对账表：界面上到底该显示什么</h2>
+  <p class="sub">来源 = 各厂商手册的监视点清单 + GB/T 42726 / 36547 / 34120 / IEC 61850 / SunSpec 信息模型。「15/ 现状」列是对本项目前端代码的实查结果，不是推测。</p>
+  <div class="note info"><b>口径说明：</b>「已定义」= 点表/装配视图里有这个点的定义与说明，但界面上没有对应的<b>实时运行值看板</b>；「有」= 页面真的画了数值或图表。这两者不能混为一谈 —— 注释里承诺的行为不等于代码实际呈现的行为。</div>
+  <div id="metricBody"></div>
+</section>
+
+<section id="product">
+  <h2>产品图鉴：30+ 平台逐个拆</h2>
+  <p class="sub">每张卡列：功能模块、显示的数据项、可直接打开的链接。<span class="tag t-yes">已核验</span> = 本轮检索亲自命中的 URL；<span class="tag t-part">待核验</span> = 调研检索所得，打开前建议确认。</p>
+  <div id="prodFilter" class="chips" style="margin-bottom:14px"></div>
+  <div id="prodBody" class="grid"></div>
+</section>
+
+<section id="links">
+  <h2>网站清单：能直接打开看界面的资源</h2>
+  <p class="sub">按「最值得先看」排序在前面单独成组。⭐ = 本轮检索亲自命中；其余为调研检索所得。PDF/手册类最实用 —— 里面有真实界面截图和逐页功能说明。</p>
+  <div id="linkFilter" class="chips" style="margin-bottom:14px"></div>
+  <div id="linkBody"></div>
+</section>
+
+<section id="gap">
+  <h2>与本项目 15/ 的对照缺口矩阵</h2>
+  <p class="sub">现有导航（<span class="mono">15/assets/app.js:32-42</span>）共 11 页：总览 / 实时监控 / 历史曲线 / 告警中心 / 策略配置 / 收益分析 / 报表系统 / 装配视图 / 一次接线图 / 设备管理 / 用户与权限。</p>
+
+  <div class="note ok"><b>判断一 · 我们的底子比想象中好。</b>「装配视图」的 4 部位 18 部件 87 测点爆炸图、「一次接线图」的潮流方向感知、收益分析里把电池衰减成本与等效循环算进去 —— 这三项在市面商业产品里并不常见，多数产品只有站级 KPI 和能流图。</div>
+  <div class="note"><b>判断二 · 最集中的缺口是「后端有、前端没装门把手」。</b>本项目 <span class="mono">22/</span> 已有完整 OTA 升级器、<span class="mono">19/</span> 有 supervisor 进程守护、<span class="mono">20/</span> 有告警 SOE、<span class="mono">17/</span> 点表里有 111-133 号辅助系统点（消防 11 / 空调 7 / 安防 2 / 开关 3）—— 但前端<b>没有对应页面</b>。这与前两轮修掉的「强制改密」「管理员重置口令」是同一类接缝，且是<b>成本最低</b>的一类：数据已在库里，只差呈现。</div>
+  <div class="note"><b>判断三 · 行业共识恰好印证了本项目的纪律。</b>领祺科技在监控平台设计里明确写：「对暂未采集到的数据字段，应<b>显式显示缺失</b>，比用默认零值填充更能反映真实状态，避免数据看起来正常而漏掉故障」。这与本项目反复强调的「允许非零的设计量不能用恒零断言」「静默失败是头号敌人」是同一条 —— 也正是 <span class="mono">latest_realtime</span> 恒 null 那个挂账项的正确处置方向。</div>
+  <div class="note info"><b>一处口径修正（对上一轮的更正）：</b>上轮说「Word/PDF 套版缺失」不够准确。报表页 <span class="mono">pages.js:1198</span> 已有 <span class="mono">window.print()</span> 的「打印 / 存为 PDF」按钮，<span class="mono">app.css:664</span> 还专门注释了为什么用浏览器打印而非自己生成 PDF。所以<b>PDF 已经有</b>；真正缺的是<b>服务器侧生成可归档的套版 Word/PDF 文件</b>（<span class="mono">h_export</span> 目前只出 CSV 四种）。</div>
+
+  <div id="gapBody"></div>
+</section>
+
+<section id="std">
+  <h2>规范判据：「该显示什么」不是拍脑袋</h2>
+  <p class="sub">下面这些是上面数据项清单的依据。做界面字段取舍时能直接引用条文，而不是「别人家都有」。</p>
+  <div id="stdBody"></div>
+  <h3>调研方法与其局限</h3>
+  <div class="card">
+    <div class="kv">
+      <b>检索范围</b><span>中英文混合检索，覆盖厂商官网/产品手册 PDF/行业媒体/标准原文/开源项目文档，共 3 路并行调研 + 4 轮补充检索</span>
+      <b>链接分级</b><span>⭐ 本轮 WebSearch/WebFetch 亲自命中的结果；无标记者为调研代理检索所得，未逐条打开复核，可能失效或为聚合站</span>
+      <b>未覆盖</b><span>比亚迪、宁德时代、亿纬、中天科技、特变电工、金盘科技的界面级资料未获得；Siemens/ABB 具体储能 HMI 页未直接命中；部分深层产品页标注「待核实」</span>
+      <b>数据项实查</b><span>缺口矩阵的「15/ 现状」列基于对 <span class="mono">app.js / pages.js / assembly.js / ui.js / api.js / 14/src/api.py</span> 的逐项检索，未凭记忆判定</span>
+    </div>
+  </div>
+</section>
+
+<div class="foot">
+  调研日期 2026-11-07 · 生成位置 <span class="mono">docs/储能系统UI功能与数据调研-2026-11-07.html</span> · 单文件、零外部依赖、可离线打开<br>
+  所有外链均为第三方站点，内容以对方当前页面为准；标准条文以正式发布版本为准，征求意见稿已标注。
+</div>
+
+</div>
+
+<script>
+/* ===================== 数据 ===================== */
+const FEATURES = [
+ // 1 总览驾驶舱
+ ['总览 / 驾驶舱','全站 KPI 卡','额定功率/容量、当前充放电功率、SOC、在线状态、当日/累计电量、待处理告警数','阳光 iSolarCloud、远景 EnOS、领祺、图扑、Nokto'],
+ ['总览 / 驾驶舱','动态能量流图','PV / 电网 / 电池 / 负载 四路，箭头随充放电与购售电翻转','Tesla、OpenEMS、Home Assistant、阳光、KSTAR、Nokto'],
+ ['总览 / 驾驶舱','一次接线图 + 拓扑着色','动态拓扑分析，按断路器实时状态给带电/停电/接地着色，支持下钻','power-scada EMS、Schneider EcoSUI、南瑞'],
+ ['总览 / 驾驶舱','2.5D / 3D 场站模型','电池舱余量 3D 热力图、充放电线路动效、无人机巡检、天气模拟','图扑 HT、阳光 2.5D'],
+ ['总览 / 驾驶舱','大屏轮播','概览/光伏/储能/充电多页签，30s / 60s / 不轮播，轮播时长可配','阳光 iSolarCloud 工商业储能单站大屏'],
+ ['总览 / 驾驶舱','自定义仪表盘','长按拖拽功能块、改名、换指标、换图表、切场景配图、上传自定义 logo','阳光 iSolarCloud、Stem PowerTrack、AutoGrid'],
+ ['总览 / 驾驶舱','社会贡献 / 环保指标','CO2 减排量、等效植树、社会贡献卡片','阳光 iSolarCloud、Enphase、领祺'],
+ ['总览 / 驾驶舱','安全运行天数','累计无故障运行天数 + 当前总有功 + 精确到毫秒的时标','power-scada 储能 EMS'],
+ // 2 实时监视
+ ['实时监视','设备树 + 指标列表','按设备定位、分组筛选、状态着色、阈值高亮，一次完成「查设备→看指标→判状态」','领祺、华为 FusionSolar'],
+ ['实时监视','PCS 监视','交/直流断路器状态、直流电压电流功率、三相交流电压电流、充放电信息、频率、模块温度、报警故障码','power-scada、安科瑞、图扑'],
+ ['实时监视','BMS 监视','SOC/SOH、簇电压电流功率、最高/最低单体电压、压差、最高/最低温度、温差、绝缘电阻、均衡状态、循环次数','安科瑞、图扑、许继、Nokto'],
+ ['实时监视','储能室 / 电池舱监视','舱级运行状态、功率、SOC、SOH、告警，可下钻到簇 / 模组 / 电芯','power-scada、华为、Wärtsilä GEMS、Nokto'],
+ ['实时监视','电芯级数据访问','cell 级电压温度，每秒数万点；电芯均衡与 SOC 校准','Wärtsilä GEMS、Nokto、Fluence'],
+ ['实时监视','电表 / 并网点','正反向有功无功、尖峰平谷分时电量、需量、电压电流频率、谐波 THD、功率因数','安科瑞、GB/T 36547'],
+ ['实时监视','变压器 / 配电房','变压器负载率、扩容保护、台区监视、防逆流限值','固德威、国内 EMS 通用'],
+ ['实时监视','辅助系统（消防）','烟感/温感/可燃气体浓度、灭火执行、报警指示、通风排烟、消防联动状态','安科瑞、图扑、KSTAR（HVAC/FFS）'],
+ ['实时监视','辅助系统（环境）','空调/液冷温湿度与运行状态、水浸、门禁、UPS、视频、气象站','安科瑞、图扑、KSTAR、领祺'],
+ ['实时监视','组串 / 面板级','逐组串电压电流功率、面板级颜色地图快速定位单板故障、智能 IV 曲线诊断','领祺、Enphase、SolarEdge、阳光 Smart IV'],
+ ['实时监视','显式「数据缺失」态','未采集到的字段显示缺失，不用 0 或未经验证的值填充（避免看起来正常而漏故障）','领祺科技'],
+ ['实时监视','通信状态','设备通信状态、采集器状态、数据通道心跳、stale 判定','全行业通用；GB/T 34120'],
+ // 3 曲线历史
+ ['曲线与历史','多测点趋势','功率 / SOC / 温度 / 电压曲线，时 / 日 / 月 / 年切换，多序列对比','OpenEMS、EasyTable、全行业'],
+ ['曲线与历史','充放电功率热力图','近 7 天 / 30 天 / 1 年，按 BMS 展示功率分布热力','EasyTable 储能 EMS 手册'],
+ ['曲线与历史','峰平谷系数图','12 个月 × 24 小时峰平谷系数热力，用于分时电价与调度策略','图扑 HT'],
+ ['曲线与历史','计划 vs 实际','调度计划曲线与实际功率叠加、执行偏差；实际产量 vs 天气修正产量','华为 FusionSolar、Stem PowerTrack'],
+ ['曲线与历史','充放负荷图','一天内充电功率 / 放电功率 / 用户负荷 / SOC 四线同图','图扑 HT'],
+ ['曲线与历史','历史回放 / 事故追忆','按时刻回看任意一拍；事故前后 180s 录波（前 60s + 后 120s）','GB/T 42726、安全监测信息系统规范'],
+ ['曲线与历史','电量统计','年 / 月 / 总 三档切换，发电量 / 售电量 / 充放电量','阳光 iSolarCloud、EasyTable'],
+ ['曲线与历史','设备发电排行','逆变器发电排行、设备卡片信息','阳光 iSolarCloud 光伏页签'],
+ // 4 告警事件
+ ['告警与事件','三级告警','一级（停机/保护出口）/ 二级（应急处置）/ 三级（加强监视），声光 + 画面推出 ≤2s','GB/T 42726、安科瑞'],
+ ['告警与事件','SOE 事件顺序记录','分辨率 ≤2ms（单装置 ≤1ms），带时标事件流','GB/T 42726、Schneider EcoSUI（1ms）'],
+ ['告警与事件','告警确认 / 复归 / 抑制','确认、指派、抑制、复归的工作流，而非仅弹窗','Fluence Nispera、Schneider、行业通用'],
+ ['告警与事件','告警树与根因','单线图情景化告警、AI 根因分析、故障分析建议','Schneider、海博思创、科华'],
+ ['告警与事件','AI 异常检测 / 预测性维护','数字孪生 + 机器学习矫正，热失控预警、寿命预测、故障预警','Fluence Nispera、科华、派能、许继'],
+ ['告警与事件','工单与派单','在线派单、预防性维护工单、流程自动化','科华、Fluence Nispera'],
+ ['告警与事件','多渠道推送','邮件 / SMS / App 推送 / Webhook；高信噪比告警过滤','OpenEMS、RenaisEnergy、Fluence'],
+ ['告警与事件','当日故障统计','大屏概览页嵌当日故障统计','阳光 iSolarCloud'],
+ // 5 策略调度
+ ['策略与调度','计划曲线 / 定时模式','按预设曲线自动充放电，支持时段表','安科瑞、KSTAR、固德威'],
+ ['策略与调度','削峰填谷 / 峰谷套利','基于分时电价模板两充两放，谷充峰放','国内 EMS 标配；KSTAR、阳光、固德威'],
+ ['策略与调度','需量 / 容量电费管理','动态压最大需量避免罚款，变压器扩容 / 负载扩容','固德威、KSTAR、RenaisEnergy'],
+ ['策略与调度','防逆流','50ms 级软件控制 + 逆功率保护硬跳闸','安科瑞、KSTAR'],
+ ['策略与调度','动态扩容 / 备电 / 离网','备电比例、离网切换、微网静默时段','固德威、Tesla、KSTAR'],
+ ['策略与调度','光储协同 / 平滑出力','按光伏出力与负荷实时调节，平滑波动','KSTAR、阳光、RenaisEnergy'],
+ ['策略与调度','9 种本地运行模式','定时 / 电压维持 / 峰谷套利 / 变压器扩容 / 负载扩容 / 限电 / 削峰 / 备电 / 综合智能','固德威一体柜实测'],
+ ['策略与调度','未来 24h 调度计划可视化','AI 按电价 / 负荷 / 光伏预测生成次日充放电计划并画出来','华为 FusionSolar'],
+ ['策略与调度','分时电价日历','峰谷曲线叠 SOC，锁定谷充峰放时间窗；动态电价调度','图扑、固德威、AutoGrid'],
+ ['策略与调度','AGC / AVC / 一次二次调频','响应 ≤10ms ~ ≤1s，一次调频、快速频率响应、电网考核 K 值','许继、南瑞、Wärtsilä、FlexGen'],
+ ['策略与调度','遥控 / 遥调 / 远程参数','远程启停、功率定值下发、未来调度、选择-执行两段式','Tesla Powerhub、GB/T 36547、104 规约'],
+ ['策略与调度','市场竞价 / VPP','日前市场自动竞价、DER 聚合、OpenADR 3.0、多省交易策略','Stem Athena、AutoGrid、海博思创'],
+ ['策略与调度','多源优先级优化','按成本 / 可靠性 / 清洁度自动选优先电源，避免并行控制冲突','RenaisEnergy'],
+ ['策略与调度','SOC 独立控制','EMS 不控电池时由 PCS 独立维持 SOC 在合理区间','KSTAR'],
+ ['策略与调度','功率安全边界控制','负荷突变时紧急增减出力回到安全区间','KSTAR'],
+ // 6 经济性报表
+ ['经济性与报表','日 / 周 / 月 / 年报','充放电量、效率曲线、收益测算、计划执行偏差、类 Excel 导出','安科瑞、EasyTable、全行业'],
+ ['经济性与报表','收益核算','峰谷价差套利、卖电收入、充电成本、需量节省、电池衰减成本、净收益','阳光、派能、图扑'],
+ ['经济性与报表','收益概况与趋势','日 / 月 / 累计收益，电价趋势曲线','图扑 HT 收益分析页'],
+ ['经济性与报表','ROI / 回收期 / LCOE','投资回收期、度电成本、储能容量与 ROI 计算器','AutoGrid、派能、行业通用'],
+ ['经济性与报表','算法收益对比','调度界面直接展示「智能调度算法收益分析」 vs 基线','派能专利界面'],
+ ['经济性与报表','结算账单 / 分成','电费账单与结算、收益分成、地方补贴、需求响应收益','国内 EMS 特有'],
+ ['经济性与报表','导出 CSV / Excel','带 BOM 防中文乱码，服务端直接出文件','全行业；h_export'],
+ ['经济性与报表','打印 / 存为 PDF','浏览器打印样式出 PDF，或服务端生成套版报告','EasyTable、阳光'],
+ ['经济性与报表','合规报表','SEMI F47 压降、电网规范、审计级归档（最多 3 年）','Schneider、Fluence'],
+ // 7 设备健康
+ ['设备与健康','设备台账 / 点表配置','设备接入参数、通信参数、点表映射、CSV 导入导出','安科瑞、本项目 15/ 设备管理'],
+ ['设备与健康','SOH / 衰减率','健康状态估算、容量衰减率（≤2%/年）、保修合规跟踪','Fluence、FlexGen、Nokto'],
+ ['设备与健康','循环次数 / EFC','循环次数、等效满循环、循环寿命消耗','EasyTable、图扑、FlexGen'],
+ ['设备与健康','RTE 往返效率','放电能量 / 充电能量，累计系统效率','Fluence、EasyTable、行业 KPI'],
+ ['设备与健康','可用率 / 调度响应率','可用率 ≥95~98%，调度指令响应率 100%','行业 KPI、GB/T 42726'],
+ ['设备与健康','数字孪生 / 一致性','电池孪生模型、电芯一致性分析、SOC 校准、电芯均衡','科华、FlexGen、Wärtsilä'],
+ ['设备与健康','寿命预测 / 保修跟踪','热失控预警、寿命预测、warranty claim 数据支持','派能、Nokto'],
+ // 8 运维管理
+ ['运维与管理','多站点 fleet / 组合视图','一张屏管全部电站、跨站 KPI 排名、地图、跨国组合、无需逐站登录','Tesla、Fluence、AlsoEnergy、远景、Nokto、海博思创'],
+ ['运维与管理','三级穿透','设备 → 站点 → 组合（portfolio）逐层下钻','远景 EnOS、Fluence'],
+ ['运维与管理','按角色定制看板','executive 简洁 KPI / 技术视图下钻设备级 / 运维视图','Fluence Nispera、OpenEMS'],
+ ['运维与管理','移动端 App / PWA','手机实时查看、widget、推送通知、可安装 PWA','Tesla、Fluence Nispera、Nokto、锦浪'],
+ ['运维与管理','远程 OTA 升级','远程固件升级、版本管理、配置变更、健康检查、回滚','Nokto、阳光、安科瑞、锦浪'],
+ ['运维与管理','在线诊断 / AI 助手','一键远程诊断、AI 对话式运维、自然语言问系统状态','科华、固德威 AI Agent、Enphase AI 助手'],
+ ['运维与管理','RBAC / 审计日志','角色权限、操作审计、口令策略、等保三级','全行业；GB/T 42726、27 号令'],
+ ['运维与管理','API / 第三方集成','REST / WebSocket / MQTT、SCADA / DNP3 / Modbus / 61850、OpenADR、CMMS / BI / ERP','Nokto、Stem、AutoGrid、RenaisEnergy'],
+ ['运维与管理','断网自治','云连接中断时现场继续自主运行，恢复后补传','Nokto'],
+ // 9 安全合规
+ ['安全与合规','二次安防','安全分区、网络专用、横向隔离、纵向认证；生产控制区禁无线','27 号令、南瑞'],
+ ['安全与合规','日志留存','网络日志 ≥6 个月、历史数据 ≥3 个月、重要数据 ≥2 年、PCS 本地 ≥180 天','网络安全法 / GB/T 42726 / GB/T 34120'],
+ ['安全与合规','消防联动与应急预案','烟温感 + PACK 级灭火 + 排风 + 空调联动、应急预案执行、事故溯源','国内 EMS、图扑安全页'],
+ ['安全与合规','数据存储与双机双网','≥3 个月存储、双机双网冗余、北斗对时','GB/T 42726、GB/T 36547'],
+ // 10 可视化交互
+ ['可视化与交互','方向感知潮流箭头','充电/放电/购电/售电各自翻转，不用固定指向','本项目 15/、Tesla、OpenEMS'],
+ ['可视化与交互','设备状态灯','绿 / 红 / 黄三态灯，指标阈值高亮','OpenEMS、领祺'],
+ ['可视化与交互','动态飞线 / 交易流向','飞线粗细或颜色表示跨区、省间交易电量规模','图扑 HT'],
+ ['可视化与交互','气象预测叠加','辐照度 / 温度 / 风速与功率曲线交叉比对，识别产能偏差','领祺、图扑、AutoGrid'],
+ ['可视化与交互','暗色大屏 / 多端适配','运维大屏、Web HMI、手机端统一设计语言','全行业'],
+];
+
+const METRICS = [
+ ['站级总览','装机功率 / 装机容量','kW / kWh','EMS 台账','有','总览 KPI + 电站概况'],
+ ['站级总览','当前充 / 放电功率','kW','EMS 汇总','有','总览、能量流、实时监控'],
+ ['站级总览','系统 SOC','%','BMS 汇总','有','总览 KPI、全天 SOC 走势、曲线'],
+ ['站级总览','系统 SOH','%','BMS 估算','已定义','assembly.js 点表定义，无实时看板'],
+ ['站级总览','系统频率 / 电能质量','Hz / %','电表','待核','GB/T 36547 要求上送'],
+ ['站级总览','电站总状态 / 总故障','布尔','EMS','有','总览告警 pill'],
+ ['站级总览','最大可充 / 可放电功率','kW','BMS + PCS','待核','GB/T 36547 要求可充可放电量'],
+ ['站级总览','投运时间 / 安全运行天数','天','EMS 台账','部分','报表类有；power-scada 有专门天数卡'],
+ ['站级总览','在线设备数 / 接入台数','台','设备台账','有','设备管理页「未接入 N 台」'],
+ ['站级总览','当日 / 累计充放电量','kWh','电表 + 统计','有','收益分析、报表'],
+ ['站级总览','累计系统效率 / RTE','%','统计','部分','收益页有等效循环与衰减，无独立 RTE KPI'],
+ ['站级总览','可用率','%','统计','缺','行业 KPI 标配'],
+ ['站级总览','CO2 减排 / 社会贡献','kg','统计','缺','阳光、Enphase、领祺均有'],
+ ['站级总览','调度功率 / AGC 状态','kW / 状态','调度接口','缺','GB/T 36547 遥调'],
+
+ ['BMS / 电池','簇直流电压 / 电流 / 功率','V / A / kW','BMS','已定义','assembly.js 有 DP_ 点定义'],
+ ['BMS / 电池','最高 / 最低单体电压','V','BMS','已定义','DP_BMS_CELL_V_* 点定义'],
+ ['BMS / 电池','单体压差','V','BMS','已定义','assembly.js:67'],
+ ['BMS / 电池','最高 / 最低温度 / 温差','℃','BMS','部分','总览有电池温度，无最高最低/温差'],
+ ['BMS / 电池','绝缘电阻','kΩ / MΩ','BMS','已定义','assembly.js:83'],
+ ['BMS / 电池','均衡状态','状态','BMS','已定义','点表定义'],
+ ['BMS / 电池','循环次数 / 等效循环','次','BMS / 统计','部分','收益页有等效循环；assembly 有 CYCLE_COUNT 点'],
+ ['BMS / 电池','电芯级电压 / 温度','V / ℃','CMU','缺','Wärtsilä / Nokto 支持'],
+ ['BMS / 电池','充放电状态 / 通信状态','状态','BMS','有','实时监控设备状态灯'],
+ ['BMS / 电池','BMS 分级报警 / 故障位','等级 / 位','BMS','部分','告警中心有事件，无 BMS 专用分级面板'],
+ ['BMS / 电池','容量衰减率','%/年','统计','缺','行业 KPI'],
+
+ ['PCS / 变流器','三相交流电压 / 电流','V / A','PCS','缺','GB/T 34120 要求监视'],
+ ['PCS / 变流器','直流侧电压 / 电流 / 功率','V / A / kW','PCS','缺','GB/T 34120 要求监视'],
+ ['PCS / 变流器','有功 / 无功功率','kW / kVar','PCS / 电表','部分','有总有功，无无功与功率因数'],
+ ['PCS / 变流器','功率因数','—','PCS','缺','GB/T 36547 上送项'],
+ ['PCS / 变流器','交流频率','Hz','PCS / 电表','缺','GB/T 36547 上送项'],
+ ['PCS / 变流器','模块 / 逆变温度','℃','PCS','缺','厂商手册常见'],
+ ['PCS / 变流器','转换效率','%','PCS 统计','缺','图扑 BI 驾驶舱有环形图'],
+ ['PCS / 变流器','交直流断路器状态','状态','PCS','缺','power-scada 监视项'],
+ ['PCS / 变流器','启停 / 运行 / 故障码','状态 / 码','PCS','部分','设备状态有，故障码无'],
+
+ ['电表 / 并网点','并网点有功 / 无功','kW / kVar','电表','部分','有 grid_kw，无无功'],
+ ['电表 / 并网点','关口电压 / 电流 / 频率','V / A / Hz','电表','缺','GB/T 36547 强制上送'],
+ ['电表 / 并网点','正反向有功电量（尖峰平谷）','kWh','电表','部分','收益按分时电价核算，无分时电量表'],
+ ['电表 / 并网点','最大需量','kW','电表','有','收益页按需量计费口径'],
+ ['电表 / 并网点','谐波 THD','%','电表','缺','电能质量监视'],
+ ['电表 / 并网点','变压器负载率 / 容量','% / kVA','电表 / 台账','部分','总览有 grid_limit_kw 越限判定'],
+
+ ['辅助系统','烟感 / 温感报警','0/1','消防主机','已定义','assembly.js:204-205 点定义'],
+ ['辅助系统','可燃气体浓度','ppm','消防探测','已定义','assembly.js:206'],
+ ['辅助系统','灭火执行 / 报警指示 / 排烟','状态','消防主机','已定义','assembly.js 部件结构'],
+ ['辅助系统','空调 / 液冷温湿度与运行状态','℃ / % / 状态','空调机组','已定义','assembly.js:256 部件'],
+ ['辅助系统','门禁 / 水浸报警','0/1','安防 / IO','已定义','assembly.js:284'],
+ ['辅助系统','UPS / 视频 / 气象站','状态','辅助设备','缺','KSTAR、安科瑞有'],
+ ['辅助系统','辅助系统实时运行值看板','—','以上全部','缺','★ 有点定义与爆炸图，但无「当前值」页面'],
+
+ ['告警 / SOE','一 / 二 / 三级告警','等级','全站','部分','告警中心有事件与等级，无三级声光推出'],
+ ['告警 / SOE','SOE 时标（≤2ms）','ms','保护装置','缺','GB/T 42726'],
+ ['告警 / SOE','事故追忆（前 60s + 后 120s）','波形','录波','缺','GB/T 42726'],
+ ['告警 / SOE','确认 / 复归 / 抑制 / 指派','工作流','运维','缺','Fluence、Schneider 标配'],
+ ['告警 / SOE','告警树 / 根因定位','—','AI 分析','缺','Schneider、科华'],
+ ['告警 / SOE','工单 / 派单','—','运维','缺','科华、Fluence'],
+
+ ['策略 / 电价','分时电价日历 / 峰平谷图','—','配置','缺','图扑、固德威标配'],
+ ['策略 / 电价','未来 24h 充放电计划曲线','kW','AI 预测','缺','华为 FusionSolar'],
+ ['策略 / 电价','计划 vs 实际偏差','kW / %','统计','缺','华为、Stem'],
+ ['策略 / 电价','削峰填谷 / 需量 / 防逆流参数','—','策略配置','有','策略配置页九策略'],
+ ['策略 / 电价','光伏 / 负荷预测','kW','预测模型','缺','AutoGrid、领祺'],
+
+ ['经济 / 报表','日 / 周 / 月 / 年报','—','统计','有','报表系统'],
+ ['经济 / 报表','净收益 / 充电成本 / 卖电收入','元','核算','有','收益分析'],
+ ['经济 / 报表','电池衰减成本 / 等效循环','元 / 次','核算','有','收益分析（含衰减）'],
+ ['经济 / 报表','回收期 / 投资额','年 / 元','核算','部分','回收期可配投资额（pages.js:1021）'],
+ ['经济 / 报表','打印 / 存为 PDF','—','浏览器','有','pages.js:1198 window.print()'],
+ ['经济 / 报表','服务器侧套版 Word/PDF','—','后端导出','缺','h_export 仅 CSV 四种'],
+ ['经济 / 报表','电费结算账单 / 收益分成','元','结算','缺','国内特有'],
+ ['经济 / 报表','合规归档报表（≥3 月 / 2 年）','—','归档','部分','审计日志有哈希链，无归档报表'],
+
+ ['运维 / 集成','多站点 fleet / 地图 / 跨站排名','—','云平台','缺','★ 国外产品最普遍的差距'],
+ ['运维 / 集成','设备 → 站点 → 组合三级穿透','—','云平台','缺','远景 EnOS'],
+ ['运维 / 集成','按角色定制看板','—','权限 + UI','缺','Fluence Nispera、OpenEMS'],
+ ['运维 / 集成','移动端 / PWA / 推送','—','多端','缺','Tesla、Nokto、锦浪'],
+ ['运维 / 集成','OTA 状态 / 版本 / 回滚界面','—','22/ OTA','缺','★ 后端 22/ 已完整，前端无入口'],
+ ['运维 / 集成','进程守护 / 健康检查面板','—','19/ supervisor','缺','★ 后端 19/ 已完整，前端无入口'],
+ ['运维 / 集成','WebSocket 实时推送','—','后端','缺','现为 5s setInterval 轮询'],
+ ['运维 / 集成','REST / WebSocket / MQTT 开放 API','—','集成','部分','有 REST，无对外 API 文档与推送'],
+ ['运维 / 集成','用户 / 角色 / 审计 / 强制改密','—','14/ auth','有','用户与权限页 + 本轮补的重置口令'],
+];
+
+const PRODUCTS = [
+ {r:'国外',v:'Tesla',p:'Powerhub / Autobidder / Tesla App',u:'https://www.tesla.com/zh_hk/support/energy/tesla-software/powerhub',t:'官网',q:0,
+  f:['SCADA 全集','多站点 fleet','实时潮流','遥测 historian','自定义报告','远程参数配置','API / DERMS 集成','远程固件升级','告警仪表盘'],
+  m:['SOC','充放电功率','温度','电压','告警状态','module 级下钻','电价计划 Flat/TOU','Backup Reserve','Grid Charging/Export','固件版本','CO2 Impact'],
+  n:'能源流动画（solar→home→battery→grid）被公认为业界最佳能量可视化之一'},
+ {r:'国外',v:'Fluence',p:'Mosaic / Fluence IQ / Nispera APM',u:'https://blog.fluenceenergy.com/centralize-portfolio-visibility-and-automate-reporting',t:'官方博客',q:0,
+  f:['组合级监控','AI 异常检测','预测性维护','技术与财务双报告','按角色定制看板','工单自动化','数字孪生','移动端 widget','推送'],
+  m:['RTE','cycles/day','availability','SOC/SOH 估算与均衡','逆变器温度','产量预报','组合/资产/单元三级 KPI'],
+  n:'executive 视图给业主看简单 KPI，技术视图下钻设备级'},
+ {r:'国外',v:'Wärtsilä',p:'GEMS Digital Energy Platform',u:'https://www.power-technology.com/sponsored/visibility-adaptability-and-security-for-energy-storage/',t:'行业报道',q:0,
+  f:['站点+组合监控控制','自治调度','大屏缩放分区','收益流分区','远程控制限制','快速频率响应','电芯级数据','电芯均衡/SOC 校准','告警管理'],
+  m:['每秒数万数据点','并网点功率','cell/模块级电压温度','SOC','可用容量','延迟事件'],
+  n:'把 AI 的调度决策原因（为何充/放）展示给操作员'},
+ {r:'国外',v:'Stem / AlsoEnergy (Power Factors)',p:'Athena + PowerTrack',u:'https://home.alsoenergy.com/powertrack',t:'产品页',q:0,
+  f:['组合/资产统一视图','实时状态与趋势','远程运营中心','Explorer 财务+技术性能','市场自动竞价','本地 SCADA HMI','自定义看板','CMMS/BI 集成','API'],
+  m:['当前发电 vs 历史','实际 vs 天气修正发电','资产健康','告警','财务成本/收益','KPI 排名'],
+  n:'「实际产量 vs 天气修正产量」直观判断性能损失'},
+ {r:'国外',v:'FlexGen',p:'HybridOS / Analyze',u:'https://www.flexgen.com/software/hybridos-energy-management-system',t:'官网',q:0,
+  f:['站点 + fleet 控制','Web 实时控制','光伏 PPC','日前调度','一次调频 / 电压支撑','POI 限值保护','远程分析','数字孪生','告警邮件','自动报告'],
+  m:['SOC','SOH','cell 温度/电压','实际 vs 预期偏差','数字孪生性能指数','可用率','收益计量偏差'],
+  n:'白皮书量化 SOC/SOH 精度与收益的关系'},
+ {r:'国外',v:'Powin',p:'StackOS',u:'https://powin.com/software/',t:'官网',q:0,
+  f:['BMS + TMS + EMS 分层','站点控制','告警','安全管理'],m:['SOC','SOH','电池状态','温度'],n:'三层软件栈职责分离'},
+ {r:'国外',v:'Schneider Electric',p:'EcoStruxure Power Automation / Power Operation',u:'https://se.com/be/en/product-range/61456-ecostruxure-power-automation-system-user-interface',t:'官网',q:0,
+  f:['变电站 SCADA HMI','单线图动画 + 母线着色','顺控与联锁检查','SOE 1ms 时标','告警树','扰动浏览器','高级分析','最长 3 年归档','WebHMI 移动端','RBAC'],
+  m:['频率（优于 0.01Hz）','电压电流','SEMI F47 压降合规报表','扰动方向判定','负载损失检测'],
+  n:'工业级事件时标与合规报表，是电力监控界面的基准线'},
+ {r:'国外',v:'OpenEMS（开源）',p:'Edge + Backend + UI',u:'https://openems.io/openems/latest/simulation/gitpod.html',t:'★ Live-Demo 文档',q:1,
+  f:['实时环形能流图','设备状态灯','历史趋势（时/日/月/年）','控制器状态页','即插即用设备管理','阈值/状态告警 + 邮件/Webhook','多租户聚合'],
+  m:['SOC','SOH','充放电功率','温度','电压','累计能量','电网买卖功率','自给率 Autonomy','自用电率','基于电价的成本'],
+  n:'★ 最值得抄的开源参照：Component-ID / Channel-ID 抽象（如 ess0/Soc），UI 源码可直接看；Gitpod 一键起全套 Demo（admin/admin）'},
+ {r:'国外',v:'Home Assistant（开源）',p:'Energy Dashboard',u:'https://home-assistant.io/docs/energy',t:'官方文档',q:0,
+  f:['能源仪表盘（电/气/水）','网格进口-成本 / 出口-收益','太阳能生产','电池充放电 + SOC 徽章','单设备分解','自定义 Lovelace 卡片','自动化'],
+  m:['网格进出口 kWh','太阳能 kWh','电池充放电 kWh','SOC%','自消费','单设备用电','关税费率与收益'],
+  n:'卡片化、vendor 无关，自研前端组织能源卡片的最佳范本'},
+ {r:'国外',v:'Nokto',p:'EMS Cloud',u:'https://www.nokto.eu/products/ems-cloud',t:'★ 产品页（含界面示例）',q:1,
+  f:['单屏管全部电站','Live Plant View','Schedule View','Control Panel','SOH 与衰减跟踪','全量告警历史导出','远程固件升级','API / SCADA 集成','断网自治'],
+  m:['SOC/SOH','每 rack 电压温度','PV 出力','电网交换','电池功率','厂用负荷','命令延迟 <1s'],
+  n:'产品页直接内嵌实时界面数值与「Cell→BMS→Gateway→Cloud」数据管线，很适合看界面结构'},
+ {r:'国外',v:'AutoGrid / EnergyHub',p:'Flex / VPP DERMS',u:'https://eepower.com/news/der-co-optimization-increases-energy-storage-roi/',t:'行业报道',q:0,
+  f:['DER 聚合 VPP','AI 供需/价格预测','MILP 实时优化','市场竞价','可配置 widget 看板','多级账户','ROI 计算器','OpenADR 3.0','SCADA/DNP3'],
+  m:['1000+ 资产粒度性能','聚合出力','频率/电压','SOC','需求响应收益','偏差惩罚','碳强度'],n:'统一数据模型 UDM 归一化异构硬件遥测'},
+ {r:'国外',v:'消费级（Enphase / SolarEdge / Sonnen / SMA）',p:'监控 App',u:'https://support.enphase.com/',t:'支持站',q:0,
+  f:['面板级监视','电池备电比例 / TOU 模式','Storm Watch','消费监测','移动端','多站点','AI 助手问答'],
+  m:['实时 kW','日/月/终身 kWh','逐板发电与告警','逆变器温度/电网电压频率','电池 SOC','自用电比例','Solar Offset','CO2 减排','5 日发电预报'],
+  n:'面板级颜色地图快速定位单板故障'},
+
+ {r:'国内',v:'阳光电源 Sungrow',p:'iSolarCloud 工商业储能单站大屏',u:'https://faq.isolarcloud.com/global_faq/#/_zh_CN/GUID-02F71AB8-052C-4DA9-B70C-EAC119E2878E.html',t:'★ 官方功能文档',q:1,
+  f:['大屏概览 / 光伏 / 储能 / 充电 四页签轮播','能量流图','当日故障统计','收益统计','功率曲线','电量统计','SOC 曲线','社会贡献','自定义功能块','自定义 logo','2.5D 动态能流','AI 故障诊断','Smart IV 曲线','远程升级','多站集控'],
+  m:['SOC','实时功率','今日/累计收益','自用电占比','PV/电网/电池流向','日/月/年发电量','SOH 预警','逆变器发电排行','设备卡片'],
+  n:'★ 官方 FAQ 逐项说明大屏每个页签显示什么，是「大屏该放哪些卡片」最直接的中文依据'},
+ {r:'国内',v:'华为数字能源',p:'FusionSolar / 智能组串式储能',u:'https://support.huawei.com/enterprise/zh/doc/EDOC1100259027/3b61e976',t:'官方文档',q:0,
+  f:['拓扑视图（颜色渲染 + 下钻）','电芯实时数据','历史查询','智能组串监测','AI 收益预测','调度计划视图','面板级 SMC','多站组合仪表盘'],
+  m:['SOC','充放电功率/循环','并网点功率','调度计划 vs 实际','组串电压电流','面板级电压/电流/温度','告警等级'],
+  n:'★ 未来 24h 充放电调度计划直接可视化（按电价/负荷/光伏预测生成）'},
+ {r:'国内',v:'远景能源 Envision',p:'EnOS Storage',u:'https://univers.com/wp-content/uploads/2025/08/Univers_EnOS_Storage_Product_Brochure.pdf',t:'产品手册 PDF',q:0,
+  f:['集中监控','高级分析','协同控制','电力交易','Map / 站点 / ESS 三级视图','告警','报表','AI 交易','硬件无关'],
+  m:['额定功率 15MW / 容量 30MWh','当日充/放电','月充/放电','System SOC / SOH','循环次数','Active Power'],
+  n:'设备 → 站点 → 组合三级穿透，多厂商统一接入'},
+ {r:'国内',v:'海博思创 HyperStrong',p:'HyperCloud 海博云',u:'https://www.hyperstrong.com/en',t:'官网',q:0,
+  f:['全生命周期溯源','AI 预警 + 根因分析','预防性维护','大模型辅助运维','智能交易（多省策略）','PMS 一次/二次调频','国产化自主可控','3GWh 集中管理'],
+  m:['电芯级数据','能耗监测','功率分配','SOC/SOH','告警'],n:'EMS + PMS + 交易平台一体化'},
+ {r:'国内',v:'科华数据 Kehua',p:'科华云 / EMS',u:'http://www.kehua.com.cn/',t:'官网',q:0,
+  f:['集中监控','远程一键诊断','故障分析建议','在线派单','BMS 管理','PCS 控制','报表','功率平滑','AGC/AVC','峰谷能量搬移'],
+  m:['电压/电流/功率/SOC/SOH/温度/告警','电池孪生模型（电芯电压/温度/簇电流）'],n:'电池数字孪生 + 机器学习矫正提升预警精度'},
+ {r:'国内',v:'固德威 GoodWe',p:'SEMS 智慧能源管理',u:'https://us.goodwe.com/news/sems-series-smart-energy-management-system',t:'官方新闻',q:0,
+  f:['发/网/荷/储一体化','C&I + 户用双场景','地图多站','2s 远程控制','电池一致性 + IV 分析','AI Agent 对话式运维','动态电价调度','9 种本地策略'],
+  m:['SOC','10 秒级实时功率','收益','告警推送'],
+  n:'9 种本地模式：定时 / 电压维持 / 峰谷套利 / 变压器扩容 / 负载扩容 / 限电 / 削峰 / 备电 / 综合智能'},
+ {r:'国内',v:'安科瑞 Acrel',p:'Acrel-2000ES / AcrelEMS 3.0',u:'https://b2b.bjx.com.cn/8520213/tech/174891',t:'行业产品详解',q:0,
+  f:['实时监测','PCS/BMS/电表/空调/消防/除湿分设备监控','曲线报表','计划曲线 / 削峰填谷 / 需量 / 防逆流 / 动态扩容 / 备电','实时告警','SOE','遥控','权限','云边协同','OTA','IEC101/103/104 + Modbus + 61850','等保三级'],
+  m:['SOC/SOH','簇电压温度','单体最高最低电压 / 压差','绝缘电阻','充放电/并网点功率','需量','峰谷电价','日/累计收益','循环次数','可用容量','效率','CO2 减排','消防/空调状态','告警等级','变压器容量','新能源消纳率'],
+  n:'★ 功能与数据项列得最全的一份，可直接当「EMS 功能规范模板」用；微信文章版含真实仪表盘截图'},
+ {r:'国内',v:'许继电气 XJ',p:'XJ EMS / ESS-8400',u:'https://xjec.com/en/EnergyStorageManagementSystem/567494237499461.shtml',t:'官网',q:0,
+  f:['GW 级全息采集','多时间尺度控制','AGC/AVC ≤1s','一次调频','火储联合','电池健康评级','簇级故障预警','响应 ≤10ms'],
+  m:['遥测 ≥200 万点','遥信 ≥200 万','电控 ≥10 万','控制 ≥10 万'],n:'海量点容量 + 混合储能适配'},
+ {r:'国内',v:'南瑞继保 NARI',p:'iES-EP 系列 / SOPHIC 云主站',u:'http://cesforum.cn/res/periodical/structure/ad33b734fe15a968169483fee4cda03b.pdf',t:'方案 PDF',q:0,
+  f:['电气监控 + 能量管理 + 智能辅助（空调/照明/视频）三子系统','群控启停','潮流图','云主站两级架构','千万点处理','二次安防合规'],
+  m:['各 PCS/电池单元有功/无功/SOC/状态矩阵','累计充放电量','电站 SOC'],n:'站端 + 云主站两级，按需扩展'},
+ {r:'国内',v:'派能 Pylontech',p:'云平台 / LEMS',u:'https://www.pylontech.com.cn/',t:'官网',q:0,
+  f:['远程策略下发','电量统计','故障/热失控预警','寿命预测','无人值守','自动工单','经济收益分析','智能调度算法收益分析'],
+  m:['SOC（误差 ≤1%）','充放电量','收益'],n:'调度界面直接展示算法收益对比，投资回报透明化'},
+ {r:'国内',v:'科士达 KSTAR',p:'EMS Cloud Platform',u:'https://www.kstar.eu/DOWNLOADS/EMS%20Energy%20Management%20System.pdf',t:'★ 手册 PDF（含 Dashboard 截图）',q:1,
+  f:['24/7 实时监控','独立 SOC 控制','平滑出力','分时电价套利','功率分配控制','防逆流','功率安全边界控制','远程浏览器 / APP'],
+  m:['PCS/BMS/变压器实时值','实时值/历史统计/趋势/告警事件','SOC/SOH','充放电状态'],
+  n:'★ PDF 里有完整 Dashboard 截图 + 功能逐条说明表 + 数据采集通信结构图'},
+ {r:'国内',v:'易睿德 EASYGRID',p:'EasyTable 储能 EMS 操作手册',u:'https://mkp-res.hc-cdn.com/marketplace/public/app_temp/attachment/20240102/61517700-3554-4743-8a2d-968bb3e8b3ea.pdf',t:'★ 操作手册 PDF（逐页截图）',q:1,
+  f:['首页','电站概况','电力图','运行监控','告警','报表','曲线图表','充电/放电功率热力图','自运行 / 备电模式'],
+  m:['电池状态','运行策略','今日充/放电量','总充/放电量','累计系统效率','累计运行时间','实时功率曲线','装机功率/容量','投运时间','SOC/SOH','最大充放电功率','近 7 天/30 天/本年电量'],
+  n:'★ 中文、逐页截图、逐项读数，是「一个储能 EMS 每个页面长什么样」最直观的样本'},
+ {r:'国内',v:'锦浪 Ginlong',p:'GinlongCloud',u:'https://www.ginlongcloud.com',t:'云平台',q:0,
+  f:['实时监控','智能报警','可视化大屏','远程升级 OTA','AI 云动态电价'],m:['功率','电量','告警','电价'],n:'可直接打开看云平台'},
+ {r:'国内',v:'国电南自 / 上能 / 长园 / 四方 / 国能日新',p:'模块化 EMS / PRS-3000 / CSGC-3000',u:'http://mp.weixin.qq.com/s?__biz=MzYzMjI4NDU0Ng==&mid=2247488524',t:'厂商综述',q:0,
+  f:['IEC61850/104','AGC/AVC','虚拟电厂聚合','模块化多单元协同','SCADA'],m:['有功/无功','SOC','状态'],n:'该综述含多家 EMS 对比表'},
+
+ {r:'设计案例',v:'图扑软件 HT',p:'储能场站 3D 可视化 / BI 驾驶舱',u:'https://c.gongkong.com/PhoneVersion/PaperDetail?paperId=118300',t:'★ 设计案例（含截图）',q:1,
+  f:['综合调度 / 运维监控 / 收益分析三页','3D 场站模型','电池余量热力图','无人机巡检','动态飞线交易流向','峰平谷图','充放负荷图','安全指标页','分时电价日历','应急预案/事故溯源'],
+  m:['场站基本信息','充放电效率/功率','电力价格','系统效率','烟感/水浸/消防','环境温湿度','绝缘电阻','过温/过充保护','电池簇 SOC/SOH/单体电压/温度/循环次数','气象预测','日/月收益'],
+  n:'★ 把「大屏能画到什么程度」展示得最全，适合做可视化选型参照'},
+ {r:'设计案例',v:'杭州领祺科技',p:'统一数字化监控平台',u:'http://www.linkqi.cn/articles/article-item-685/index.html',t:'★ 设计方法论',q:1,
+  f:['智能光储大屏（顶部 KPI / 设备拓扑 / 趋势曲线 / 告警滚动四区）','设备实时监测','组串级监测','七大维度设计拆解'],
+  m:['总装机容量','当前功率','当日/累计发电量','逆变器/PCS/汇流箱状态色块','功率/辐照度/温度曲线','最新告警事件流','有功功率/发电量/电压/电流/通信状态'],
+  n:'★ 明确提出「未采集字段显式显示缺失，不要用 0 填充」——与本项目的静默失败纪律同源'},
+ {r:'设计案例',v:'power-scada',p:'储能 EMS 能量管理系统介绍',u:'http://www.power-scada.com/assets/txt/4%E5%82%A8%E8%83%BDEMS%E8%83%BD%E9%87%8F%E7%AE%A1%E7%90%86%E7%B3%BB%E7%BB%9F%E4%BB%8B%E7%BB%8D.pdf',t:'★ 手册 PDF（含界面截图）',q:1,
+  f:['系统总界面','一次图监视（动态拓扑 + 着色）','储能室监视','PCS 监视','SOE 事件流','安全运行天数'],
+  m:['系统频率','储能 SOC','工作状态','负荷','用能总量','电能质量','断路器/刀闸状态','PCS 交直流电压电流/三相功率/温度/频率/故障','SOE 毫秒时标'],
+  n:'★ 少见的把「一次接线图动态着色」和 SOE 事件流写清楚并配图的中文资料'},
+ {r:'设计案例',v:'RenaisEnergy',p:'EMS 多源协同',u:'https://www.renaisenergy.com/?p=246/',t:'产品功能页',q:1,
+  f:['实时监测','能源分析与运行优化','BESS 模式管理','故障/告警管理','报表与存储','日/周/月性能报告','计划/手动/自动三种控制'],
+  m:['Solar/BESS/Genset/Grid/Load 的功率电压电流频率','告警','邮件/SMS/App 推送'],
+  n:'功能清单写得极清楚，适合当需求条目模板'},
+];
+
+const LINKS = [
+ // 优先：能直接看界面
+ {n:'EasyTable 储能 EMS 系统操作手册（中文·逐页截图）',u:'https://mkp-res.hc-cdn.com/marketplace/public/app_temp/attachment/20240102/61517700-3554-4743-8a2d-968bb3e8b3ea.pdf',t:'手册 PDF / 界面截图',q:1,d:'首页、电站概况、电力图、运行监控、告警、报表、曲线图表、充放电功率热力图，每页都有真实截图与读数说明。最直观。'},
+ {n:'阳光电源 iSolarCloud · 工商业储能单站大屏（官方功能说明）',u:'https://faq.isolarcloud.com/global_faq/#/_zh_CN/GUID-02F71AB8-052C-4DA9-B70C-EAC119E2878E.html',t:'官方文档',q:1,d:'逐项说明大屏概览/光伏/储能/充电四页签显示什么，以及自定义功能块、轮播时长、logo 配置。做功能清单时最该先读。'},
+ {n:'KSTAR 科士达 EMS Energy Management System（含 Dashboard 截图）',u:'https://www.kstar.eu/DOWNLOADS/EMS%20Energy%20Management%20System.pdf',t:'手册 PDF / 界面截图',q:1,d:'有云平台 Dashboard 截图、功能逐条说明表、数据采集与通信结构图。英文但图表易懂。'},
+ {n:'power-scada 储能 EMS 能量管理系统介绍（中文·含截图）',u:'http://www.power-scada.com/assets/txt/4%E5%82%A8%E8%83%BDEMS%E8%83%BD%E9%87%8F%E7%AE%A1%E7%90%86%E7%B3%BB%E7%BB%9F%E4%BB%8B%E7%BB%8D.pdf',t:'手册 PDF / 界面截图',q:1,d:'系统总界面、一次图动态拓扑着色、储能室监视、PCS 监视、SOE 事件流，每项配图。'},
+ {n:'OpenEMS Live-Demo on Gitpod（可一键跑起来的开源 EMS 全套界面）',u:'https://openems.io/openems/latest/simulation/gitpod.html',t:'★ 在线 Demo',q:1,d:'浏览器里起 Edge + Backend + UI，admin/admin 登录，端口 4200 就是 UI。唯一能真正动手点界面的开源全套 Demo。'},
+ {n:'OpenEMS 核心概念文档（Component / Channel 抽象）',u:'https://openems.io/openems/latest/coreconcepts.html',t:'官方文档',q:0,d:'理解「一个数据点怎么被 UI 寻址」的最佳材料，对自研点表映射很有启发。'},
+ {n:'OpenEMS GitHub 主仓库（含 UI Screenshots）',u:'https://github.com/OpenEMS/openems',t:'开源仓库',q:0,d:'README 里有 UI 截图与架构说明；UI 源码 AGPLv3 可直接读。'},
+ {n:'Nokto EMS Cloud 产品页（内嵌实时界面示例数值）',u:'https://www.nokto.eu/products/ems-cloud',t:'产品页 / 界面示例',q:1,d:'Live Plant View / Schedule View / Control Panel 三张界面 + Cell→BMS→Gateway→Cloud 数据管线。'},
+ {n:'图扑 HT · 储能场站集中运维可视化大屏',u:'https://c.gongkong.com/PhoneVersion/PaperDetail?paperId=118300',t:'设计案例 / 截图',q:1,d:'综合调度/运维监控/收益分析三页、3D 热力图、无人机巡检、峰平谷图、动态飞线。看「大屏能画到什么程度」。'},
+ {n:'图扑 HT · 储能管理后台 BI 驾驶舱',u:'https://c.gongkong.com/gongkong2022/a116840.html',t:'设计案例 / 截图',q:1,d:'PCS 环形图、环境监测双轴曲线、电池簇级监控、气象预测、分时电价日历、安全风险页。'},
+ {n:'领祺科技 · 数字化监控平台七大维度设计',u:'http://www.linkqi.cn/articles/article-item-685/index.html',t:'设计方法论',q:1,d:'大屏四区块划分、设备树+指标列表、组串级监测，以及「数据缺失必须显式显示」那条重要设计原则。'},
+ {n:'安科瑞 Acrel-2000ES 功能详解（含仪表盘截图）',u:'https://b2b.bjx.com.cn/8520213/tech/174891',t:'行业详解 / 截图',q:0,d:'监视点清单与功能列得最全的一份，可当 EMS 功能规范模板。'},
+ {n:'安科瑞 微信文章版（真实仪表盘截图）',u:'http://mp.weixin.qq.com/s?__biz=MzI2OTQwOTMxMA==&mid=2247493878',t:'截图',q:0,d:'同一产品的图文版，含界面截图。'},
+ {n:'远景 EnOS Storage 产品手册 PDF',u:'https://univers.com/wp-content/uploads/2025/08/Univers_EnOS_Storage_Product_Brochure.pdf',t:'手册 PDF / 截图',q:0,d:'Map / 站点 / ESS 三级视图的截图与数据项。'},
+ {n:'Home Assistant Energy Dashboard 官方文档',u:'https://home-assistant.io/docs/energy',t:'官方文档',q:0,d:'开源、卡片化、vendor 无关，看能源卡片怎么组织。'},
+ // 厂商产品页
+ {n:'Tesla Powerhub 官方页',u:'https://www.tesla.com/zh_hk/support/energy/tesla-software/powerhub',t:'厂商官网',q:0,d:'SCADA / fleet / historian / API / 远程升级。'},
+ {n:'Tesla EnergyLibrary · Powerhub 用户手册',u:'https://energylibrary.tesla.com/docs/Public/More/Powerhub/Residential/UserManual/en-us/GUID-0967EA08-2E61-4868-A1D1-10191DFE4D86.html',t:'官方手册',q:0,d:'客户 App 的能源视图与设置项。'},
+ {n:'Fluence Nispera · 组合可视化与自动报告',u:'https://blog.fluenceenergy.com/centralize-portfolio-visibility-and-automate-reporting',t:'官方博客',q:0,d:'组合级看板与报告自动化。'},
+ {n:'Wärtsilä GEMS 第七代平台发布',u:'https://www.wartsila.com/gbr/media/news/06-08-2024-wartsila-s-seventh-generation-gems-digital-energy-platform-supports-rapid-pace-of-scale-and-change-in-global-energy-storage-industry-3480027',t:'官方新闻',q:0,d:'站点+组合监控、电芯级数据、自治调度。'},
+ {n:'AlsoEnergy PowerTrack（Stem / Power Factors）',u:'https://home.alsoenergy.com/powertrack',t:'产品页',q:0,d:'组合/资产统一视图与实际 vs 天气修正产量。'},
+ {n:'FlexGen HybridOS',u:'https://www.flexgen.com/software/hybridos-energy-management-system',t:'官网',q:0,d:'站点+fleet 控制、日前调度、数字孪生。'},
+ {n:'FlexGen HybridOS Analyze',u:'https://flexgen.com/products/hybridos-analyze',t:'官网',q:0,d:'性能分析与收益偏差。'},
+ {n:'Powin StackOS',u:'https://powin.com/software/',t:'官网',q:0,d:'BMS/TMS/EMS 三层软件栈。'},
+ {n:'Schneider EcoStruxure Power Automation System UI',u:'https://se.com/be/en/product-range/61456-ecostruxure-power-automation-system-user-interface',t:'官网',q:0,d:'单线图着色、SOE 1ms、告警树、扰动浏览器。'},
+ {n:'Schneider EcoStruxure Power Operation',u:'https://www.se.com/tw/zh/product-range/65405-ecostruxure-power-operation/',t:'官网',q:0,d:'电力监控 HMI 与高级分析。'},
+ {n:'Enphase 支持中心（面板级监控）',u:'https://support.enphase.com/',t:'支持站',q:0,d:'逐板发电、电池 SOC、自用电比例。'},
+ {n:'阳光电源 iSolarCloud 产品页',u:'https://official-overseas-aks-na.sungrowpower.com/in/en/products/cloud-software/isolarcloud',t:'官网',q:0,d:'2.5D 能流、AI 诊断、Smart IV、远程升级。'},
+ {n:'华为 FusionSolar 储能监控文档',u:'https://support.huawei.com/enterprise/zh/doc/EDOC1100259027/3b61e976',t:'官方文档',q:0,d:'拓扑视图、电芯数据、未来 24h 调度计划可视化。'},
+ {n:'固德威 SEMS 智慧能源管理',u:'https://us.goodwe.com/news/sems-series-smart-energy-management-system',t:'官方新闻',q:0,d:'9 种本地运行模式、AI Agent 运维、动态电价。'},
+ {n:'许继电气 XJ EMS',u:'https://xjec.com/en/EnergyStorageManagementSystem/567494237499461.shtml',t:'官网',q:0,d:'GW 级采集、AGC/AVC、电池健康评级。'},
+ {n:'海博思创 HyperCloud 官网',u:'https://www.hyperstrong.com/en',t:'官网',q:0,d:'全生命周期溯源、AI 预警、智能交易。'},
+ {n:'派能科技官网',u:'https://www.pylontech.com.cn/',t:'官网',q:0,d:'远程策略下发、寿命预测、收益分析界面。'},
+ {n:'科华数据官网',u:'http://www.kehua.com.cn/',t:'官网',q:0,d:'远程一键诊断、在线派单、电池数字孪生。'},
+ {n:'锦浪云 GinlongCloud',u:'https://www.ginlongcloud.com',t:'云平台',q:0,d:'可视化大屏、OTA、AI 动态电价。可直接打开。'},
+ {n:'南瑞继保 / 多家 EMS 方案 PDF',u:'http://cesforum.cn/res/periodical/structure/ad33b734fe15a968169483fee4cda03b.pdf',t:'方案 PDF',q:0,d:'站端+云主站两级架构、三子系统划分。'},
+ {n:'国内 EMS 厂商综述对比表（南瑞/许继/长园/四方/国能日新）',u:'http://mp.weixin.qq.com/s?__biz=MzYzMjI4NDU0Ng==&mid=2247488524',t:'行业综述',q:0,d:'多家 EMS 功能横向对比。'},
+ {n:'RenaisEnergy EMS 功能清单',u:'https://www.renaisenergy.com/?p=246/',t:'产品功能页',q:1,d:'功能条目写得极清楚，适合当需求模板。'},
+ // 标准与判据
+ {n:'GB/T 42726-2023 电化学储能电站监控系统技术规范',u:'https://www.chinesestandard.net/PDF.aspx/GBT42726-2023',t:'标准',q:0,d:'采集/控制响应、告警三级、SOE、事故追忆、存储 ≥3 月。'},
+ {n:'GB/T 42726 条文摘要（中文）',u:'https://m.bzxz.net/bzxz/195516.html',t:'标准解读',q:0,d:'便于快速查条文要点。'},
+ {n:'GB/T 34120-2023 储能变流器技术要求（国标全文公开）',u:'https://openstd.samr.gov.cn/bzgk/gb/newGbInfo?hcno=DF57B7AAD74997D07BF9688FCEBFA4B0',t:'★ 官方标准',q:0,d:'PCS 须监测交直流侧电压电流频率功率，本地存储 ≥180 天。'},
+ {n:'GB/T 36547-2024 解读（第 12 章监控与信息上送）',u:'http://mp.weixin.qq.com/s?__biz=MzAwOTE0NjA5Mg==&mid=2247633362&idx=1&sn=7658fe98cdcba3aedf6a5194f22210a4',t:'标准解读',q:0,d:'强制上送遥测/遥信/遥调/遥控清单。'},
+ {n:'发改委 27 号令 · 电力监控系统安全防护规定（国务院公报 PDF）',u:'https://www.gov.cn/gongbao/2025/issue_11806/material/gwygb202502.pdf',t:'★ 法规原文',q:0,d:'安全分区、网络专用、横向隔离、纵向认证。与本项目 OTA 合规红线直接相关。'},
+ {n:'DL/T 1989-2019 监控与 BMS 通信协议',u:'https://www.ndls.org.cn/standard/detail/597d668059371190f54ef302aabe439b',t:'标准',q:0,d:'电池系统/簇/模块/单体分层模型。'},
+ {n:'电化学储能电站安全监测信息系统技术规范（征求意见稿 PDF）',u:'https://cdn.iesplaza.com//uploads/files/20241017/1729148762611269.pdf',t:'规范 PDF',q:0,d:'告警三级定义、显示 ≤2s、SOE 分辨率、事故追忆 180s。注意为征求意见稿。'},
+ {n:'SunSpec 信息模型参考',u:'https://sunspec.org/sunspec-information-model-reference-sunspec-alliance/',t:'标准/模型',q:0,d:'Model 120 储能、203/213 电表、124/802 电池。'},
+ {n:'SunSpec Modbus 寄存器映射（光储集成）',u:'https://industrialmonitordirect.com/zh-hans/blogs/knowledgebase/sunspec-modbus-register-maps-for-pvstorage-integration',t:'技术文章',q:0,d:'把信息模型落到寄存器，便于对照点表。'},
+ {n:'安科瑞储能测点清单页',u:'http://www.acrelzy.com/Products-2536835.html',t:'测点清单',q:0,d:'BMS / PCS / 电表 / 辅助系统的逐项监视点。'},
+ {n:'储能监控大屏指标设计（分区域该放什么）',u:'https://www.bjhongshantech.com/articles/energy-storage-power-station-dashboard-metrics.html',t:'设计文章',q:0,d:'特别强调先统一时区/时标/充放电正负号/单位/站级聚合边界再做对账。'},
+ {n:'BESS KPI：收益捕获与性能指标',u:'https://www.delfos.energy/blog-posts/bess-kpis-revenue-capture',t:'行业文章',q:0,d:'RTE、可用率、循环、衰减率等 KPI 定义。'},
+ {n:'IEC 61850 / IEC 104 在储能场景的信息点',u:'http://mp.weixin.qq.com/s?__biz=MzYzMzMwMzMyMw==&mid=2247485083&idx=1&sn=e2417d56881896b6d667924ddc63d069',t:'技术文章',q:0,d:'MMXU/ZBAT/GGIO 逻辑节点、104 的 ASDU 类型与遥控遥调。'},
+];
+
+const GAPS = [
+ {c:'站级总览 / KPI / 能流图',m:'全站 KPI 卡、动态能流、当日故障与收益统计',o:'总览页 + 实时监控能量流，且箭头方向随充放电/购售电翻转',s:'有',n:'现有实现质量不低，方向感知与 stale 提示比多数商业产品细致'},
+ {c:'一次接线图 + 拓扑着色',m:'动态拓扑分析、按开关状态着色、下钻',o:'一次接线图（含潮流方向）；辅助舱用虚线挂辅助母线',s:'部分',n:'有方向与拓扑，但无「带电/停电/接地」状态着色与断路器下钻'},
+ {c:'物理装配 / 爆炸图',m:'多数商业产品没有这一层，或只有 3D 场站模型',o:'4 部位 18 部件 87 测点爆炸图 + 部件点表',s:'有',n:'★ 这是本项目超出市面常见水平的一项，别当成待补缺口'},
+ {c:'历史曲线 / 趋势',m:'多测点、时/日/月/年、序列对比',o:'历史曲线（功率 / SOC）+ 实时监控全天 SOC 走势',s:'部分',n:'缺充放电功率热力图、峰平谷系数图、年/月/总电量切换'},
+ {c:'分设备实时监视（PCS/BMS/电表细项）',m:'三相电压电流、无功、功率因数、直流侧、模块温度、故障码、单体最高最低电压、压差、温差、绝缘电阻',o:'实时监控是站级快照 + 设备类型状态灯；装配视图有点表定义',s:'缺',n:'★ 点已定义但没画成运行值看板。补这一页的边际成本最低'},
+ {c:'辅助系统（消防/空调/安防）运行值',m:'烟感/温感/可燃气体/水浸/门禁/空调温湿度的当前值与联动状态',o:'assembly.js 定义了 111-133 号辅助点与部件，爆炸图也画了，但无实时状态页',s:'缺',n:'★ 后端 17/ 已有 aux_sim 与选配点，前端缺一个呈现页；属「后端有、前端没门把手」'},
+ {c:'电池健康 / 衰减分析',m:'SOH 趋势、容量衰减率、RTE、可用率、循环次数/EFC、保修跟踪',o:'收益页有等效循环与衰减成本；assembly 有 SOH/循环点定义',s:'部分',n:'经济性口径已算，但没做成设备健康看板'},
+ {c:'告警分级 / SOE / 事故追忆',m:'三级声光推出、SOE ≤2ms、事故追忆 180s、确认/复归/抑制、告警树',o:'告警中心是事件与状态迁移展示',s:'缺',n:'★ 后端 20/ 已有告警 SOE 模块，前端无对应工作流界面'},
+ {c:'告警工单 / 派单 / 推送',m:'工单流、指派、邮件/SMS/App/Webhook',o:'无',s:'缺',n:'属运维产品化能力，优先级低于监视完整性'},
+ {c:'策略配置',m:'计划曲线、削峰填谷、需量、防逆流、动态扩容、备电、光储协同',o:'策略配置页九策略 + 仲裁优先级',s:'有',n:'策略数量与优先级展示是强项'},
+ {c:'调度计划可视化 / 预测',m:'未来 24h 充放电计划、计划 vs 实际偏差、光伏/负荷/电价预测',o:'无',s:'缺',n:'华为 FusionSolar 的次日计划图是最值得抄的一条'},
+ {c:'分时电价日历 / 峰平谷图',m:'12×24 峰平谷系数热力、电价趋势叠 SOC',o:'收益页按分时电价与需量计费核算，但无日历可视化',s:'部分',n:'国内工商业储能的招牌功能，建议优先补'},
+ {c:'收益分析 / 经济性',m:'峰谷套利、需量节省、卖电收入、衰减成本、净收益、ROI',o:'收益分析含净收益/充电成本/卖电收入/衰减成本/等效循环/回收期',s:'有',n:'口径写得比多数产品清楚（明确标注「不是电网结算账单」）'},
+ {c:'报表 / 导出',m:'日/周/月/年报、CSV/Excel、打印 PDF、合规归档',o:'报表系统 + 打印存 PDF + 后端 CSV 四种导出',s:'部分',n:'★ 口径修正：PDF 已由 window.print() 实现；缺的是服务器侧套版 Word/PDF 文件'},
+ {c:'多站点 fleet / 地图 / 跨站排名',m:'一张屏管全部电站、组合 KPI、设备→站点→组合穿透',o:'单站单 scenario',s:'缺',n:'★ 国外平台最普遍的差距；但这是产品形态问题，不是加个页面能补'},
+ {c:'按角色定制看板',m:'executive 简洁 KPI / 技术视图下钻 / 运维视图',o:'仅有 RBAC 菜单权限，无看板定制',s:'缺',n:'需先有 widget 体系'},
+ {c:'移动端 / PWA / 推送',m:'手机 App、可安装 PWA、告警推送',o:'Web 单端',s:'缺',n:'响应式已有基础，但无移动专用视图与推送'},
+ {c:'OTA / 版本 / 健康检查界面',m:'远程固件升级、版本管理、配置变更、回滚状态',o:'后端 22/ 有 prepare/verify/activate/rollback/status 完整实现',s:'缺',n:'★ 最典型的「后端完整、前端零入口」，且已有健康门与审计，补 UI 即可闭环'},
+ {c:'进程守护 / 链路健康面板',m:'采集器/主站/网关进程状态、重启、健康检查',o:'设备管理页有模拟源面板与链路状态，但非 19/ supervisor 的真实进程视图',s:'部分',n:'19/ 已能拉起 4 个子进程并绑定 RT 调度，前端未接这块状态'},
+ {c:'实时推送机制',m:'WebSocket / SSE 亚秒级推送',o:'5s setInterval 轮询（app.js:391）',s:'部分',n:'工业产品多用 <1s 推送；但现场 1GB RAM 工控机需权衡'},
+ {c:'数据「缺失」显式态',m:'未采集字段显示缺失，不填 0',o:'已有 stale / 无实时源 / 数据未就绪 ≠ 加载失败 的分流设计',s:'有',n:'★ 领祺那条行业共识，本项目已做得比多数产品好；latest_realtime 恒 null 是唯一遗留'},
+ {c:'用户 / 权限 / 审计',m:'RBAC、审计日志、口令策略、强制改密、管理员重置',o:'用户与权限页 + 审计哈希链 + 强制改密 + 重置口令（本轮补齐）',s:'有',n:'等保 A 类已闭环'},
+];
+
+const STANDARDS = [
+ {c:'GB/T 42726-2023',n:'电化学储能电站监控系统技术规范',r:'采集响应 ≤3s；控制指令到现地层 ≤1s；告警分一/二/三级；SOE 分辨率 ≤2ms；事故追忆采样 ≥1 次/s、时长 ≥180s（前 ≥60s、后 ≥120s）；历史数据存储 ≥3 个月；协议 DL/T 860、DL/T 634.5104、GB/T 19582。',u:'https://m.bzxz.net/bzxz/195516.html'},
+ {c:'GB/T 36547-2024',n:'电化学储能电站接入电网技术规定（第 12 章）',r:'应向调度提供遥测/遥信/遥调/遥控与保护信号。上送：并网频率、电压、电流、有功/无功、功率因数、电能质量；可充/可放电量、充/放电电量、能量状态；开断设备状态、充放电状态、故障、远动/通信状态；北斗对时。',u:'http://mp.weixin.qq.com/s?__biz=MzAwOTE0NjA5Mg==&mid=2247633362&idx=1&sn=7658fe98cdcba3aedf6a5194f22210a4'},
+ {c:'GB/T 34120-2023',n:'电化学储能系统储能变流器技术要求',r:'PCS 须实时监测直流侧电压/电流/功率/电池状态与交流侧电压/电流/频率/功率、通信状态；本地存储 ≥180 天；故障记录、绝缘检测、双网冗余。',u:'https://openstd.samr.gov.cn/bzgk/gb/newGbInfo?hcno=DF57B7AAD74997D07BF9688FCEBFA4B0'},
+ {c:'GB/T 36276-2023',n:'电力储能用锂离子电池',r:'配合 GB/T 34131（BMS）：测单体电压、温度、总电流、总电压、绝缘电阻；估算 SOC/SOH；分级报警、故障录波、均衡。',u:'http://www.gzzkjc.net/Article-1612621.html'},
+ {c:'发改委 27 号令',n:'电力监控系统安全防护规定（2025-01-01 施行）',r:'安全分区、网络专用、横向隔离、纵向认证；储能电站监控纳入电力监控系统；生产控制区禁无线功能产品；禁止穿越生产控制区边界的通用网络服务；供应商全生命周期修漏洞义务（= OTA 的义务来源）。',u:'https://www.gov.cn/gongbao/2025/issue_11806/material/gwygb202502.pdf'},
+ {c:'网络安全法 / 36 号文',n:'日志留存要求',r:'网络日志留存 ≥6 个月；权限变更日志须存档；重要数据建议 ≥2 年。',u:'https://cloud.tencent.com/developer/news/129895'},
+ {c:'IEC 61850 / DL/T 860',n:'站内通信与信息模型',r:'逻辑节点 MMXU（测量）、XCBR/CSWI（断路器/开关控制）、PTOC（过流保护）、GGIO（通用遥信遥测）、ZBAT（电池）；MMS 监视/下令、GOOSE 毫秒级联闭锁、SV 采样值。',u:'http://mp.weixin.qq.com/s?__biz=MzYzMzMwMzMyMw==&mid=2247485083&idx=1&sn=e2417d56881896b6d667924ddc63d069'},
+ {c:'IEC 60870-5-104 / DL/T 634.5104',n:'调度对接',r:'ASDU：总召唤 100、带时标遥测 13（有功/无功/SOC）、带时标遥信 30、遥控 45（选择-执行两段式）、遥调 49（下发功率定值）；TCP 2404，双平面 + 纵向加密。',u:'http://mp.weixin.qq.com/s?__biz=MzYzMzMwMzMyMw==&mid=2247485083&idx=1&sn=e2417d56881896b6d667924ddc63d069'},
+ {c:'DL/T 1989-2019',n:'电化学储能电站监控与 BMS 通信协议',r:'模型含电池系统 / 簇 / 模块 / 单体四级；端口 102（61850）/ 2404（104）/ 502（Modbus）；报告 dchg + 周期，支持总召。',u:'https://www.ndls.org.cn/standard/detail/597d668059371190f54ef302aabe439b'},
+ {c:'SunSpec Model 120 / 124 / 203 / 802',n:'储能与电表信息模型',r:'120：SOC%、充放电功率、直流电流电压、最大充放电功率定值、运行模式、累计充放电能量；203/213：电表正反向电量、需量；124/802：电池 SoC 与功率。',u:'https://sunspec.org/sunspec-information-model-reference-sunspec-alliance/'},
+ {c:'安全监测信息系统技术规范（征求意见稿）',n:'告警与追忆细则',r:'一级（立即停机/停电）、二级（立即应急）、三级（加强监视）；声光报警 + 画面推出，显示 ≤2s；SOE 单装置 ≤1ms；事故追忆 ≥180s；重要数据 ≥2 年。注意：征求意见稿，正式版以发布为准。',u:'https://cdn.iesplaza.com//uploads/files/20241017/1729148762611269.pdf'},
+ {c:'行业 KPI 惯例',n:'性能与收益指标定义',r:'RTE 往返效率 = 放电能量 / 充电能量；可用率 ≥95~98%；等效满循环 EFC；容量衰减率 ≤2%/年；LCOE 度电成本；调度指令响应率 100%；收益完成率。',u:'https://www.delfos.energy/blog-posts/bess-kpis-revenue-capture'},
+];
+
+/* ===================== 渲染 ===================== */
+const $ = s => document.querySelector(s);
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const a = (u,t) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(t||u)}</a>`;
+const badge = q => q ? '<span class="badge b-v">⭐ 已核验</span>' : '<span class="badge b-q">待核验</span>';
+const stag = s => `<span class="tag t-${s==='有'?'yes':s==='部分'?'part':s==='已定义'?'info':s==='待核'?'part':'no'}">${esc(s)}</span>`;
+
+function stats(){
+  const items=[
+    [FEATURES.length,'功能点'],[new Set(FEATURES.map(f=>f[0])).size,'功能域'],
+    [METRICS.length,'监视数据项'],[PRODUCTS.length,'平台 / 案例'],
+    [LINKS.length,'可访问链接'],[STANDARDS.length,'标准判据'],[GAPS.length,'对照项'],
+  ];
+  $('#stats').innerHTML=items.map(([n,l])=>`<div class="stat"><b>${n}</b><span>${l}</span></div>`).join('');
+}
+
+function features(){
+  const cats=[...new Set(FEATURES.map(f=>f[0]))];
+  $('#featBody').innerHTML=cats.map((c,i)=>{
+    const rows=FEATURES.filter(f=>f[0]===c);
+    return `<h3>${i+1}. ${esc(c)} <span style="color:var(--ink3);font-weight:400;font-size:12px">（${rows.length} 项）</span></h3>
+    <div class="grid">`+rows.map(([cat,n,d,v])=>`
+      <div class="card" data-txt="${esc((cat+' '+n+' '+d+' '+v).toLowerCase())}">
+        <h4>${esc(n)}</h4>
+        <p>${esc(d)}</p>
+        <div class="chips"><span class="chip">「${esc(cat)}」</span></div>
+        <div class="chips"><span class="chip a">出处：${esc(v)}</span></div>
+      </div>`).join('')+`</div>`;
+  }).join('');
+}
+
+function metrics(){
+  const cats=[...new Set(METRICS.map(m=>m[0]))];
+  $('#metricBody').innerHTML=cats.map(c=>{
+    const rows=METRICS.filter(m=>m[0]===c);
+    return `<h3>${esc(c)} <span style="color:var(--ink3);font-weight:400;font-size:12px">（${rows.length} 项）</span></h3>
+    <table data-txt="${esc(c.toLowerCase())}"><thead><tr>
+      <th style="width:23%">数据项</th><th style="width:13%">单位</th><th style="width:15%">典型来源</th>
+      <th style="width:9%">15/ 现状</th><th>说明 / 判据</th></tr></thead><tbody>`+
+    rows.map(([cat,n,u,src,ours,note])=>`<tr data-txt="${esc((cat+' '+n+' '+u+' '+src+' '+ours+' '+note).toLowerCase())}">
+      <td><b>${esc(n)}</b></td><td class="mono">${esc(u)}</td><td>${esc(src)}</td>
+      <td>${stag(ours)}</td><td>${esc(note)}</td></tr>`).join('')+`</tbody></table>`;
+  }).join('')+`<div class="note info" style="margin-top:18px"><b>怎么读这张表：</b>「缺」= 前端确实没有；「已定义」= 点表/装配视图里有定义但没画成实时值（这是本项目最集中、也最容易补的一类）；「部分」= 有近似实现但不完整；「待核」= 需要进一步确认字段是否落地。全部基于代码实查，不是按清单推测。</div>`;
+}
+
+let prodR='全部', linkT='全部';
+function products(){
+  const regs=['全部',...new Set(PRODUCTS.map(p=>p.r))];
+  $('#prodFilter').innerHTML=regs.map(r=>`<button class="chip ${r===prodR?'v':''}" data-r="${esc(r)}" style="cursor:pointer;font-family:inherit;font-size:11.5px">${esc(r)}</button>`).join('');
+  document.querySelectorAll('#prodFilter button').forEach(b=>b.onclick=()=>{prodR=b.dataset.r;products();filter();});
+  $('#prodBody').innerHTML=PRODUCTS.filter(p=>prodR==='全部'||p.r===prodR).map(p=>`
+    <div class="card" data-txt="${esc((p.r+' '+p.v+' '+p.p+' '+p.t+' '+p.f.join(' ')+' '+p.m.join(' ')+' '+p.n).toLowerCase())}">
+      <h4>${esc(p.v)} · ${esc(p.p)}</h4>
+      <div class="meta">${esc(p.r)} ｜ ${badge(p.q)} ｜ ${esc(p.t)}</div>
+      <p style="margin-bottom:4px"><b style="color:var(--accent2)">功能：</b>${esc(p.f.join(' · '))}</p>
+      <p style="margin-bottom:8px"><b style="color:var(--teal)">数据：</b>${esc(p.m.join(' · '))}</p>
+      <div class="chips"><span class="chip">${esc(p.n)}</span></div>
+      <p style="margin-top:10px;margin-bottom:0">${a(p.u,'打开链接 ↗')}</p>
+    </div>`).join('');
+}
+
+function links(){
+  const types=['全部',...new Set(LINKS.map(l=>l.t))];
+  $('#linkFilter').innerHTML=types.map(t=>`<button class="chip ${t===linkT?'v':''}" data-t="${esc(t)}" style="cursor:pointer;font-family:inherit;font-size:11.5px">${esc(t)}</button>`).join('');
+  document.querySelectorAll('#linkFilter button').forEach(b=>b.onclick=()=>{linkT=b.dataset.t;links();filter();});
+  $('#linkBody').innerHTML=LINKS.filter(l=>linkT==='全部'||l.t===linkT).map(l=>`
+    <div class="lk" data-txt="${esc((l.n+' '+l.u+' '+l.t+' '+l.d).toLowerCase())}">
+      <div class="n"><div class="t">${esc(l.n)}</div><div class="u">${a(l.u,l.u)}</div><div class="d">${esc(l.d)}</div></div>
+      <span style="display:flex;flex-direction:column;gap:5px;align-items:flex-end">
+        ${badge(l.q)}<span class="chip">${esc(l.t)}</span></span>
+    </div>`).join('');
+}
+
+function gaps(){
+  $('#gapBody').innerHTML=`<table><thead><tr>
+    <th style="width:19%">能力项</th><th style="width:26%">市面标配</th><th style="width:26%">15/ 现状（实查）</th>
+    <th style="width:7%">判定</th><th>判断 / 建议</th></tr></thead><tbody>`+
+  GAPS.map(g=>`<tr data-txt="${esc((g.c+' '+g.m+' '+g.o+' '+g.s+' '+g.n).toLowerCase())}">
+    <td><b>${esc(g.c)}</b></td><td>${esc(g.m)}</td><td>${esc(g.o)}</td>
+    <td>${stag(g.s)}</td><td>${esc(g.n)}</td></tr>`).join('')+`</tbody></table>
+  <div class="note" style="margin-top:18px"><b>按「投入产出」排的补齐顺序（我的判断）：</b>
+  <ul class="tight">
+    <li><b>第 1 梯队 · 只差呈现，数据已在库：</b>辅助系统实时状态页（17/ 的 111-133 点）、分设备 PCS/BMS/电表细项页、OTA 状态页（22/ 完整）、进程健康页（19/ 完整）。这四项都是「补一个页面」，不动后端、不动点表，风险最低。</li>
+    <li><b>第 2 梯队 · 需要后端小改：</b>告警确认/复归工作流 + SOE 展示（20/ 已有模块）、分时电价日历 / 峰平谷图、服务器侧套版 Word/PDF 导出。</li>
+    <li><b>第 3 梯队 · 属产品形态或需引入新能力，建议单独立项：</b>多站点 fleet 视图、预测与次日调度计划、按角色定制看板、移动端与推送、WebSocket 亚秒推送。</li>
+  </ul></div>`;
+}
+
+function standards(){
+  $('#stdBody').innerHTML=STANDARDS.map(s=>`
+    <div class="card" style="margin-bottom:10px" data-txt="${esc((s.c+' '+s.n+' '+s.r).toLowerCase())}">
+      <h4><span class="mono" style="color:var(--accent2)">${esc(s.c)}</span> · ${esc(s.n)}</h4>
+      <p style="margin:6px 0">${esc(s.r)}</p>
+      <p style="margin:0">${a(s.u,'查看依据 ↗')}</p>
+    </div>`).join('');
+}
+
+/* 搜索：跨全部页签过滤卡片/行 */
+function filter(){
+  const q=($('#q').value||'').trim().toLowerCase();
+  document.querySelectorAll('[data-txt]').forEach(el=>{
+    el.style.display = (!q || el.dataset.txt.includes(q)) ? '' : 'none';
+  });
+  // 隐藏空分组标题
+  document.querySelectorAll('#featBody h3, #metricBody h3').forEach(h=>{
+    let n=h.nextElementSibling, visible=false;
+    if(n) n.querySelectorAll('[data-txt]').forEach(e=>{ if(e.style.display!=='none') visible=true; });
+    h.style.display=visible?'':'none';
+    if(n) n.style.display=visible?'':'none';
+  });
+}
+
+$('#q').addEventListener('input',filter);
+document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on'); $('#'+b.dataset.s).classList.add('on'); filter();
+  window.scrollTo({top:0,behavior:'smooth'});
+});
+
+stats(); features(); metrics(); products(); links(); gaps(); standards();
+</script>
+</body>
+</html>

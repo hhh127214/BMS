@@ -34,6 +34,7 @@
 #pragma once
 
 #include "data_models.h"
+#include "config/tou_config.h"   // M1：电价改由平台模板导出的编译期常量提供
 #include "device_io.h"
 #include "dispatch_coordinator.h"
 #include "plant_model.h"
@@ -844,7 +845,7 @@ private:
             double h = std::fmod(t_, 86400.0) / 3600.0;
             bool valley = (h < 8.0 || h >= 22.0);
             rt.pricing.cur_tou_type  = valley ? TouType::kValley : TouType::kPeak;
-            rt.pricing.cur_tou_price = valley ? 0.30 : 0.90;
+            rt.pricing.cur_tou_price = ems_tou_price_two_tier(valley);
         }
 
         // 下一拍预测（供安全层的并网/变压器边界做前瞻，消除阶梯跳变穿越）

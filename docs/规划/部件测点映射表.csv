@@ -86,3 +86,4 @@
 站内·一次,变压器,绕组温度 / 油温,MEAS.METER.TR_TEMP,—,°C,analog,已定义·配置追加(109),干变温控仪 → Modbus RTU
 站内·一次,变压器,负载率,MEAS.METER.TR_LOAD_RATE,—,%,analog,已定义·配置追加(110),由关口功率 / 容量推算或温控仪给
 站内·一次,光伏逆变器,光伏出力,DP_METER_P_PV,EMS_P_PV,kW,analog,已有,Modbus TCP
+站内·一次,厂区负载,负荷功率,DP_METER_P_LOAD,EMS_P_LOAD,kW,analog,已有,关口表分路计量（负荷支路；与「关口电表·分路功率」同一测点的负荷分量）

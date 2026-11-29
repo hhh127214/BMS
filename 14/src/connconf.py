@@ -118,6 +118,20 @@ def conn_path_in_dir(directory: str) -> str:
     return os.path.join(directory, CONN_NAME)
 
 
+def conn_path_for(device_id: str) -> str:
+    """某台设备的接入参数路径：`<id>.conn`，与 `<id>.csv` 同 stem 同目录。
+
+    为什么 flat 不到子目录：一次装配 = 一份点表 + 一份接入参数
+    （见 schema.sql 的 device_conn 注释），两者用同一个 stem 放在一起，
+    现场 `ls` 一眼能看出哪台缺哪份。13/src/device_conn_set.h 的目录约定
+    也写的是这一份，两处必须一致。
+
+    ★ 只用 `pointmap._safe_id()` 做文件名过滤：设备号进文件名的地方已经
+      有这一道（点表就是 `<id>.csv`），再写一套过滤规则迟早分叉。
+    """
+    return os.path.join(pointmap.map_dir(), f"{pointmap._safe_id(device_id)}.conn")
+
+
 # =====================================================================
 # 归一化
 # =====================================================================
@@ -326,6 +340,82 @@ def save(conn: dict) -> dict:
     payload = b"\xef\xbb\xbf" + dumps(c).encode("utf-8")   # BOM：Excel 打开不乱码
     _atomic_write(path, payload)
     return {"path": path, "bytes": len(payload)}
+
+
+def save_for_device(device_id: str, conn: dict,
+                    also_primary: bool = True) -> dict:
+    """把某台设备的接入参数落成 `<device_id>.conn`（多台形态）。
+
+    返回 {"path", "bytes", "primary_path", "primary_bytes", "primary"}。
+
+    ★ 为什么要与 `save()` 并存而不是替换它：
+      端侧有两个消费方 —— 新的 `device_conn_set.h`（认 `<id>.conn`）和老的
+      单台路径（认 `active.conn`）。切换期两者都得能用，否则"平台改成多台"
+      这一步一落地，老路径的探针/采集当场读不到配置。
+      `active.conn` 在这里是**主表快照**：内容 = 本次保存的这台，仅用于
+      兼容老工具；多台以 `<id>.conn` 为准（13/ 的集合加载器明确忽略它）。
+
+    ★ 文件名用 `pointmap._safe_id()` 过滤，与 `<id>.csv` 同一套规则 ——
+      两套过滤规则迟早会分叉，分叉表现是"点表在、接入参数不在"，两边不报错。
+
+    ★ 顺序：先写 `<id>.conn` 再写 `active.conn`。两者内容同源，第二个失败
+      只让快照旧一拍，不会造成"新 IP 连旧点表"—— 那种错只可能发生在
+      点表与接入参数分别来自不同次保存时（调用方要保证同一次事务里存两样）。
+    """
+    c = normalize(conn)
+    if str(c.get("device_id") or "") != str(device_id):
+        # 文件里的 device_id 必须与文件名一致，否则 13/ 的集合加载器会整体
+        # 判非法（那是**有意**的严格：两个"这台是谁"的真相源不许分叉）。
+        raise ConnConfError(
+            f"设备号不一致：参数里是「{c.get('device_id')}」，"
+            f"要写的文件名是「{device_id}」。两者分叉会让点表、接入参数、"
+            f"界面台账指向不同的设备。")
+
+    path = conn_path_for(device_id)
+    payload = b"\xef\xbb\xbf" + dumps(c).encode("utf-8")
+    _atomic_write(path, payload)
+    out = {"path": path, "bytes": len(payload),
+           "primary": False, "primary_path": None, "primary_bytes": 0}
+
+    if also_primary:
+        prim = save(c)
+        out.update({"primary": True,
+                    "primary_path": prim["path"],
+                    "primary_bytes": prim["bytes"]})
+    return out
+
+
+def remove_for_device(device_id: str) -> bool:
+    """删掉某台设备的 `<id>.conn`（设备被删/取消接入时）。
+
+    返回是否真的删了文件。
+
+    ★ 同时处理主表快照 `active.conn`：**只有它指向的也是这一台**才删。
+      为什么必须删：客户把地址清掉就是「这台先不接」，而 active.conn 里还留着
+      旧 IP，端侧（老的单台路径、modbus_probe 不带参数时）会继续去连它 ——
+      「界面上已经清空、程序还在连」，两边都不报错。这是 v1.2 起就防的那个坑。
+      为什么不能无条件删：多台部署下 active.conn 可能是**另一台**的快照，
+      删掉等于把别人的兜底路径也断了。
+    """
+    removed = False
+    p = conn_path_for(device_id)
+    if os.path.isfile(p):
+        os.unlink(p)
+        removed = True
+
+    prim = conn_path()
+    if os.path.isfile(prim):
+        try:
+            cur = load_file(prim)
+            if str(cur.get("device_id") or "") == str(device_id):
+                os.unlink(prim)
+                removed = True
+        except ConnConfError:
+            # 快照本身坏了：它已经不可用，留着只会让读它的进程硬失败。
+            # 删掉，让下一次保存重建。
+            os.unlink(prim)
+            removed = True
+    return removed
 
 
 def _atomic_write(path: str, payload: bytes) -> None:

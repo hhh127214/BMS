@@ -88,6 +88,15 @@ const STATE_KIND = {
   WARNING: 'b-warn', DERATED: 'b-warn', FAULT: 'b-bad', EMERGENCY: 'b-bad',
   HOLD_LAST: 'b-mute', OFFLINE: 'b-mute',
 };
+/* 系统运行状态码 → 中文。屏上印 NORMAL / FAULT 等于让人先背一张码表。
+   ★ orbit3d.js 里有一份同内容的 STATE_CN：大屏页不加载本文件（只引 api + 引擎），
+     引擎必须自带兜底，所以这张表存在两处。selftest 逐键比对两份必须相同 ——
+     靠"记得两边一起改"是不行的。 */
+const STATE_TEXT = {
+  NORMAL: '正常', READY: '就绪', INIT: '初始化', SELF_CHECK: '自检中',
+  WARNING: '预警', DERATED: '降额', FAULT: '故障', EMERGENCY: '紧急',
+  HOLD_LAST: '保持上一拍', OFFLINE: '离线',
+};
 const LEVEL_KIND = {
   INFO: 'b-info', WARNING: 'b-warn', DERATED: 'b-warn',
   FAULT: 'b-bad', EMERGENCY: 'b-bad',
@@ -100,13 +109,66 @@ const RESULT_TEXT = {
   ok: '正常', clamped: '区间夹紧', safety_clip: '安全削顶',
   gated: '门控归零', hold_last: '保持上一拍',
 };
+/* 告警等级 / 来源的显示名。★ 值仍是后端英文码（筛选参数、库字段、ALARM_LEVELS
+   都不改），只在界面上翻成中文 —— 与 RESULT_TEXT 同一套「code → 人话」口径。 */
+const LEVEL_TEXT = {
+  INFO: '提示', WARNING: '预警', DERATED: '降额',
+  FAULT: '故障', EMERGENCY: '紧急',
+};
+const SOURCE_TEXT = {
+  FSM: '状态机', COMM: '通信', TEMP: '温度',
+  TRANSFORMER: '变压器', SOC: '荷电状态',
+};
 
 function badge(text, kind) {
   return h('span', { class: `badge ${kind || 'b-mute'}`, text: text || '—' });
 }
-function stateBadge(state) { return badge(state, STATE_KIND[state] || 'b-mute'); }
-function levelBadge(level) { return badge(level, LEVEL_KIND[level] || 'b-mute'); }
+function stateBadge(state) {
+  const k = String(state == null ? '' : state).toUpperCase();
+  return badge(STATE_TEXT[k] || state, STATE_KIND[k] || 'b-mute');
+}
+function levelBadge(level) { return badge(LEVEL_TEXT[level] || level, LEVEL_KIND[level] || 'b-mute'); }
 function resultBadge(r) { return badge(RESULT_TEXT[r] || r, RESULT_KIND[r] || 'b-mute'); }
+
+/* ------------------- 本拍闭环「归因」中文 -------------------
+   ★ reason 不是枚举值，是 strategy_arbiter 拼出来的复合串（见
+     04/src/strategy_arbiter.h:150 与库内 step_record.reason 实测）：
+       ok / ok+shaper_hold / ok+l2_correction+shaper_hold
+       desired_clip(desired_below_lower)[+l2_correction]
+       state_gate:FAULT / hold_last
+       indep_* 场景另有一套「电价段 + 电价」形态（flat p=0.60）
+     所以不能整串查表，必须逐段解析再拼回。
+   ★ 未收录的段一律原样输出：宁可屏上露一个英文词，也不能因为漏配一项就
+     显示空白 —— 空白等于静默失败，看的人会以为是"没有归因"。 */
+const LOOP_TOKEN_TEXT = {
+  ok: '正常',
+  l2_correction: 'L2 偏差修正',
+  shaper_hold: '削峰保持',
+  hold_last: '保持上一拍',
+  no_strategy: '无策略输出',
+  interval_contradiction: '权限区间矛盾（下限高于上限）',
+  deadband: '死区保持（未超动作阈值）',
+  hysteresis_keep: '回滞保持（未达切换阈值）',
+  'desired_clip(desired_below_lower)': '期望值低于权限下限 → 按区间夹紧',
+  'desired_clip(desired_above_upper)': '期望值高于权限上限 → 按区间夹紧',
+};
+const TOU_SEG_TEXT = { valley: '谷段', flat: '平段', peak: '峰段', sharp: '尖峰段' };
+
+function loopReasonCn(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '—';
+  const parts = s.split('+').map(seg => {
+    const g = seg.trim();
+    if (LOOP_TOKEN_TEXT[g]) return LOOP_TOKEN_TEXT[g];
+    const st = /^state_gate:([A-Za-z_]+)$/.exec(g);
+    if (st) return '状态门控：' + (STATE_TEXT[st[1].toUpperCase()] || st[1]);
+    const tou = /^(valley|flat|peak|sharp)\s+p=([\d.]+)$/.exec(g);
+    if (tou) return (TOU_SEG_TEXT[tou[1]] || tou[1]) + '电价 ' + tou[2] + ' 元/kWh';
+    return g;
+  });
+  return parts.join(' · ');
+}
+/* ---- 本拍闭环归因中文表结束 ---- */
 
 /* ---------------------------- 通知条 ---------------------------- */
 let _toastTimer = null;
@@ -274,12 +336,15 @@ function table(cols, rows, opts) {
    ===================================================================== */
 function lineChart(cfg) {
   const W = 900, H = cfg.height || 250;
-  const padL = 54, padR = 14, padT = 12, padB = 26;
+  const hasAxis2 = !!(cfg.series2 && cfg.series2.length);
+  const padL = 54, padR = hasAxis2 ? 54 : 14, padT = 12, padB = 26;
   const iw = W - padL - padR, ih = H - padT - padB;
   const series = (cfg.series || []).filter(s => s && s.values && s.values.length);
-  if (!series.length) return `<svg viewBox="0 0 ${W} ${H}" class="chart"></svg>`;
+  const series2 = hasAxis2 ? cfg.series2.filter(s => s && s.values && s.values.length) : [];
+  const allDrawn = series.concat(series2);
+  if (!allDrawn.length) return `<svg viewBox="0 0 ${W} ${H}" class="chart"></svg>`;
 
-  const n = Math.max(...series.map(s => s.values.length));
+  const n = Math.max(...allDrawn.map(s => s.values.length));
   const all = series.flatMap(s => s.values).filter(v => v !== null && v !== undefined && !Number.isNaN(v));
   let yMin = Math.min(...all), yMax = Math.max(...all);
   if (cfg.yMin !== undefined) yMin = Math.min(yMin, cfg.yMin);
@@ -289,6 +354,24 @@ function lineChart(cfg) {
   if (yMax === yMin) { yMax += 1; yMin -= 1; }
   const pad = (yMax - yMin) * 0.1;
   yMin -= pad; yMax += pad;
+
+  // 第二轴（右，%等）：独立量程，画右侧刻度；序列用同一绘图区。
+  // ★ Y 不能在这里引用（const Y 定义在后，TDZ），Y2 只在 hasAxis2 分支内构造。
+  let aMin = 0, aMax = 1, Y2 = null;
+  if (hasAxis2 && series2.length) {
+    const all2 = series2.flatMap(s => s.values)
+      .filter(v => v !== null && v !== undefined && !Number.isNaN(v));
+    if (all2.length) {
+      aMin = Math.min(...all2); aMax = Math.max(...all2);
+      if (cfg.a2Min !== undefined) aMin = Math.min(aMin, cfg.a2Min);
+      if (cfg.a2Max !== undefined) aMax = Math.max(aMax, cfg.a2Max);
+      if (aMin > 0) aMin = 0;
+      if (aMax === aMin) { aMax += 1; aMin -= 1; }
+      const p2 = (aMax - aMin) * 0.1;
+      aMin -= p2; aMax += p2;
+      Y2 = v => padT + ih * (1 - (v - aMin) / (aMax - aMin));
+    }
+  }
 
   const X = i => padL + (n === 1 ? iw / 2 : iw * i / (n - 1));
   const Y = v => padT + ih * (1 - (v - yMin) / (yMax - yMin));
@@ -356,6 +439,23 @@ function lineChart(cfg) {
       stroke-width="${s.width || 1.7}" stroke-linejoin="round" stroke-linecap="round"
       ${s.dash ? `stroke-dasharray="${s.dash}"` : ''}/>`);
   });
+  // 第二轴曲线（右轴量程）；Y2 为 null = 第二轴无有效数据，跳过
+  if (hasAxis2 && Y2) {
+    for (let i = 0; i <= TICKS; i++) {
+      const v = aMin + (aMax - aMin) * i / TICKS;
+      out.push(`<text x="${W - padR + 8}" y="${Y2(v).toFixed(1)}" text-anchor="start"
+        font-size="11" fill="var(--text-3)">${v.toFixed(Math.abs(aMax - aMin) > 50 ? 0 : 1)}</text>`);
+    }
+    series2.forEach(s => {
+      const pts = s.values.map((v, i) =>
+        (v === null || v === undefined) ? null : `${X(i).toFixed(1)},${Y2(v).toFixed(1)}`)
+        .filter(Boolean).join(' ');
+      if (!pts) return;
+      out.push(`<polyline points="${pts}" fill="none" stroke="${s.color}"
+        stroke-width="${s.width || 1.7}" stroke-linejoin="round" stroke-linecap="round"
+        ${s.dash ? `stroke-dasharray="${s.dash}"` : ''}/>`);
+    });
+  }
 
   // 游标（可选）：竖线 + tooltip，默认隐藏；由页面侧绑定 mousemove 驱动。
   // 只放结构，不塞任何接口数据字符串 —— 数值由页面用 textContent 回填。
@@ -368,6 +468,15 @@ function lineChart(cfg) {
       const coords = s.values.map((v, i) =>
         (v === null || v === undefined) ? '' : `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
       out.push(`<circle class="chart-cursor-dot" data-si="${si}" data-points="${coords}"
+        cx="${padL}" cy="${padT}" r="3.5"
+        fill="${s.color}" stroke="var(--card)" stroke-width="1.5" style="display:none"/>`);
+    });
+    // 第二轴游标点：data-si 续接主轴系列序号，页面侧按 curSeries 全量反查
+    series2.forEach((s, si) => {
+      const gi = series.length + si;
+      const coords = s.values.map((v, i) =>
+        (v === null || v === undefined) ? '' : `${X(i).toFixed(1)},${Y2(v).toFixed(1)}`).join(' ');
+      out.push(`<circle class="chart-cursor-dot" data-si="${gi}" data-points="${coords}"
         cx="${padL}" cy="${padT}" r="3.5"
         fill="${s.color}" stroke="var(--card)" stroke-width="1.5" style="display:none"/>`);
     });
@@ -400,7 +509,20 @@ function sparkChart(cfg) {
   const iw = W - padL - padR, ih = H - padT - padB;
   const n = (cfg.values || []).length;
   const nums = (cfg.values || []).filter(v => v !== null && v !== undefined);
-  if (n < 2 || nums.length < 2) return `<svg viewBox="0 0 ${W} ${H}" class="chart"></svg>`;
+  if (n < 2 || nums.length < 2) {
+    /* ★ 样本不足不许静默空白：画出网格 + 明确文字，空态显式化。
+       （live 数据集刚起步时只有 1 拍，空白图会被当成「坏了」而不是「还没数据」） */
+    const out = [`<svg viewBox="0 0 ${W} ${H}" class="chart" role="img">`];
+    for (let gi = 1; gi <= 3; gi++) {
+      const gy = (padT + ih * gi / 4).toFixed(1);
+      out.push(`<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}"
+        stroke="var(--line)" stroke-width="1" opacity="0.5"/>`);
+    }
+    out.push(`<text x="${(W / 2).toFixed(1)}" y="${(padT + ih / 2 + 4).toFixed(1)}"
+      text-anchor="middle" font-size="11.5" fill="var(--text-3)">样本不足（${nums.length} 拍）· 暂不绘制走势</text>`);
+    out.push('</svg>');
+    return out.join('');
+  }
 
   let yMin = Math.min(...nums), yMax = Math.max(...nums);
   const pad = ((yMax - yMin) * 0.18) || 1;
@@ -564,13 +686,13 @@ function energyFlow(d) {
       ? `<line x1="${x1}" y1="${y}" x2="${base}" y2="${y}"
            class="flow-sweep"
            style="animation-delay:-${(performance.now() % FLOW_SWEEP_MS).toFixed(0)}ms"
-           stroke="var(--card)" stroke-width="${AT - 7}" stroke-linecap="round"
+           stroke="var(--flow-ink)" stroke-width="${AT - 7}" stroke-linecap="round"
            stroke-dasharray="30 70" opacity="0.5"/>`
       : '';
     // 有功率：白字 + 深色细描边（压在任何一路量测色上都读得清）；
     // 闲置：字用该路量测色，压在淡描边空杆上。
     const txt = active
-      ? `fill="var(--card)" stroke="rgba(15,23,42,.42)" stroke-width="2.2" paint-order="stroke"`
+      ? `fill="var(--flow-ink)" stroke="var(--flow-stroke, rgba(15,23,42,.42))" stroke-width="2.2" paint-order="stroke"`
       : `fill="${color}"`;
     const mx = ((x1 + base) / 2).toFixed(1);
     return `
@@ -624,7 +746,7 @@ function energyFlow(d) {
 
   // 贴面的白色闪电标（屏幕坐标平移缩放；不做面投影也读得出是储能）
   const bolt = (x, y, s, op) => `<polygon transform="translate(${x.toFixed(1)},${y.toFixed(1)}) scale(${s})"
-    points="1.8,-8.4 -5.3,1.4 -1.1,1.4 -3.2,8.4 5.3,-0.7 0.4,-0.7" fill="var(--card)" opacity="${op || 0.92}"/>`;
+    points="1.8,-8.4 -5.3,1.4 -1.1,1.4 -3.2,8.4 5.3,-0.7 0.4,-0.7" fill="var(--flow-ink)" opacity="${op || 0.92}"/>`;
 
   /* 尺寸口径：地块 h=26 → 屏幕 ±52 宽、±26 高（2:1 压扁），厚度 6。
      物件一律落在 u,v ∈ [-26,26] 内才不越出地块；按 u+v 由小到大画 = 远到近。 */
@@ -635,7 +757,7 @@ function energyFlow(d) {
       const a = u0 - du / 2, b = u0 + du / 2, p = v0 - dv / 2, q = v0 + dv / 2;
       const post = (u) => lineC(ip(u, p, 0), ip(u, p, tilt), c, 1.4, 0.5);
       const cells = [1 / 3, 2 / 3].map(k =>
-        lineC(ip(a + du * k, q, 0), ip(a + du * k, p, tilt), 'var(--card)', 0.85, 0.85)).join('');
+        lineC(ip(a + du * k, q, 0), ip(a + du * k, p, tilt), 'var(--flow-ink)', 0.85, 0.85)).join('');
       return `${post(a + 2.5)}${post(b - 2.5)}
         <polygon points="${P([[a, q, 0], [b, q, 0], [b, p, tilt], [a, p, tilt]])}" fill="${c}" opacity="0.5"/>
         ${cells}`;
@@ -653,7 +775,7 @@ function energyFlow(d) {
   const sceneBat = (c) => {
     const q = 5, fc = ip(-13, q, 8);
     const bays = [0.2, 0.4, 0.6, 0.8].map(k =>
-      lineC(ip(-23 + 40 * k, q, 0), ip(-23 + 40 * k, q, 13), 'var(--card)', 1.1, 0.85)).join('');
+      lineC(ip(-23 + 40 * k, q, 0), ip(-23 + 40 * k, q, 13), 'var(--flow-ink)', 1.1, 0.85)).join('');
     return `
       ${plate(c, 26, 6)}
       ${shadow(-3, -4, 19)}${shadow(15, 14, 8)}
@@ -666,9 +788,9 @@ function energyFlow(d) {
   // 负荷：主厂房（近端面开亮窗）+ 屋顶二层 + 烟囱冒烟 + 侧附楼
   const sceneLoad = (c) => {
     const winL = (v, u1, u2, z1, z2) =>
-      `<polygon points="${P([[u1, v, z2], [u2, v, z2], [u2, v, z1], [u1, v, z1]])}" fill="var(--card)" opacity="0.9"/>`;
+      `<polygon points="${P([[u1, v, z2], [u2, v, z2], [u2, v, z1], [u1, v, z1]])}" fill="var(--flow-ink)" opacity="0.9"/>`;
     const winR = (u, v1, v2, z1, z2) =>
-      `<polygon points="${P([[u, v1, z2], [u, v2, z2], [u, v2, z1], [u, v1, z1]])}" fill="var(--card)" opacity="0.9"/>`;
+      `<polygon points="${P([[u, v1, z2], [u, v2, z2], [u, v2, z1], [u, v1, z1]])}" fill="var(--flow-ink)" opacity="0.9"/>`;
     const puff = (u, v, z, r, op) => {
       const p = ip(u, v, z);
       return `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${r}" fill="${c}" opacity="${op}"/>`;
@@ -729,8 +851,8 @@ function energyFlow(d) {
   const sceneBus = (c) => {
     const ribs = [0.25, 0.5, 0.75].map(k => {
       const z = busH * k;
-      return lineC(ip(-8, 8, z), ip(8, 8, z), 'var(--card)', 1.2, 0.5)
-           + lineC(ip(8, 8, z), ip(8, -8, z), 'var(--card)', 1.2, 0.5);
+      return lineC(ip(-8, 8, z), ip(8, 8, z), 'var(--flow-ink)', 1.2, 0.5)
+           + lineC(ip(8, 8, z), ip(8, -8, z), 'var(--flow-ink)', 1.2, 0.5);
     }).join('');
     return `
       ${plate(c, 15, 5)}
@@ -771,7 +893,7 @@ function energyFlow(d) {
   const busLabel = ['交', '流', '母', '线'];
   const busMid = busBaseY - busH / 2;
   s.push(busLabel.map((ch, i) => `<text x="${cx}" y="${(busMid + (i - 1.5) * 16 + 4).toFixed(1)}"
-    text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--card)"
+    text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--flow-ink)"
     stroke="${C_BUS}" stroke-width="3.4" paint-order="stroke" stroke-linejoin="round">${ch}</text>`).join(''));
 
   // 连线（先画箭头，场景画在箭头端面之上）
@@ -861,6 +983,50 @@ function barChart(cfg) {
   return out.join('');
 }
 
+/* =====================================================================
+   分组柱状图（多序列并排，用于充放电统计等）
+   groups: [{ name, color, values: [] }]
+   ===================================================================== */
+function groupedBars(cfg) {
+  const W = 900, H = cfg.height || 200;
+  const padL = 46, padR = 12, padT = 12, padB = 30;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const labels = cfg.labels || [];
+  const groups = (cfg.groups || []).filter(g => g.values && g.values.length);
+  if (!groups.length) return `<svg viewBox="0 0 ${W} ${H}" class="chart"></svg>`;
+  const max = Math.max(...groups.flatMap(g => g.values), 1);
+  const n = labels.length || groups[0].values.length;
+  const slot = iw / n;
+  const bw = Math.max(3, slot * 0.6 / groups.length);
+  const out = [`<svg viewBox="0 0 ${W} ${H}" class="chart" preserveAspectRatio="none">`];
+  for (let i = 0; i <= 4; i++) {
+    const v = max * i / 4, y = padT + ih * (1 - i / 4);
+    out.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}"
+      stroke="var(--line)" stroke-width="1"/>`);
+    out.push(`<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end"
+      font-size="11" fill="var(--text-3)">${v.toFixed(max > 40 ? 0 : 1)}</text>`);
+  }
+  for (let i = 0; i < n; i++) {
+    const cx = padL + slot * (i + 0.5);
+    groups.forEach((g, gi) => {
+      const v = Number(g.values[i]) || 0;
+      const hgt = Math.max(1, ih * v / max);
+      const x = cx - (bw * groups.length) / 2 + bw * gi;
+      out.push(`<rect x="${x.toFixed(1)}" y="${(padT + ih - hgt).toFixed(1)}"
+        width="${bw.toFixed(1)}" height="${hgt.toFixed(1)}" rx="2"
+        fill="${g.color}" opacity="0.9"/>`);
+    });
+  }
+  const step = Math.max(1, Math.floor(n / 12));
+  for (let i = 0; i < n; i += step) {
+    const x = padL + slot * (i + 0.5);
+    out.push(`<text x="${x.toFixed(1)}" y="${H - 10}" text-anchor="middle"
+      font-size="11" fill="var(--text-3)">${labels[i] ?? i}</text>`);
+  }
+  out.push('</svg>');
+  return out.join('');
+}
+
 /* 横向比例条（收益构成等） */
 function ratioRow(label, value, max, color, unit) {
   const pct = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
@@ -942,21 +1108,21 @@ function exportSvgPng(svgEl, filename) {
      依据 = 三张实物爆炸图（联安消防 / 电气设计狄老师 / 消防配置）。
      图里只给了器件清单、没给精确物理坐标（本工程也没有厂家机械图），
      故按下述「行业通用默认」落位，全部集中在本函数，不碰数据层：
-       assembly.js 仍是 gen_assembly.py 从 CSV 生成，18 部件 / 87 测点不变。
+       assembly.js 仍是 gen_assembly.py 从 CSV 生成，部件 / 测点数以 CSV 为准（现 19 / 88）。
 
      默认排布（要调某器件位置，改本函数里的 px/py 即可）：
        电池舱（柜体左）  电池簇 / 电芯 / BMS主控 / 直流接触器 / 绝缘监测
        电气舱（柜体右）  PCS变流器 / PCS指令 + 汇流柜·控制柜（结构件，无点）
        设备层（柜顶·壁挂）消防主机 / 探测 / 灭火执行 / 报警指示 / 通风排烟
                         + 空调液冷 / 门禁安防 / 配电开关
-       站级（柜外）      关口电表 / 变压器 / 光伏逆变器
+       站级（柜外）      关口电表 / 变压器 / 光伏逆变器 / 厂区负载
 
    ★ 渲染分层：物理排布（正视角柜体分舱）+ 真 3D 等轴测 + 部件差异化造型。
      原 2×2 是「测点归属结构」的逻辑托盘，看不出真实柜体；三张实物图要的是
      「哪个器件装在柜里哪」的物理排布，且每个器件长相应跟功能相配
      （电池簇=堆叠模组、PCS=带散热片的变流器、消防钢瓶=圆柱+喷头、
      电表=带表盘的箱体……），而不是统一立方体。
-     造型只改渲染层；数据层（ASSEMBLY：4 部位 18 部件 87 测点）一字未动。
+     造型只改渲染层；数据层（ASSEMBLY，件数以 CSV 为准）一字未动。
      等轴测系数 ASM_KX 与 energyFlow 同一手感；三可见面按「顶亮·左前中·右前暗」着色，
      全部纯 SVG 手绘（不引图表库，受 selftest E 段约束）。
 
@@ -1144,13 +1310,13 @@ function shpXfmr(s, px, py, part, k) {              // 变压器：油箱 + 套�
   asmLabel(s, part, px + w * 0.5 + d * ASM_KX * 0.5, py + d * 0.55 + h, k.kind);
 }
 
-/* id → 造型函数（数据层 18 部件全部覆盖；无匹配时回落 shpPanel） */
+/* id → 造型函数（数据层 19 部件全部覆盖；无匹配时回落 shpPanel） */
 const PART_SHAPE = {
   cluster: shpRack, cell: shpModule, insul: shpPanel, contactor: shpRelay,
   bms: shpPanel, conv: shpInverter, cmdp: shpPanel, fire: shpPanel,
   fire_det: shpDetector, fire_sup: shpCylinder, fire_alarm: shpBeacon,
   fire_vent: shpLouver, hvac: shpAc, sec: shpDoor, sw: shpBreaker,
-  meter: shpMeter, tr: shpXfmr, pv: shpInverter
+  meter: shpMeter, tr: shpXfmr, pv: shpInverter, load: shpPanel
 };
 function asmPart(s, px, py, part, active) {
   const k = asmKind(part, active);

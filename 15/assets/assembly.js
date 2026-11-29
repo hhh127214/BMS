@@ -2,7 +2,7 @@
    15/ — 柜体装配视图数据（爆炸图 / 一次接线图的共用地基）
    ---------------------------------------------------------------------
    ★★ 本文件是**派生产物**，由 `15/scripts/gen_assembly.py` 生成，请勿手改。
-      源 = `docs/规划/部件测点映射表.csv`（87 行 × 9 列）。
+      源 = `docs/规划/部件测点映射表.csv`（88 行 × 9 列）。
       改动请走生成器：  python 15/scripts/gen_assembly.py
       （加 --check 可只比对不写盘，用于 CI / 自检）
 
@@ -18,10 +18,11 @@
                       把它涂成"正常"等于谎报现场这个部件在传数据。
      points[]         该部件的全部测点定义（点名 / 设备侧点名 / 单位）
 
-   当前 18 个部件里只有 5 个能绑定实时值（cluster/cell/conv/meter/pv），
-   因为 `/api/realtime` 只有 DEV-METER-01 / DEV-PV-01 / DEV-LOAD-01 /
-   DEV-PCS-01 / DEV-BMS-01 五台设备。其余 13 个部件的点要走 `13/` 的
-   Modbus 接入才有实时值 —— 这是事实，不是待办，界面按事实呈现。
+   19 个部件里 7 个绑了实时设备（cluster/cell/conv/meter/pv/load/tr）：
+   前 6 个在 `/api/realtime` 的 items 里有行；`tr`（DEV-TR-01）台账有、
+   采集侧没有 ⇒ 界面显示"未接入采集"（不是"无实时源"）。
+   其余 12 个部件的点要走 `13/` 的 Modbus 接入才有实时值 ——
+   这是事实，不是待办，界面按事实呈现。
    ===================================================================== */
 
 const ASSEMBLY = [
@@ -332,9 +333,9 @@ const ASSEMBLY = [
           name: '变压器',
           src: '变压器',
           n: 2,
-          dev: null,
-          key: null,
-          unit: '',
+          dev: 'DEV-TR-01',
+          key: 'temperature_c',
+          unit: '°C',
           mul: 1,
           points: [
               { n: '绕组温度 / 油温', d: 'MEAS.METER.TR_TEMP', u: '°C' },
@@ -352,6 +353,19 @@ const ASSEMBLY = [
           mul: 1,
           points: [
               { n: '光伏出力', d: 'DP_METER_P_PV', u: 'kW' }
+          ]
+        },
+        {
+          id: 'load',
+          name: '厂区负载',
+          src: '厂区负载',
+          n: 1,
+          dev: 'DEV-LOAD-01',
+          key: 'power_kw',
+          unit: 'kW',
+          mul: 1,
+          points: [
+              { n: '负荷功率', d: 'DP_METER_P_LOAD', u: 'kW' }
           ]
         }
       ]

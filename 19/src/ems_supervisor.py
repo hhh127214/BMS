@@ -247,6 +247,10 @@ class Supervisor:
         self.log_dir = os.path.join(self.root, log_dir or cfg.get("log_dir") or DEFAULT_LOG_REL)
         self.out = out if out is not None else sys.stdout
         self.supervisor_log = os.path.join(self.log_dir, "supervisor.log")
+        # 运行态状态落盘（平台只读挂载用）：<log_dir>/procs.json，原子写。
+        # 不是调度数据，是**观测点** —— 写失败绝不影响拉起/回收决策。
+        self.status_path = os.path.join(self.log_dir, "procs.json")
+        self._last_status_dump = -1e9   # 节流：距上次落盘经过的 monotonic 秒
         self.t0 = time.monotonic()
         self._stop = False
         self._watchdog_stop = False
@@ -455,6 +459,11 @@ class Supervisor:
                 self._cascade(now)
                 self._drive(now)
                 self._probe(now)
+                # 节流落盘运行态（平台只读挂载用）：每 1 s 写一次，
+                # 不跟着 poll_s=0.5 每拍都写盘。
+                if now - self._last_status_dump >= 1.0:
+                    self._dump_status()
+                    self._last_status_dump = now
                 time.sleep(self.poll_s)
         except KeyboardInterrupt:  # pragma: no cover - 交互场景
             stop_reason = "interrupt"
@@ -462,6 +471,7 @@ class Supervisor:
             for p in reversed(self.procs):
                 self._kill(p, "shutdown")
             self._log(f"[SUP] t={self._t():.3f} stop reason={stop_reason}")
+            self._clear_status()
         self._watchdog_stop = True
         return self.summary(stop_reason)
 
@@ -559,6 +569,61 @@ class Supervisor:
             "ready": {p.name: p.ever_ready for p in self.procs},
             "restarts": {p.name: max(0, p.starts - 1) for p in self.procs},
         }
+
+    # ---- 运行态状态落盘（平台只读挂载）----
+
+    def _status_snapshot(self) -> dict:
+        """当前各进程运行态 → 可 JSON 化的 dict（**当前** ready，不是 ever_ready）。"""
+        procs = []
+        for p in self.procs:
+            procs.append({
+                "name": p.name,
+                "running": p.proc is not None and p.proc.poll() is None,
+                "pid": p.proc.pid if (p.proc is not None and p.proc.poll() is None) else None,
+                "ready": p.ready,
+                "starts": p.starts,
+                "exits": p.exits,
+                "fail_streak": p.fail_streak,
+                "essential": p.essential,
+            })
+        return {
+            "supervising": True,
+            "ts_wall": time.time(),
+            "ts_monotonic": self._t(),
+            "procs": procs,
+        }
+
+    def _dump_status(self) -> None:
+        """把运行态原子写到 <log_dir>/procs.json（tmp + os.replace）。
+
+        ★ 这是观测点，不是调度决策：写失败（磁盘满/只读）静默跳过，
+          绝不能反过来影响拉起/回收 —— 状态文件丢了只是平台看不到进程健康，
+          不影响守护器本身把现场进程管好。
+        """
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            tmp = self.status_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(self._status_snapshot(), f,
+                          ensure_ascii=False, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
+
+    def _clear_status(self) -> None:
+        """run() 退出时把状态文件改成「已停止」，避免平台误读「还在跑」。"""
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            snapshot = self._status_snapshot()
+            snapshot["supervising"] = False
+            tmp = self.status_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(snapshot, f, ensure_ascii=False, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, self.status_path)
+        except OSError:
+            pass
 
     # ---- 信号与看门狗 ----
 

@@ -1,0 +1,173 @@
+/* =====================================================================
+   15/ — 深色大屏主题（仿 iSolarCloud 工商业储能单站大屏）
+   ---------------------------------------------------------------------
+   ★ 与 app.css 的关系：**同名 CSS 变量覆盖 + 局部增强**，不改 JS、不改 DOM。
+     所有页面 / 组件 / SVG 图都靠 app.css 里那组 CSS 变量取色，这里把浅色
+     SaaS 的变量值换成深色大屏的，全站 12 页视觉即整体翻新。
+
+   设计目标（为什么不是单纯"换深色"）：
+     iSolarCloud 的"正式感"来自三样东西，光换色做不到 ——
+     1) 深近黑底 + 卡片带**发光描边**（不是白底描灰线）
+     2) 数据数字**大号、亮色、有单位角标**（不是普通字号）
+     3) 顶栏 / 侧栏是"门面"：站名 + 装机 + 运行状态 + 时钟
+
+   覆盖要点（对应 app.css 的 :root）：
+     --chrome/--chrome-deep/--chrome-3  侧栏·顶栏 → 深海军蓝
+     --paper                              内容底 → 近黑深蓝
+     --card/--card-2                      卡片 → 深蓝半透面板
+     --text/--text-2/--text-3             文字 → 亮青白三档
+     --accent/--accent-2/--accent-soft    主色 → 青色（#3ee6ff）
+     --ok/--warn/--bad/--info             状态色 → 高亮荧光
+     --c-load/--c-pv/--c-grid/--c-bat     图表序列 → 高饱和
+     --shadow                             投影 → 青色光晕
+   ===================================================================== */
+
+:root {
+  /* ---- 框架区（侧栏 / 顶栏，深海军蓝） ---- */
+  --chrome:        #070d1c;
+  --chrome-deep:   #0a1428;
+  --chrome-3:      #0d1a33;
+  --line-dark:     rgba(64,150,255,.24);
+  --line-dark-soft:rgba(64,150,255,.14);
+
+  --ink:           #e2ecff;
+  --ink-2:         #8ba3c9;
+  --ink-3:         #51688e;
+
+  /* ---- 内容区（近黑深蓝底 + 深蓝卡） ---- */
+  --paper:         #04070f;
+  --card:          #0a1428;
+  --card-2:        #0d1a33;
+  --line:          rgba(64,150,255,.20);
+  --line-soft:     rgba(64,150,255,.12);
+
+  --text:          #e2ecff;
+  --text-2:        #8ba3c9;
+  --text-3:        #51688e;
+
+  /* ---- 主色（青色荧光） ---- */
+  --accent:        #3ee6ff;
+  --accent-2:      #2ec4e0;
+  --accent-soft:   rgba(62,230,255,.12);
+
+  /* ---- 状态色（深底高亮荧光） ---- */
+  --ok:            #3ae6a2;
+  --warn:          #ffc14d;
+  --bad:           #ff5d6c;
+  --info:          #6fb3ff;
+
+  /* ---- 图表序列（高饱和，深底可读） ---- */
+  --c-load:        #3ee6ff;
+  --c-pv:          #ffc14d;
+  --c-grid:        #ff8a5c;
+  --c-bat:         #3ae6a2;
+
+  --r:         14px;
+  --r-sm:      8px;
+  --shadow:    0 0 0 1px rgba(64,150,255,.08), 0 8px 28px rgba(0,0,0,.5);
+  --mono:      ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  /* ★ 能量流图箭头杆内文字描边：浅色主题用深描边压亮字，深色主题要换成亮描边 */
+  --flow-stroke: rgba(7,13,28,.5);
+  /* ★ 高亮细节色：深色下仍用亮白（与浅色一致），不随 --card 变深 */
+  --flow-ink: #eaf2ff;
+}
+
+/* ---- 底色与字体 ---- */
+html, body {
+  background:
+    radial-gradient(1200px 700px at 50% -10%, #0b1a3a 0%, #04070f 55%);
+  color: var(--text);
+}
+
+/* ---- 登录页：大屏深底 ---- */
+.login-view {
+  background:
+    radial-gradient(1000px 480px at 50% -8%, rgba(62,230,255,.12) 0%, transparent 60%),
+    radial-gradient(1200px 700px at 50% 110%, rgba(62,230,255,.05) 0%, transparent 55%),
+    #04070f;
+}
+.login-card {
+  background: linear-gradient(180deg, var(--card-2), var(--card));
+  border: 1px solid var(--line);
+  box-shadow: 0 0 0 1px rgba(62,230,255,.06), 0 12px 50px rgba(0,0,0,.55);
+}
+.field input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(62,230,255,.12);
+}
+input:focus, select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(62,230,255,.12);
+}
+
+/* ---- 卡片：深蓝面板 + 发光描边（iSolarCloud 的"正式"质感核心） ---- */
+.card {
+  background: linear-gradient(180deg, var(--card-2), var(--card));
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.card-head h2 { color: var(--text); }
+
+/* ---- 侧栏 / 顶栏：加一条细光边分隔 ---- */
+.sidebar { border-right: 1px solid var(--line-dark-soft); background: linear-gradient(180deg, #070d1c, #0a1428); }
+.brand { border-bottom: 1px solid var(--line-dark-soft); }
+.topbar { border-bottom: 1px solid var(--line-dark-soft); }
+.foot { border-top: 1px solid var(--line-dark-soft); }
+
+/* ---- 表格：深色行分隔 + 悬停高亮 ---- */
+table.tbl th { border-bottom: 1px solid var(--line); color: var(--text-2); }
+table.tbl td { border-bottom: 1px solid var(--line-soft); }
+table.tbl tr:hover td { background: rgba(62,230,255,.05); }
+
+/* ---- 分段控件滑动指示条：青色 ---- */
+.seg { background: var(--chrome-deep); border-color: var(--line-dark); }
+.seg .seg-ind { background: var(--accent); }
+
+/* ---- 主按钮：青色发光 ---- */
+.btn-primary {
+  background: var(--accent); color: #04121f; text-shadow: none;
+  box-shadow: 0 0 18px rgba(62,230,255,.35);
+}
+.btn-primary:hover { background: var(--accent-2); }
+.btn-sm.primary { background: var(--accent); border-color: var(--accent); color: #04121f; }
+.btn-sm.primary:hover { background: var(--accent-2); }
+
+/* ---- 实心填充的对比度收口：亮青底一律配深字，不配白字 ----
+   否则「白字压亮青底」在深色面板上发虚、读不清。
+   （app.css「正式化基座」把选中态/表头写成 accent 底 + 白字，
+     那是给浅色蓝底用的口径；深色下主色换成了荧光青，必须换深字。） */
+.seg button.active { color: #04121f; }
+.nav button.active { background: var(--accent); color: #04121f; box-shadow: 0 0 14px rgba(62,230,255,.35); }
+.nav button.active svg { opacity: 1; }
+table.tbl th { background: rgba(62,230,255,.12); color: var(--text); }
+.wz-pill.cur { background: var(--accent); border-color: var(--accent); color: #04121f; }
+.p-accent { background: var(--accent); color: #04121f; }
+
+/* ---- KPI 卡：大号发光数字（大屏"一眼读数"的关键） ---- */
+.kpi .value {
+  color: var(--text);
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  font-variant-numeric: tabular-nums;
+}
+.kpi .value .unit { font-size: 13px; font-weight: 500; color: var(--text-2); margin-left: 4px; }
+.kpi.ok .value { color: var(--ok); }
+.kpi.warn .value { color: var(--warn); }
+.kpi.bad .value { color: var(--bad); }
+.kpi.accent .value { color: var(--accent); }
+.kpi .label { color: var(--text-2); }
+.kpi .note { color: var(--text-3); }
+
+/* ---- 能量流图箭头文字描边：深色主题换成亮描边 ---- */
+.flow .flow-arrow text { stroke: var(--flow-stroke); }
+
+/* ---- 打印稿：纸上仍用白底黑字（不受深色主题影响） ---- */
+@media print {
+  html, body { background: #fff; }
+  .content { background: #fff; color: #000; }
+  .card { box-shadow: none; border: 1px solid #ccd2dd; background: #fff; }
+  table.tbl th, table.tbl td { color: #000; }
+  .kpi .value { color: #000; }
+}

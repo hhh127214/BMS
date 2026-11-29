@@ -17,8 +17,9 @@
 //   替换（IDeviceIO 思想），放独立类互不污染，main_device.cpp 按 --device
 //   开关二选一。默认仍是 sim。
 //
-// 编译：header-only，随 main_device.cpp 一起编。需要 -I ../13/src
-//   （ModbusDeviceIO 的跨平台 socket 层无需 -lws2_32，BSD socket 在 libc）。
+// 编译：header-only，随 main_device.cpp 一起编。需要 -I ../13/src；
+//   Windows（MinGW）下还要链接 -lws2_32（ModbusDeviceIO 走 WinSock2，
+//   见 13/src/modbus_tcp_client.h:29）。build.bat 已含该链接；Linux 用 libc socket。
 // =====================================================================
 
 #pragma once

@@ -143,6 +143,14 @@ COLLECTOR_UP_MODEL_S = 1.2
 # 给足首拍等待。即使超时只要进程还活着就按"起来了"处理（见 _wait_first_row）。
 COLLECTOR_UP_RTD_S = 18.0
 
+# 单台采集进程退出后的重启退避（多设备，v1.6）。
+#   为什么要有：07 的「连续 3 拍读不到就退出」是对的（实录里不许有 0 值假行），
+#   但一台退出后如果没人再拉，这台就永远没数据 —— 而界面上只少一行，
+#   没人知道它已经死了。退避与 19/supervisor 的口径一致（1,2,4…≤30 s）。
+RESTART_BASE_S = 1.0
+RESTART_MAX_S = 30.0
+RESTART_LIMIT = 30          # 连续重启这么多次仍失败 → 放弃并如实标离线
+
 
 def _is_transient_db_error(e: BaseException) -> bool:
     """写库失败里**可能自己好**的那一部分。
@@ -353,8 +361,15 @@ class LiveEngine:
         self._lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
+        # ★ 多设备（v1.6）：targets 是**唯一真相**，每项对应一台设备（或
+        #   一个单目标进程）。`proc` / `csv_path` 保留为主目标（targets[0]）的
+        #   别名，供老接口与 attach 逻辑继续工作 —— 不留别名会让所有读到
+        #   `LIVE.proc` 的地方静默变成 None。
+        #   每项：{device_id, label, csv_path, log_path, byte_pos, rows,
+        #          proc, scenario_id, error, exe_args}
+        self.targets: list = []
         self.proc: Optional[subprocess.Popen] = None
-        # 尾随状态
+        # 尾随状态（主目标镜像，给 snapshot / attach 用）
         self.csv_path: str = ""
         self.byte_pos: int = 0
         self.header_seen: bool = False
@@ -367,6 +382,10 @@ class LiveEngine:
         self.imported_at: str = ""
         # 数据源顺带拉起的替身进程（模拟数据源才会有）。停止时按逆序回收。
         self.peers: list = []
+        # 起进程用的运行参数（重启单台时复用；start() 里填）
+        self._run_cfg: dict = {}
+        # 单台重启状态：device_id → {n: 已重启次数, next_ts: 下次允许重启的时刻}
+        self._restarts: dict = {}
         # 尾随线程要自己开连接（sqlite3 不允许跨线程共用一个连接），
         # 必须**继承请求连接的库路径**，否则会写到默认库上（见 emsdb.Conn）。
         self.db_path: str = ""
@@ -385,6 +404,26 @@ class LiveEngine:
         with self._lock:
             running = self._thread is not None and self._thread.is_alive()
             pid = self.proc.pid if (self.proc and self.proc.poll() is None) else None
+            # 每台的视图（界面「设备管理」按台显示"在线/离线 + 已入库行数"）
+            tview = []
+            for t in self.targets:
+                pr = t.get("proc")
+                tview.append({
+                    "device_id": t.get("device_id") or "",
+                    "pid": pr.pid if (pr is not None and pr.poll() is None) else None,
+                    "online": (pr.poll() is None) if pr is not None else False,
+                    "csv": t.get("csv_path") or "",
+                    "rows": int(t.get("rows") or 0),
+                    "scenario_id": t.get("scenario_id") or LIVE_SCENARIO,
+                    "primary": bool(t.get("primary")),
+                    "error": t.get("error") or "",
+                })
+            if not tview and self.csv_path and running:
+                # 重启后由 attach_if_needed() 接上的老场景：只有一个文件，没有 targets
+                tview = [{"device_id": "", "pid": pid, "online": pid is not None,
+                          "csv": self.csv_path, "rows": int(self.rows),
+                          "scenario_id": LIVE_SCENARIO, "primary": True,
+                          "error": ""}]
         src = source_of((emsdb.get_meta(conn, M_LIVE_SOURCE) or "model").strip())
         return {
             "state": state,
@@ -414,6 +453,11 @@ class LiveEngine:
             "stale_after_s": STALL_INTERVALS * max(1.0, _f(
                 emsdb.get_meta(conn, M_LIVE_LOG_EVERY), DEFAULT_LOG_EVERY)
                 * _f(emsdb.get_meta(conn, M_LIVE_DT), DEFAULT_DT_S)),
+            # ★ 多设备（v1.6）：每台一行。界面据此显示「N 台在线 / M 台离线」，
+            #   而不是一个笼统的"运行中"。error 非空 = 这台有问题（含部分进程退出）。
+            "targets": tview,
+            "target_count": len(tview),
+            "targets_online": sum(1 for x in tview if x["online"]),
         }
 
     def _live_dir(self) -> str:
@@ -452,6 +496,232 @@ class LiveEngine:
         raw = dict(pick) if pick else {"device_id": "DEV-BMS-01", "host": "127.0.0.1"}
         raw["source_kind"] = "sim"
         return connconf.normalize(raw)
+
+    # ------------------------- 多目标（v1.6） -------------------------
+    def _enabled_targets(self, conn, sid: str, sim: Optional[dict],
+                         spawn_peer: bool) -> tuple:
+        """这次要起几台、每台怎么起。返回 (targets, skipped)。
+
+        每项字段：
+          device_id   设备号（model / rtdb 单目标时为空串）
+          label       显示名
+          conn_path   real 用：`<设备号>.conn`（不传 --host 时端侧读它）
+          map_path    点表：`<设备号>.csv`（**只有存在时才给**，否则端侧会
+                      回落 active.csv —— 几台读到同一份表，数据一模一样且不报错）
+          host/port/unit  sim 用：这一台的替身地址（simconf 按台账升序分配）
+          scenario_id 入库场景：主目标 `live`，其余 `live:<设备号>`
+          primary     主目标（写实时库镜像 + 进站级曲线）
+
+        `skipped` 必须原样报到界面上 —— "少起了一台却不说"就是静默失败。
+
+        ★ 为什么 sim 且 spawn_peer=True 时只起一台：
+          `_start_peer()` 只给**一台**拉替身。其余台端口上没人应答，硬起
+          只会得到 N-1 个「启动即退出」。这条边界原本写在 simproc 的
+          文件头里（「起 6 个替身、只采 1 台」），现在仍然成立，所以在
+          此显式返回一台，而不是让调用方以为都起了。
+        """
+        import pointmap
+
+        if sid in ("model", "rtdb"):
+            return ([{"device_id": "", "label": "",
+                      "conn_path": "", "map_path": "",
+                      "host": "", "port": 0, "unit": 0,
+                      "scenario_id": LIVE_SCENARIO, "primary": True}], [])
+
+        if sid == "sim":
+            if sim is None:
+                return ([], ["模拟源形态未就绪（缺少接入参数）"])
+            if spawn_peer:
+                # 只为这一台拉了替身，其余台没有监听者
+                return ([{"device_id": str(sim.get("device_id") or ""),
+                          "label": str(sim.get("device_id") or ""),
+                          "conn_path": "",
+                          "map_path": self._map_for(sim, pointmap),
+                          "host": str(sim.get("sim_host") or "127.0.0.1"),
+                          "port": int(sim.get("sim_port") or 1502),
+                          "unit": int(sim.get("unit_id") or 1),
+                          "scenario_id": LIVE_SCENARIO, "primary": True}], [])
+            import simconf
+            idx = simconf.index_read(conn)
+            out = []
+            for k, p in enumerate(simconf.plan_downstream(conn, idx)):
+                did = str(p["device_id"])
+                out.append({
+                    "device_id": did, "label": did,
+                    "conn_path": "",
+                    "map_path": self._map_for(p, pointmap),
+                    "host": str(p["sim_host"]), "port": int(p["sim_port"]),
+                    "unit": 1,
+                    "scenario_id": LIVE_SCENARIO if k == 0 else f"{LIVE_SCENARIO}:{did}",
+                    "primary": k == 0,
+                })
+            return (out, [])
+
+        # ---- real：按已启用的接入记录逐台起 ----
+        import connconf
+        rows = emsdb.query(
+            conn, "SELECT * FROM device_conn WHERE enabled = 1 ORDER BY device_id")
+        if not rows:
+            return ([], ["没有已启用的接入记录（enabled=1）"])
+        out, skipped = [], []
+        for k, r in enumerate(rows):
+            did = str(r.get("device_id") or "")
+            if not did:
+                continue
+            host = str(r.get("host") or "").strip()
+            if not host:
+                skipped.append(f"{did}：没有设备地址")
+                continue
+            if str(r.get("source_kind") or "real") != "real":
+                skipped.append(f"{did}：形态是模拟源，不是现场设备")
+                continue
+            cpath = connconf.conn_path_for(did)
+            if not os.path.isfile(cpath):
+                skipped.append(f"{did}：缺少接入参数文件 {os.path.basename(cpath)}")
+                continue
+            mp = self._map_for(r, pointmap)
+            if not mp:
+                # 没有这一台自己的点表就不能起：端侧会回落 active.csv，
+                # 于是这台的寄存器地址按别人的表解析 —— 读得出数，但全是错的。
+                skipped.append(
+                    f"{did}：缺少点表 {os.path.basename(pointmap.device_path(did))}")
+                continue
+            out.append({
+                "device_id": did, "label": did,
+                "conn_path": cpath, "map_path": mp,
+                "host": "", "port": 0, "unit": int(r.get("unit_id") or 1),
+                "scenario_id": LIVE_SCENARIO if k == 0 else f"{LIVE_SCENARIO}:{did}",
+                "primary": k == 0,
+            })
+        return (out, skipped)
+
+    @staticmethod
+    def _map_for(row: dict, pointmap) -> str:
+        """这一台自己的点表文件；不存在返回空串（**不编一个回落到 active.csv**）。"""
+        did = str(row.get("device_id") or "")
+        if not did:
+            return ""
+        p = pointmap.device_path(did)
+        return p if os.path.isfile(p) else ""
+
+    @staticmethod
+    def _build_cmd(sid: str, src: dict, t: dict, dt: float,
+                   log_every: int, n_steps: int) -> list:
+        """一台采集进程的命令行。
+
+        ★ `--mirror-rtdb` **只给主目标**。多台下每个进程都写同一批 MEAS 索引，
+          就是 N 个写者抢同一组 seqlock 槽 —— 值会跳、且不报错。站级实时库
+          由主表一台提供，这是明确的取舍，写在界面提示里（见 snapshot）。
+        ★ `--map` 与 `--conn` 都逐台给：不给的话端侧回落 active.csv /
+          active.conn，几台读同一份表，数据一模一样却没有任何报错。
+        """
+        exe = src["exe"]
+        if sid == "model":
+            return [exe, "--record", t["csv_path"],
+                    "--dt", repr(float(dt)),
+                    "--log-every", str(int(log_every)),
+                    "--duration-s", "0",
+                    "--progress-every", "0",
+                    "--quiet"]
+        if sid == "rtdb":
+            # C3：板内已在跑的 RT_DB 段（supervisor 的 device_side/ems_side 写入）
+            # 由本进程只读导出，连真机/写回都不做，与 supervisor 进程无冲突。
+            return [exe, "--record", t["csv_path"],
+                    "--dt", repr(float(dt)),
+                    "--steps", str(int(n_steps))]
+
+        cmd = [exe, "--device", "modbus",
+               "--dt", repr(float(dt)),
+               "--steps", str(int(n_steps)),
+               "--record", t["csv_path"]]
+        if t.get("primary"):
+            cmd.append("--mirror-rtdb")
+        if src.get("control"):
+            cmd.append("--control")
+        if t.get("map_path"):
+            cmd += ["--map", t["map_path"]]
+        if sid == "sim":
+            cmd += ["--host", str(t.get("host") or "127.0.0.1"),
+                    "--port", str(int(t.get("port") or 1502)),
+                    "--unit", str(int(t.get("unit") or 1))]
+        elif t.get("conn_path"):
+            cmd += ["--conn", t["conn_path"]]
+        return cmd
+
+    def _spawn_one(self, t: dict, stamp: str, wait_first: bool,
+                   up: float) -> tuple:
+        """起这一台的采集进程。返回 (ok, 失败原因)。
+
+        ★ 每次都用**新文件名**：07 的 `--record` 是 `fopen(path,"w")`（覆盖）。
+          复用同一路径会把已经入库的历史整份抹掉，并且让尾随的 byte_pos
+          越过新文件长度、此后永远读不到新行 —— 静默停摆，最难查的那种。
+        ★ wait_first=False 用于**重启**：尾随线程里不能为了等首行阻塞
+          最多 3.6 s，否则其余台的入库跟着一起卡。
+        """
+        cfg = self._run_cfg
+        suffix = ("_" + t["device_id"]) if t.get("device_id") else ""
+        t["csv_path"] = os.path.join(self._live_dir(),
+                                     f"live_{stamp}{suffix}.csv")
+        t["log_path"] = os.path.join(self._live_dir(),
+                                     f"collector_{stamp}{suffix}.log")
+        t["byte_pos"] = 0
+        t["rows"] = 0
+        t["error"] = ""
+        cmd = self._build_cmd(cfg["sid"], cfg["src"], t, cfg["dt"],
+                              cfg["log_every"], cfg["n_steps"])
+        try:
+            logf = open(t["log_path"], "wb")
+        except OSError:
+            logf = None
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=PROJECT_ROOT,
+                stdout=logf or subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+                creationflags=_no_window_flags())
+        except OSError as e:
+            if logf:
+                logf.close()
+            return False, f"拉不起进程（{e}）"
+        finally:
+            if logf:
+                logf.close()
+
+        if wait_first:
+            # 采集器"起得来"不等于"跑得起来"：判据是**证据**（写出第一拍），
+            # 不是固定睡够。
+            self._wait_first_row(proc, t["csv_path"], up)
+            if proc.poll() is not None:
+                return False, (f"启动即退出（exit={proc.returncode}）\n"
+                               f"{_tail_text(t['log_path'], 12) or '（无输出）'}")
+        t["proc"] = proc
+        return True, ""
+
+    def _try_restart(self, t: dict, now_ts: float) -> None:
+        """单台进程退出后按退避重启。**只重启这一台**，其余台不受影响。
+
+        为什么由引擎重启、而不是让 07 读不到就不退出：
+          07 的「连续 3 拍读不到就退出」是刻意的 —— 它保证实录里永远没有
+          0 值假行。这个语义不该为多设备改掉。进程退出后没人拉才会变成
+          「这台从此没人管」，所以重启的责任放在拉起方（这里）。
+        """
+        did = t.get("device_id") or ""
+        st = self._restarts.setdefault(did, {"n": 0, "next": 0.0})
+        if st["n"] >= RESTART_LIMIT:
+            t["error"] = (f"已连续重启 {st['n']} 次仍失败，停止重启"
+                          f"（最后一因：{t['error'] or '未知'}）")
+            return
+        if now_ts < st["next"]:
+            return
+        st["n"] += 1
+        backoff = min(RESTART_BASE_S * (2 ** (st["n"] - 1)), RESTART_MAX_S)
+        st["next"] = now_ts + backoff
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + f"-r{st['n']}"
+        ok, why = self._spawn_one(t, stamp, wait_first=False, up=0.0)
+        if ok:
+            t["error"] = ""
+        else:
+            t["error"] = why
 
     def _real_conn(self) -> dict:
         """现场数据源的前置条件：下端配置存在、且**形态是 real**。"""
@@ -594,17 +864,27 @@ class LiveEngine:
                 self._persist(conn, live_peer_target=tgt)
                 conn.commit()
         elif sid == "real":
-            c = self._real_conn()  # 形态不一致就直接拒，不悄悄连替身
-            import connconf
-            tgt = connconf.target(c)
-            ok, why = _wait_tcp(tgt["host"], tgt["port"], 2.5)
-            if not ok:
-                raise EngineError(
-                    "现场设备连不上：%s:%s（从站 %s）。\n%s\n"
-                    "先去现场确认设备上电、网线通、IP/端口/从站号与厂家手册一致；"
-                    "\n用 13\\build\\modbus_probe.exe --host %s --port %s 单独探一下。"
-                    % (tgt["host"], tgt["port"], tgt.get("unit_id") or 1, why,
-                       tgt["host"], tgt["port"]))
+            try:
+                c = self._real_conn()  # 形态不一致就直接拒，不悄悄连替身
+                import connconf
+                tgt = connconf.target(c)
+                ok, why = _wait_tcp(tgt["host"], tgt["port"], 2.5)
+                if not ok:
+                    raise EngineError(
+                        "现场设备连不上：%s:%s（从站 %s）。\n%s\n"
+                        "先去现场确认设备上电、网线通、IP/端口/从站号与厂家手册一致；"
+                        "\n用 13\\build\\modbus_probe.exe --host %s --port %s 单独探一下。"
+                        % (tgt["host"], tgt["port"], tgt.get("unit_id") or 1, why,
+                           tgt["host"], tgt["port"]))
+            except EngineError:
+                # ★ 多设备（v1.6）：active.conn 只是**主表快照**，多台部署下
+                #   它可能不存在（或指向一台暂时没上电的表）。只要逐台的
+                #   `<设备号>.conn` 齐，就继续往下走 —— 每台各自会给出
+                #   「连不上/参数非法」的明确原因，比在这里一刀切拒掉更准确。
+                _probe, _skip = self._enabled_targets(conn, "real", None,
+                                                      spawn_peer)
+                if not _probe:
+                    raise
 
         src = source_of(sid)
         if not src["available"]:
@@ -625,86 +905,52 @@ class LiveEngine:
             n_steps = int(steps) if steps else 864000   # 10 天，够跑
 
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        csv_path = os.path.join(self._live_dir(), f"live_{stamp}.csv")
-        log_path = os.path.join(self._live_dir(), f"collector_{stamp}.log")
 
-        if sid == "model":
-            cmd = [exe, "--record", csv_path,
-                   "--dt", repr(float(dt)),
-                   "--log-every", str(int(log_every)),
-                   "--duration-s", "0",
-                   "--progress-every", "0",
-                   "--quiet"]
-        elif sid == "rtdb":
-            # C3：板内已在跑的 RT_DB 段（supervisor 的 device_side/ems_side 写入）
-            # 由本进程只读导出，连真机/写回都不做，与 supervisor 进程无冲突。
-            # 命令行只认 --record/--dt/--steps 三个开关（见 11/src/main_record.cpp）。
-            cmd = [exe, "--record", csv_path,
-                   "--dt", repr(float(dt)),
-                   "--steps", str(int(n_steps))]
-        else:
-            cmd = [exe, "--device", "modbus",
-                   "--dt", repr(float(dt)),
-                   "--steps", str(int(n_steps)),
-                   "--record", csv_path,
-                   # ★ 上端 IEC104 的数据来源（2026-10-19 补）：
-                   #   不写的话，07/ 只落实录 CSV，RT_DB 的 MEAS.* 停在初值，
-                   #   网关照发 24 点、品质 GOOD —— 主站看到"通道正常、值全是 0"。
-                   #   放在采集进程里写，是因为 RT_DB 的纪律是「一个进程一条连接」，
-                   #   同一个值也只该有一个写入者（详见 07/src/rtdb/rtdb_mirror.h）。
-                   "--mirror-rtdb"]
-            if src["control"]:
-                cmd.append("--control")
-            if sid == "sim" and sim is not None:
-                cmd += ["--host", str(sim.get("sim_host") or "127.0.0.1"),
-                        "--port", str(int(sim.get("sim_port") or 1502)),
-                        "--unit", str(int(sim.get("unit_id") or 1))]
-
-        try:
-            logf = open(log_path, "wb")
-        except OSError:
-            logf = None
-        try:
-            proc = subprocess.Popen(
-                cmd, cwd=PROJECT_ROOT,
-                stdout=logf or subprocess.DEVNULL,
-                stderr=subprocess.STDOUT,
-                creationflags=_no_window_flags())
-        except OSError as e:
-            if logf:
-                logf.close()
+        # ★ 多设备（v1.6）：一次「启动采集」= 按台账为**每一台**起一个进程。
+        #   为什么不是一个进程内轮询多台：
+        #     ① 验收要求「拔掉一台，另一台照常采」—— 独立进程天然满足，
+        #        单进程要做到得自己实现每台的独立超时与续采；
+        #     ② 100 ms 周期 × 5 次事务/台（2026-11-21 实测），8 台串行就是
+        #        40 次事务；进程并行则各台互不拖累。
+        targets, skipped = self._enabled_targets(conn, sid, sim, spawn_peer)
+        if not targets:
             self._kill_peers()
-            raise EngineError(f"拉不起采集进程：{e}")
-        finally:
-            if logf:
-                logf.close()
+            raise EngineError(
+                "没有可采集的目标：\n  - "
+                + "\n  - ".join(skipped or ["（没有任何启用中的设备接入）"]))
 
-        # ★ 采集器"起得来"不等于"跑得起来"：接不上设备、点表非法、enabled=0
-        #   都会让 07/ 在 1 s 内退出。等一小会儿再判，把它的输出去取回来 ——
-        #   否则界面上只会看到"已启动、然后一直没有数据"，排障方向全跑偏。
-        #
-        # ★ 这里原来是**死等** 3.6 s（现场源）/ 1.2 s（模型源）。它是"点一下
-        #   启用模拟源要等十几秒"里最大的一块 —— 2026-10-19 实测：链路启动
-        #   10.3 s，其中采集器段 3.67 s，而 3.6 s 就是这一行睡掉的。
-        #   改成**看证据**：CSV 写出第一拍 ⇒ 它确实在跑，立刻走；
-        #   进程自己退了 ⇒ 立刻报。两个数现在只是**兜底上限**，不是固定开销。
         _up = {"model": COLLECTOR_UP_MODEL_S,
                "rtdb": COLLECTOR_UP_RTD_S}.get(sid, COLLECTOR_UP_SIM_S)
-        self._wait_first_row(proc, csv_path, _up)
-        if proc.poll() is not None:
-            tail = _tail_text(log_path, 12)
+        # 重启单台时要复用的运行参数
+        self._run_cfg = {"sid": sid, "src": src, "dt": dt,
+                         "log_every": log_every, "n_steps": n_steps}
+        self._restarts = {}
+        started, failures = [], []
+        for t in targets:
+            ok, why = self._spawn_one(t, stamp, wait_first=True, up=_up)
+            if not ok:
+                failures.append(f"{t['device_id'] or '主目标'}：{why}")
+                continue
+            started.append(t)
+
+        if not started:
             self._kill_peers()
             self._persist(conn, live_state="failed",
-                          live_error=f"采集进程启动即退出（exit={proc.returncode}）",
-                          live_csv=csv_path)
+                          live_error="全部采集进程启动失败", live_csv="")
             conn.commit()
-            raise EngineError(
-                "采集进程启动即退出（exit=%s）。它的输出：\n%s"
-                % (proc.returncode, tail or "（无输出）"))
+            raise EngineError("采集进程全部启动失败：\n" + "\n".join(failures))
+
+        # ★ 部分成功必须**说出来**：界面显示"已启动"但第二台没起来，
+        #   就是本工程最忌讳的「看起来在工作」。失败与跳过一起进 live_error。
+        start_note = ""
+        notes = skipped + failures
+        if notes:
+            start_note = "；".join(notes)
 
         with self._lock:
-            self.proc = proc
-            self.csv_path = csv_path
+            self.targets = started
+            self.proc = started[0]["proc"]
+            self.csv_path = started[0]["csv_path"]
             self.byte_pos = 0
             self.header_seen = False
             self.dt_s = float(dt)
@@ -718,10 +964,11 @@ class LiveEngine:
 
         self._persist(
             conn,
-            live_state="starting", live_csv=csv_path,
+            live_state="starting", live_csv=started[0]["csv_path"],
             live_started_at=self.started_at, live_rows=0,
             live_dt=float(dt), live_log_every=int(log_every),
-            live_source=src["id"], live_error=degraded, live_wall_s=0.0,
+            live_source=src["id"], live_error=degraded or start_note,
+            live_wall_s=0.0,
         )
         conn.commit()
         self._spawn_tailer()
@@ -729,31 +976,37 @@ class LiveEngine:
         if username:
             auth.audit(conn, username, "engine_live_start", "engine",
                        f"source={src['id']} dt={dt} log_every={log_every} "
-                       f"peer={peer_text or '-'} "
-                       f"csv={os.path.basename(csv_path)}")
+                       f"targets={len(started)}"
+                       + (f" skipped={len(skipped)}" if skipped else "")
+                       + (f" failed={len(failures)}" if failures else "")
+                       + f" peer={peer_text or '-'}")
         snap = self.snapshot(conn)
         snap["degraded"] = degraded
         return snap
 
     def stop(self, conn, username: str = "") -> dict:
         with self._lock:
-            proc = self.proc
+            procs = [t["proc"] for t in self.targets if t.get("proc") is not None]
+            if not procs and self.proc is not None:
+                procs = [self.proc]
             self._stop_evt.set()
             th = self._thread
         if th is not None:
             th.join(timeout=5.0)
 
-        killed = False
-        if proc is not None and proc.poll() is None:
+        killed_any = False
+        for proc in procs:
+            if proc.poll() is not None:
+                continue
             proc.terminate()
             try:
                 proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                killed = True
+                killed_any = True
         # 被外部拉起（服务器重启后接上的情形）没有句柄：只能等它自己结束，
         # 所以这里如实说明，而不是假装"已停止"。
-        unattached = proc is None and \
+        unattached = not procs and \
             (emsdb.get_meta(conn, M_LIVE_STATE) or "") in ("running", "starting")
 
         # 收尾前把剩下的完整行吃掉
@@ -763,17 +1016,18 @@ class LiveEngine:
         with self._lock:
             self._thread = None
             self.proc = None
+            self.targets = []
         self._persist(conn, live_state="stopped", live_peer_pid=0,
                       live_peer_target="")
         conn.commit()
         import auth
         if username:
             auth.audit(conn, username, "engine_live_stop", "engine",
-                       f"rows={n} peers={len(peers)}"
+                       f"rows={n} procs={len(procs)} peers={len(peers)}"
                        + ("（进程由外部管理，未持有句柄）" if unattached else ""))
         snap = self.snapshot(conn)
         snap["stopped_rows"] = n
-        snap["killed"] = killed
+        snap["killed"] = killed_any
         snap["unattached"] = unattached
         snap["peers_stopped"] = peers
         return snap
@@ -843,24 +1097,63 @@ class LiveEngine:
             # ★ 先看采集进程还在不在。只看"文件没长"会把两件事混成一句
             #   "可能已退出"：进程崩了 / 进程在跑但没数据。前者要立刻报，
             #   后者等 STALL_INTERVALS 再说 —— 排障方向完全不同。
+            #
+            # ★ 多设备（v1.6）：**单台退出不中断整条链路**。验收判据第 3 条
+            #   就是「拔掉一台，另一台照常采」；这里若照旧 break，拔一台等于
+            #   把全部采集停掉 —— 那正是改造前"只能连一台"的后果。
             with self._lock:
+                ts = list(self.targets)
                 p = self.proc
-            if p is not None and p.poll() is not None:
+            if not ts and p is not None:
+                ts = [{"proc": p, "device_id": "", "error": ""}]
+            dead = [t for t in ts
+                    if t.get("proc") is not None and t["proc"].poll() is not None]
+            if dead and len(dead) == len(ts):
+                rc = dead[0]["proc"].returncode
                 try:
                     conn = self._connect()
                     try:
                         self._persist(
                             conn, live_state="failed",
-                            live_error=f"采集进程已退出（exit={p.returncode}）")
+                            live_error=f"全部采集进程已退出（exit={rc}）")
                         conn.commit()
                     finally:
                         conn.close()
                 except Exception as _e:
                     note_critical("live.failed",
-                                  f"采集进程已退出（exit={p.returncode}），"
+                                  f"采集进程已退出（exit={rc}），"
                                   f"但这条状态也写不进库（界面因此看不到原因）："
                                   f"{type(_e).__name__}: {_e}")
                 break
+            if dead:
+                # 部分退出：把该台标出来，其余继续采。**必须写进状态**，
+                # 否则界面上少一行数据，没人知道那台已经死了。
+                names = []
+                now_ts = time.time()
+                for t in dead:
+                    rc = t["proc"].returncode
+                    tail = _tail_text(t.get("log_path") or "", 6)
+                    t["error"] = (f"进程已退出（exit={rc}）"
+                                  + (f"：{tail.splitlines()[-1]}" if tail else ""))
+                    t["proc"] = None
+                    names.append(f"{t.get('device_id') or '主目标'}(exit={rc})")
+                    # 单台按退避重启：不做的话这台从此没人管，界面只少一行
+                    self._try_restart(t, now_ts)
+                try:
+                    conn = self._connect()
+                    try:
+                        self._persist(
+                            conn, live_error="部分采集进程已退出：" + "、".join(names)
+                                             + "；其余台继续采集")
+                        conn.commit()
+                    finally:
+                        conn.close()
+                except Exception as _e:
+                    # 不写 pass：这条状态写不进去本身就说明库有问题，
+                    # 咽掉会让界面停在"看起来正常"的旧状态上。
+                    note_critical("live.partial_exit",
+                                  f"部分采集进程已退出，但状态写不进库："
+                                  f"{type(_e).__name__}: {_e}")
             try:
                 conn = self._connect()
                 try:
@@ -934,12 +1227,47 @@ class LiveEngine:
         return emsdb.connect(path or None)
 
     def poll_once(self, conn) -> int:
-        """读实录文件的新增完整行并入库。返回本次入库行数。"""
+        """读**每一台**实录文件的新增完整行并入库。返回本次入库总行数。
+
+        ★ 单台失败不拖累其余台：`_poll_target` 内部把该台的错误记进
+          `t["error"]`，继续下一台。这正是「拔掉一台，另一台照常采」在
+          入库层的落点 —— 若这里一抛就整条停摆，多设备的价值就没了。
+        """
         with self._lock:
-            path, pos = self.csv_path, self.byte_pos
+            targets = list(self.targets)
+            legacy = (not targets) and bool(self.csv_path)
+            if legacy:
+                # 老路径：attach_if_needed() 接上的场景只有 csv_path，没有 targets。
+                # 临时造一个单目标，行为与改造前逐字一致。
+                targets = [{"device_id": "", "csv_path": self.csv_path,
+                            "byte_pos": self.byte_pos, "rows": self.rows,
+                            "scenario_id": LIVE_SCENARIO, "primary": True,
+                            "error": ""}]
+        if not targets:
+            return 0
+
+        total = 0
+        for t in targets:
+            try:
+                total += self._poll_target(conn, t)
+            except Exception as e:
+                # 单台的解析/入库异常：记在该台上，不让整批停摆
+                t["error"] = f"{type(e).__name__}: {e}"
+                if _is_transient_db_error(e):
+                    raise          # 库写不进去是全局问题，交给 _loop 的重试逻辑
+        if legacy:
+            with self._lock:
+                self.byte_pos = targets[0]["byte_pos"]
+                self.rows = targets[0]["rows"]
+        return total
+
+    def _poll_target(self, conn, t: dict) -> int:
+        """尾随单台的实录文件。逻辑与原 poll_once 逐条一致，只是字段搬到 t 上。"""
+        path = t.get("csv_path") or ""
         if not path or not os.path.isfile(path):
             return 0
 
+        pos = int(t.get("byte_pos") or 0)
         try:
             size = os.path.getsize(path)
         except OSError:
@@ -951,7 +1279,6 @@ class LiveEngine:
             f.seek(pos)
             chunk = f.read()
         # 只吃**完整行**：末尾那半行（进程正在写 / 被杀在写一半）留到下次。
-        # 解析半行不会报错，只会写进一条脏数据 —— 而脏数据比缺数据更坏。
         nl = chunk.rfind(b"\n")
         if nl < 0:
             return 0
@@ -966,32 +1293,31 @@ class LiveEngine:
                 continue
             recs.append(importer.csv_row_to_rec(dict(zip(cols, parts))))
 
-        # 读到新字节就更新「最后一次长起来」的时刻 —— 它判的是**采集进程**
-        #   还活不活，跟这一批有没有写进库无关。
         with self._lock:
             self.last_growth_ts = time.time()
 
+        did = t.get("device_id") or ""
         if recs:
             importer.import_live_rows(
-                conn, recs, LIVE_SCENARIO,
-                "运行模式实时数据（模型源）"
-                if source_of(self.source)["kind"] == "model"
-                else "运行模式实时数据（现场设备）",
+                conn, recs, t.get("scenario_id") or LIVE_SCENARIO,
+                (f"运行模式实时数据（{did}）" if did else
+                 ("运行模式实时数据（模型源）"
+                  if source_of(self.source)["kind"] == "model"
+                  else "运行模式实时数据（现场设备）")),
                 _rel_source(path))
 
-        # ★ 断点只在**写成功之后**才推进。
-        #   原来它在写库之前就推进了：写库一失败（哪怕只是数据库瞬时不可写），
-        #   这批行就再也不会被读到 —— 数据静默丢失，而且没有任何报错。
-        #   放在写之后，失败时下一拍原样重放；入库走 INSERT OR REPLACE 是幂等的，
-        #   重放不会产生重复行。
-        with self._lock:
-            self.byte_pos += consumed
-            self.rows = self.rows + len(recs)
-            n_rows_total = self.rows
-        # ★ 有数据长起来就把上一次的 live_error 清掉：它已经被事实推翻了。
-        #   不清的话，降级提示会一直挂在横幅上，而横幅的判据是
-        #   `running && !error` —— 数据明明在进，界面却一直报异常。
-        self._persist(conn, live_state="running", live_rows=n_rows_total,
+        # ★ 断点只在**写成功之后**才推进（写库失败时下一拍原样重放，幂等）。
+        t["byte_pos"] = pos + consumed
+        t["rows"] = int(t.get("rows") or 0) + len(recs)
+        t["error"] = ""
+        if t.get("primary"):
+            with self._lock:
+                self.byte_pos = t["byte_pos"]
+                self.rows = t["rows"]
+
+        total = sum(int(x.get("rows") or 0) for x in self.targets) if self.targets \
+            else int(t.get("rows") or 0)
+        self._persist(conn, live_state="running", live_rows=total,
                       live_imported_at=_now(), live_error="")
         conn.commit()
         return len(recs)

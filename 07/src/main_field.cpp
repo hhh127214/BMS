@@ -518,11 +518,16 @@ int run_rtdb(const field::Args& a) {
 }  // namespace
 
 // ---------------------------------------------------------------------
-// 接入参数（配置通道②）：命令行没给目标时，读约定路径的 active.conn
+// 接入参数（配置通道②）：命令行没给目标时，读接入参数文件
 //
 // 为什么要有这一步：客户在 15/ 界面上填完 IP，如果还要人工把同一串参数
 // 再敲一遍到命令行，那么"界面写的"和"实际连的"就是两份可以互相不一致的
 // 真相 —— 而两边都不会报错。让端侧直接读平台写下的那份，两边就只有一个来源。
+//
+// ★ 多设备（v1.6）两种读法：
+//   --conn <path>  显式指定这一台的 `<设备号>.conn` —— 按台采集时用这个
+//                   （14/ 起 N 个进程，每个带自己的 --conn 与 --map）
+//   不给           读 active.conn（主表快照）—— 单台/老部署行为不变
 //
 // 返回 0 = 可以继续；非 0 = 已打印原因，直接以该值退出。
 // ---------------------------------------------------------------------
@@ -537,7 +542,24 @@ int resolve_modbus_target(field::Args& a) {
 
     modbus::DeviceConn c;
     std::string rep, used;
-    const modbus::ConnLoad s = modbus::load_device_conn_default(&c, &rep, &used);
+    modbus::ConnLoad s;
+
+    if (!a.conn_path.empty()) {
+        // 显式指定的那一台：不存在 / 非法都直接失败，**不回落** active.conn ——
+        // 回落到主表等于"以为在采 A，实际在采 B"，而屏幕上一切正常。
+        used = a.conn_path;
+        s = modbus::load_device_conn_path(a.conn_path, &c, &rep);
+        if (s == modbus::ConnLoad::kMissing) {
+            std::printf("\n[FAIL] 指定的接入参数文件不存在：%s\n"
+                        "  处置：确认设备号拼写与 config\\point-map\\ 下的文件名一致"
+                        "（文件名 stem 必须逐字等于 device_id），\n"
+                        "        或在 15/ 界面重新保存一次该设备的接入参数。\n",
+                        a.conn_path.c_str());
+            return 3;
+        }
+    } else {
+        s = modbus::load_device_conn_default(&c, &rep, &used);
+    }
 
     if (s == modbus::ConnLoad::kInvalid) {
         std::printf("\n[FAIL] 接入参数文件**非法**，拒绝启动：\n"
@@ -583,7 +605,9 @@ int resolve_modbus_target(field::Args& a) {
     a.port       = modbus::conn_target_port(c);
     a.unit       = c.unit_id;
     a.timeout_ms = c.timeout_ms;
-    std::printf("  接入参数 : 约定路径 ← %s\n", used.c_str());
+    std::printf("  接入参数 : %s ← %s\n",
+                a.conn_path.empty() ? "约定路径(active.conn)" : "按台指定", used.c_str());
+    std::printf("             设备号 %s\n", c.device_id.c_str());
     std::printf("             %s\n", modbus::format_device_conn(c).c_str());
     if (modbus::conn_is_sim(c)) {
         std::printf("             ★ 形态是模拟源：本进程连的是**设备替身**，"

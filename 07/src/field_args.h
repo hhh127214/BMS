@@ -44,6 +44,7 @@ struct Args {
     int         timeout_ms = 1000;            // 单次请求超时（可由接入参数文件补）
     std::string meter_addr;                   // dlt645：12 位电表地址（--addr）
     std::string map_path;                     // 空 = 按 13/ 的约定路径找
+    std::string conn_path;                    // 空 = 按约定路径找接入参数（多台时显式指定这一台）
     std::string record_path;                  // 空 = 不写实录（--record 才写）
     bool        control = false;              // ★ 默认只读
     bool        force   = false;              // 跳过闭环前的预读体检
@@ -81,7 +82,12 @@ inline std::string usage_text(const char* exe) {
         "  --map <path>    点表 CSV。不给则按约定路径找：\n"
         "                     $EMS_POINT_MAP_DIR\\active.csv\n"
         "                     或 <exe 上级两级>\\config\\point-map\\active.csv\n"
+        "                  多台采集时每台必须显式给 --map <设备号>.csv：\n"
+        "                  否则所有进程都会读到同一份 active.csv，\n"
+        "                  表现为「几台设备的数据一模一样」，且不报错。\n"
         "                  两者都没有 → 内置默认表（32 点），进程照样能起来\n"
+        "  --conn <path>   接入参数文件。多台部署时指向这一台的 <设备号>.conn。\n"
+        "                  不给则读 active.conn（单台/主表快照，老部署行为不变）\n"
         "  --steps <n>     跑多少拍。默认：只读 10 拍 / 闭环 6000 拍\n"
         "  --dt <s>        控制周期，默认 0.1\n"
         "  --record <path> 把每拍追加写成 CSV（20 列，与 10/ timeseries.csv 同构；\n"
@@ -103,9 +109,11 @@ inline std::string usage_text(const char* exe) {
         "\n"
         "★ 接入参数的来源（--device modbus 时）：\n"
         "   1. 命令行 --host / --port / --unit（给了就用它）\n"
-        "   2. 否则读约定路径的接入参数文件 active.conn（与点表同目录）：\n"
+        "   2. 否则读接入参数文件 active.conn（与点表同目录）：\n"
         "        $EMS_POINT_MAP_DIR\\active.conn\n"
         "        或 <exe 上级两级>\\config\\point-map\\active.conn\n"
+        "      ★ 多台部署下用 --conn config\\point-map\\<设备号>.conn 指定这一台；\n"
+        "        此时 active.conn 只是主表快照，不参与按台采集。\n"
         "      这个文件由 14/ 平台在 **15/ 界面「设备接入配置」里保存**时原子写出。\n"
         "      平台上把该设备标为「未启用」(enabled=0) 时，本程序**拒绝启动** ——\n"
         "      「未启用」是一个明确的意图，不该被「命令行没给参数」悄悄改写。\n"
@@ -233,6 +241,10 @@ inline bool parse_args(int argc, char** argv, Args& out, std::string& err) {
             if (!take()) return false;
             if (v.empty()) { err = "--map 的取值为空"; return false; }
             out.map_path = v;
+        } else if (k == "--conn") {
+            if (!take()) return false;
+            if (v.empty()) { err = "--conn 的取值为空"; return false; }
+            out.conn_path = v;
         } else if (k == "--record") {
             if (!take()) return false;
             if (v.empty()) { err = "--record 的取值为空"; return false; }

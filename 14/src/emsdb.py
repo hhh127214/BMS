@@ -40,7 +40,7 @@ SCHEMA_PATH = os.path.join(MODULE_ROOT, "schema.sql")
 META_SCHEMA_VERSION = "schema_version"
 META_IMPORT_SOURCE = "import_source"
 META_IMPORT_AT = "import_at"
-SCHEMA_VERSION = "1.6"
+SCHEMA_VERSION = "1.14"
 
 # ---------------------------------------------------------------------
 # 增量迁移（v1.2）
@@ -77,6 +77,17 @@ MIGRATIONS: list[tuple[str, str, str]] = [
     ("app_user", "locked_until", "TEXT"),
     # 审计防篡改（A5）：哈希链列。老库补列后为 NULL，链从下一条新审计记录起算。
     ("audit_log", "chain_hash", "TEXT"),
+    # v1.9 故障确认闭环：alarm 是**已存在的老表**，CREATE TABLE IF NOT EXISTS
+    # 不会给它补列，必须在这里逐列幂等 ALTER。老库原有告警一律 unacked，
+    # 不回填成「已确认」——那是凭空造一条不存在的处置记录。
+    ("alarm", "ack_state", "TEXT NOT NULL DEFAULT 'unacked'"),
+    ("alarm", "ack_by", "TEXT DEFAULT ''"),
+    ("alarm", "ack_at", "TEXT DEFAULT ''"),
+    ("alarm", "ack_note", "TEXT DEFAULT ''"),
+    ("alarm", "ack_batch", "TEXT DEFAULT ''"),
+    # v1.11 设备角色分档：老库所有存量模板都是站级完整表，回填 station 保持语义不变。
+    # 稀疏档模板是新增能力，不存在"老库已有档模板"的情况，所以不需要回填别的角色。
+    ("meter_template", "role", "TEXT NOT NULL DEFAULT 'station'"),
 ]
 
 
@@ -225,6 +236,21 @@ TABLES = [
     "sim_run",
     # v1.5 上端（调度侧）装配：链路参数 + IOA 转发表（两条通道同源同生）
     "upstream_link", "upstream_point_map",
+    # v1.7 SOE 事件流（20/ soe.log 稳定文本契约接入平台库）
+    "soe_event",
+    # v1.8 辅助系统点表存档（17/ mod_fire|hvac|sec|switch.json，26 点定义层）
+    "aux_point",
+    # v1.9 策略与运维配置中心（关联对照表 12 项能力，见 opsconfig.py）
+    "comm_fallback_policy", "alarm_rule", "schedule_template",
+    "tou_tariff", "param_task", "econ_target", "ops_config",
+    # v1.10 厂家型号模板库（一款型号一份定义，见 metertpl.py）
+    "meter_template", "meter_template_point",
+    # v1.12 需求响应 VPP 场景包（事件 / 分钟采样 / 考核，见 dr.py）
+    "dr_event", "dr_sample", "dr_settlement",
+    # v1.13 智算功率协同包（GPU 负荷信号 / 秒级功率包络，见 compute.py）
+    "compute_load_sample", "compute_power_envelope",
+    # v1.14 VPP 完整化（资源档案 / 负荷预测，见 vpp_resource.py）
+    "vpp_resource", "vpp_forecast",
 ]
 
 

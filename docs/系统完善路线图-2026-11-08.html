@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EMS 系统完善路线图 · 2026-11-08</title>
+<style>
+:root{
+  --bg:#0e1116; --panel:#161b23; --panel2:#1b222c; --line:#28313d;
+  --txt:#e7ebf1; --dim:#8e99a9; --faint:#5f6b7b;
+  --accent:#4ea8de; --accent2:#7c6cf0; --ok:#2fae63; --warn:#dc8a1a; --bad:#e05252;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:14px;line-height:1.65}
+.wrap{max-width:1320px;margin:0 auto;padding:28px 26px 80px}
+header{border-bottom:1px solid var(--line);padding-bottom:20px;margin-bottom:22px}
+h1{font-size:25px;margin:0 0 8px;letter-spacing:.4px}
+.lead{color:var(--dim);font-size:13px;margin:0}
+.tag{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11px;
+  border:1px solid var(--line);color:var(--dim);margin-right:6px}
+.tag.hot{border-color:#3d5f7a;color:var(--accent)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:20px 0 24px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.kpi .n{font-size:27px;font-weight:650;letter-spacing:.5px}
+.kpi .l{font-size:11px;color:var(--dim);margin-top:2px}
+.kpi .s{font-size:11px;color:var(--faint);margin-top:6px}
+nav{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin-bottom:22px}
+nav button{background:none;border:none;color:var(--dim);padding:10px 16px;cursor:pointer;
+  font-size:13px;border-bottom:2px solid transparent;font-family:inherit}
+nav button:hover{color:var(--txt)}
+nav button.on{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+section{display:none} section.on{display:block}
+h2{font-size:18px;margin:26px 0 10px;padding-left:11px;border-left:3px solid var(--accent)}
+h3{font-size:14px;margin:20px 0 8px;color:var(--accent)}
+p{margin:9px 0}
+.muted{color:var(--dim)}
+.small{font-size:12px}
+.box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:12px 0}
+.box.warn{border-color:#6b4a1e;background:#201a12}
+.box.good{border-color:#245c3c;background:#122019}
+.box.bad{border-color:#6b2b2b;background:#201414}
+.box b{color:var(--txt)}
+ul{margin:8px 0 8px 20px;padding:0} li{margin:5px 0}
+table{width:100%;border-collapse:collapse;font-size:12.5px;margin:10px 0}
+th{text-align:left;color:var(--dim);font-weight:600;font-size:11px;letter-spacing:.4px;
+  padding:9px 10px;border-bottom:1px solid var(--line);background:var(--panel2);
+  position:sticky;top:0;z-index:2}
+td{padding:9px 10px;border-bottom:1px solid #1e252e;vertical-align:top}
+tr:nth-child(even) td{background:#141920}
+tr:hover td{background:#1b2531}
+code,.mono{font-family:ui-monospace,Consolas,"SF Mono",monospace;font-size:11.5px;color:#9ecbff}
+.pill{display:inline-block;padding:1px 8px;border-radius:5px;font-size:11px;white-space:nowrap}
+.p0{background:rgba(47,174,99,.15);color:#5ed194}
+.p1{background:rgba(78,168,222,.15);color:#7cc4f0}
+.p2{background:rgba(220,138,26,.15);color:#eeb45c}
+.p3{background:rgba(142,153,169,.13);color:#a8b3c2}
+.l0{background:rgba(47,174,99,.13);color:#5ed194}
+.l1{background:rgba(124,108,240,.16);color:#a99df7}
+.l2{background:rgba(78,168,222,.13);color:#7cc4f0}
+.l3{background:rgba(224,82,82,.13);color:#ee8585}
+.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0}
+.filters button{background:var(--panel);border:1px solid var(--line);color:var(--dim);
+  padding:5px 13px;border-radius:6px;cursor:pointer;font-size:12px;font-family:inherit}
+.filters button.on{background:#1d3a52;border-color:#3d6f96;color:#c7e6fb}
+.filters input{background:var(--panel);border:1px solid var(--line);color:var(--txt);
+  padding:6px 12px;border-radius:6px;font-size:12px;min-width:230px;font-family:inherit}
+.filters input:focus{outline:none;border-color:var(--accent)}
+.count{color:var(--faint);font-size:12px;margin-left:auto}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:860px){.grid2{grid-template-columns:1fr}}
+.batch{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:8px;padding:14px 17px;margin:12px 0}
+.batch.p0{border-left-color:var(--ok)} .batch.p1{border-left-color:var(--accent)}
+.batch.p2{border-left-color:var(--warn)} .batch.p3{border-left-color:var(--bad)}
+.batch .h{font-weight:650;font-size:14px;margin-bottom:6px}
+.foot{margin-top:38px;padding-top:16px;border-top:1px solid var(--line);color:var(--faint);font-size:11.5px}
+a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>EMS 系统完善路线图</h1>
+  <p class="lead">对照《储能系统UI功能与数据调研-2026-11-07》后的补充判断 · 判据全部来自本仓库代码实读 · 2026-11-08</p>
+  <div style="margin-top:12px">
+    <span class="tag hot">结论先行</span><span class="tag">四层缺口</span>
+    <span class="tag">合规边界</span><span class="tag">可复核证据</span>
+  </div>
+</header>
+
+<div class="kpis">
+  <div class="kpi"><div class="n">12</div><div class="l">前端页面（本轮 11→12）</div><div class="s">菜单与导出一一对应，自检守着</div></div>
+  <div class="kpi"><div class="n">59</div><div class="l">后端 REST 路由</div><div class="s">api.py:2578–2676</div></div>
+  <div class="kpi"><div class="n">20</div><div class="l">平台库表</div><div class="s">schema.sql；7 类运行数据未入库</div></div>
+  <div class="kpi"><div class="n">620 / 1138</div><div class="l">前端 / 后端断言</div><div class="s">本轮全绿，FAIL=0</div></div>
+</div>
+
+<nav>
+  <button class="on" data-s="s1">结论与口径修正</button>
+  <button data-s="s2">补充清单（22 项）</button>
+  <button data-s="s3">不该补的（合规边界）</button>
+  <button data-s="s4">推进批次</button>
+  <button data-s="s5">优势守成</button>
+  <button data-s="s6">判据索引</button>
+</nav>
+
+<!-- ==================== 1 结论 ==================== -->
+<section id="s1" class="on">
+  <h2>一句话结论</h2>
+  <div class="box">
+    <p><b>我们不缺「页面」，缺「数据接入层」。</b>把市面 85 个功能点照着补页面，只会得到一堆点开是空表的壳子——因为
+    <code>14/schema.sql</code> 只有 20 张表，SOE、辅助设备、设备健康、进程健康、OTA 状态、电价日历、多站点维度这 7 类数据
+    <b>根本没进平台库</b>。<code>14/src/importer.py:275</code> 的导入源只有 <code>10/build</code> 的仿真三件套
+    （timeseries.csv / alarms.csv / summary.json），别的模块产物一律没读。</p>
+  </div>
+  <div class="box warn">
+    <p><b>口径修正（我上一轮说错了，这里改过来）。</b>上一份调研的收尾我写的是「17/ 辅助点、20/ SOE、22/ OTA、19/ supervisor
+    —— 数据已在库、只差呈现，成本最低」。实查后这是<b>不成立的</b>：这些模块的产物是各自的 <code>.log</code> /
+    <code>.json</code> / <code>state.json</code>，平台库里没有对应表，也没有任何导入通道。
+    所以它们的成本不是「画个页面」，而是「建表 → 接入 → API → 页面」四步，<b>比原判断高一个量级</b>。</p>
+    <p class="small muted">差别为什么重要：如果按「只差呈现」排期，会先做前端再发现没数据可取，做出一堆恒空的看板——
+    这恰好是本项目最忌讳的静默失败。</p>
+  </div>
+
+  <h2>现状对账（实查数字，不是印象）</h2>
+  <table>
+    <thead><tr><th>面</th><th>数字</th><th>判据</th><th>读出来的结论</th></tr></thead>
+    <tbody>
+      <tr><td>后端路由</td><td class="mono">59 条</td><td class="mono">14/src/api.py:2578–2676</td><td>平台层能力面已经铺得很开</td></tr>
+      <tr><td>前端 API 方法</td><td class="mono">59 个</td><td class="mono">15/assets/api.js</td><td>数量接近但非一一对应（含 downloadFile 等辅助方法）</td></tr>
+      <tr><td>逐条比对后「后端有、前端零调用」</td><td class="mono">2 条 → 0 条真缺口</td><td class="mono">api.py:2584 / :2668</td><td><code>/api/energy-flow</code> 是 <code>/api/overview</code> 的兼容别名（不需单独接）；<code>/api/audit/verify</code> 是真缺口，<b>本轮已补</b></td></tr>
+      <tr><td>平台库表</td><td class="mono">20 张</td><td class="mono">14/schema.sql</td><td>无 soe / aux / health / ota / station / tariff 表</td></tr>
+      <tr><td>菜单 / 页面函数</td><td class="mono">11 → 12</td><td class="mono">app.js:31–44 · pages.js 末尾</td><td>本轮新增「系统自检」；自检断言同步 11→12</td></tr>
+      <tr><td>断言基线</td><td class="mono">620 / 1138</td><td class="mono">15/tests · 14/tests</td><td>本轮改动后全绿，FAIL=0</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">注：59 与 59 只是数量巧合，不能当成「覆盖率 100%」。上面的「逐条比对」才是判据。</p>
+
+  <h2>本轮已经落地的三件事（P0，零架构依赖）</h2>
+  <div class="box good">
+    <ul>
+      <li><b>新增第 12 页「系统自检」</b>：服务健康、库表行数、已入库场景、引擎/数据源运行态一屏可见。</li>
+      <li><b>接上唯一一个真断链接口</b>：<code>GET /api/audit/verify</code>（A5 审计哈希链）现在有界面入口，运维能亲手证明「日志没被改过」。后端 <code>api.py:847</code> 早有实现，前端此前零调用。</li>
+      <li><b>把「空表」显式化</b>：20 张表逐张列行数，<code>0 行 = 该链路未接入</code> 标黄、<code>表缺失</code> 标红，不用 0 冒充正常值。调研里领祺那句「未采集字段要显式显示缺失，别用 0 填充」与本项目纪律是同一条。</li>
+    </ul>
+    <p class="small muted">这一页同时是后面 L1 补数据的<b>验收面板</b>：每接通一条链路，对应表的 0 行就会变成有数据，进度看得见。</p>
+  </div>
+  <p class="small muted">验证：4 个 JS 文件 <code>node --check</code> 通过；前端静态契约自检 620 通过 / 0 失败（较上轮 616 增 4 条，是新加的守门断言，不是放宽）；后端自检 PASS=1138 FAIL=0。</p>
+</section>
+
+<!-- ==================== 2 补充清单 ==================== -->
+<section id="s2">
+  <h2>四层缺口 · 22 项</h2>
+  <p class="muted small">L0 已落地 → L1 数据接入（真瓶颈）→ L2 运维闭环（缺写能力）→ L3 需拍板或外部条件。
+  「成本」按是否需要新建数据表 / 是否需要现场条件估算，不含回归时间。</p>
+  <div class="filters">
+    <button class="on" data-f="all">全部</button>
+    <button data-f="L0">L0 已落地</button>
+    <button data-f="L1">L1 数据接入</button>
+    <button data-f="L2">L2 运维闭环</button>
+    <button data-f="L3">L3 需拍板/外部</button>
+    <button data-f="P1">只看建议下一批</button>
+    <input id="q" placeholder="搜索项名 / 判据 / 关键词">
+    <span class="count" id="cnt"></span>
+  </div>
+  <table>
+    <thead><tr><th style="width:52px">层</th><th style="width:150px">要补什么</th><th style="width:170px">市面对标</th>
+      <th style="width:235px">我们现状（实查）</th><th style="width:105px">缺口类型</th><th style="width:150px">依赖 / 前置</th>
+      <th style="width:60px">成本</th><th style="width:48px">优先</th><th style="width:190px">判据（文件:行）</th></tr></thead>
+    <tbody id="items"></tbody>
+  </table>
+</section>
+
+<!-- ==================== 3 合规边界 ==================== -->
+<section id="s3">
+  <h2>「越全面越好」有硬边界：以下 6 类不该补</h2>
+  <div class="box bad">
+    <p><b>这是有立场的判断，不是保守。</b>调研里的商业产品大多是「多站 SaaS + 云端 + 移动端」，而本系统是
+    <b>单站、本地、离线、零第三方依赖</b>的电力监控系统。发改委 <b>27 号令</b>（2025-01-01 施行）把储能电站监控明确纳入
+    「电力监控系统」，这几条就不是偏好问题，是合规红线。照抄商业产品会把系统改成一个不合规的四不像。</p>
+  </div>
+  <table>
+    <thead><tr><th style="width:190px">不该补</th><th style="width:300px">依据</th><th>反过来看：我们已有的正确做法</th></tr></thead>
+    <tbody>
+      <tr><td>移动 App / PWA / 无线推送</td><td>27 号令第十三条：生产控制区禁无线功能产品</td><td>静态前端 + 网线访问（现场工控机 wlan0 本就是死的）</td></tr>
+      <tr><td>公网直连拉 OTA 升级包</td><td>第十五条：禁止穿越生产控制区边界的通用网络服务</td><td><code>22/</code> 已做成<b>离线升级器</b> + 区内只读目录拉取（<code>fetch.py</code> 有 <code>is_internal_source</code> 出网反向断言），方向正确，别改回联网</td></tr>
+      <tr><td>多站点 SaaS 云端集控 / 地图大屏</td><td>第六条：非专用网必须设安全接入区；且单站本地是产品定位</td><td>先把单站数据接全，比先做 fleet 有价值</td></tr>
+      <tr><td>平台本地直控 PCS</td><td>您已确认现场有 P3 网关；<code>ems_point_table.h:88</code> 规定 EXT 区唯一写者是网关。再开一条直控通道 = 两个能动的上游，事故复盘「谁下的指令」不可分辨</td><td><code>h_command_send</code> 的 <code>executor=none</code> 是诚实的架构边界，不是没做完（C1 待产品正式判定 N/A）</td></tr>
+      <tr><td>云 AI 异常检测 / 大模型诊断</td><td>需出网 + 算力；现场工控机 RK3562 <b>1GB RAM</b>，板上 gcc 9.4 只够编业务码</td><td>先把 SOE / 辅助点接进来，规则告警比 AI 更可审计</td></tr>
+      <tr><td>市场竞价 / AGC / AVC 直控</td><td>调度主站职责；本系统经 IEC104 从站接受调度，不是市场参与者</td><td>9 策略本地仲裁 + 上位机 EXT 收窄区间，职责链清晰</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">来源：<code>docs/规划/远程OTA方案调研-2026-11-01.md</code>、CHANGES.md §107.7、现场工控机实测记录（2026-11-01）。</p>
+</section>
+
+<!-- ==================== 4 推进批次 ==================== -->
+<section id="s4">
+  <h2>建议的推进顺序（按「依赖最少 → 价值最早兑现」排）</h2>
+
+  <div class="batch p0">
+    <div class="h">P0 · 已完成（本轮）</div>
+    <p>系统自检页 + 审计链校验入口 + 空表显式化。<b>为什么先做</b>：零后端改动、零架构决策，且直接把「还有多少数据没接」变成可验收的面板。</p>
+    <p class="small muted">验收：前端自检 620/0、后端自检 1138/0；新增 4 条守门断言（菜单 12、渲染指向、真调接口、Pages 导出 12）。</p>
+  </div>
+
+  <div class="batch p1">
+    <div class="h">P1 · 建议下一批：四条「数据源已经现成、只差读进来」的链路</div>
+    <ul>
+      <li><b>SOE 事件流</b>：<code>20/src/soe_store.h:19–38</code> 已定义稳定文本契约（纯文本 LF、一事件一行、<code>seq,t,level,source,code,kind,value,message</code>），外部工具可直接读 → 加 <code>soe_event</code> 表 + 尾随导入 + <code>GET /api/soe</code>。</li>
+      <li><b>辅助系统 23 点</b>：<code>17/data/mod_fire|hvac|sec|switch.json</code>（111–133 号点）已定义，模拟器 <code>aux_sim.h</code> 已能发布 → 缺的只是「发布到平台库」这一跳。</li>
+      <li><b>进程健康</b>：<code>19/conf/supervisor.linux.json:6–50</code> 已有 4 进程清单与 RT 绑定 → supervisor 暴露状态文件，平台只读挂载即可，不碰调度逻辑。</li>
+      <li><b>OTA 状态与版本</b>：<code>VERSION</code> + <code>22/src/state.py</code> 的 state.json 已落盘 → 加只读接口，不碰升级器状态机。</li>
+    </ul>
+    <p><b>为什么是这四条先做</b>：共同点是「不需要现场新增硬件、不需要产品拍板、不需要新算法」，产出即看得见（自检页对应表从 0 行变有数据）。
+    反过来，设备健康 KPI / 电价日历 / 多站点都得先定义口径，排后面。</p>
+    <p class="small muted">验收纪律（项目硬约束）：① 新表必须有<b>空值显式态</b>断言，禁止用恒 0 通过；② 新增模块按 <code>bms-ems-module</code> 流程挂 build_all 分步号并补测试断言基线，当前基线 <code>total=17854 / steps=43</code>；③ 每条链路都要有「发生→恢复」全回路验证，不能只证明写进去。</p>
+  </div>
+
+  <div class="batch p2">
+    <div class="h">P2 · 需要您拍板：运维闭环的「写能力」</div>
+    <p>告警确认/复归/抑制/指派（<code>alarm</code> 表当前无 ack 字段）、用户停用/启用/改角色（后端只有 3 个用户接口）、服务器侧可归档 Word/PDF 套版、报表留存策略、审计链自动定期校验。</p>
+    <p><b>要拍什么</b>：告警工作流一旦引入「人确认」动作，就多一条审计链和权限矩阵；服务器侧文档生成会碰 <code>14/</code> 的零第三方依赖承诺（浏览器打印存 PDF 已经能用，
+    真正缺的只是「服务器侧生成可归档文件」）。这两件都是产品/合规取舍，不是纯代码活。</p>
+  </div>
+
+  <div class="batch p3">
+    <div class="h">P3 · 等外部条件</div>
+    <p>A7 GPL-3.0 法务签字（lib60870 静态链接）、B3 真实 485 / B7 Modbus RTU 串口（需硬件实测）、H1 消防主机协议（需厂家手册）、
+    C1 平台控制角色定性（控制归调度 vs 平台直控）、负荷/PV/电价预测、3D 舱体热力图与数字孪生。</p>
+    <p class="small muted">这些不是「还没写代码」，是<b>缺判决或缺设备</b>。按项目纪律应当挂账留证据，而不是先做个壳子。</p>
+  </div>
+</section>
+
+<!-- ==================== 5 优势守成 ==================== -->
+<section id="s5">
+  <h2>别为了「全面」把这些砍掉：我们已经强于多数商业产品的地方</h2>
+  <p class="muted small">调研 30 个平台 / 85 个功能点之后，下面 6 项是<b>市面商业产品多数没有、而我们已有</b>的。补功能时最容易误伤的就是它们。</p>
+  <table>
+    <thead><tr><th style="width:230px">已有能力</th><th>为什么值钱</th><th style="width:190px">位置</th></tr></thead>
+    <tbody>
+      <tr><td>装配视图：4 部位 / 18 部件 / 87 测点爆炸图</td><td>市面多数只有「设备树 + 指标表」，没有部件级几何与测点绑定</td><td class="mono">pages.js structure()</td></tr>
+      <tr><td>一次接线图潮流方向感知</td><td>充 / 放 / 售 / 购四向箭头随功率翻转，不是无条件指向 to 的静态图</td><td class="mono">ui.js:790–798</td></tr>
+      <tr><td>收益分析含衰减成本、等效循环、回收期试算</td><td>多数产品只给「日收益」，不计电池衰减这笔真实成本</td><td class="mono">api.py h_economics / economics()</td></tr>
+      <tr><td>stale / 无实时源 / 数据未就绪三态分流</td><td>不把「还没数据」和「接口坏了」混成一句「加载失败」；调研里领祺专门强调过这条</td><td class="mono">pages.js / selftest [P] 段</td></tr>
+      <tr><td>九步接入向导 + 点表/转发表落盘回滚一致性</td><td>「文件新、库里旧」这种双答案被显式禁止；配置可追溯</td><td class="mono">pages.js 1332–3875</td></tr>
+      <tr><td>零第三方依赖 + 620/1138 条断言守着</td><td>纯标准库 REST + 静态前端，离线可部署；每条接缝有反向断言</td><td class="mono">14/ · 15/tests/selftest.js</td></tr>
+    </tbody>
+  </table>
+  <div class="box">
+    <p><b>判断</b>：所谓「越全面越完善」，对本系统应当解释为<b>「把单站现场该有的数据接全、把每条链路的失败显式化」</b>，
+    而不是「把商业 SaaS 的功能清单抄一遍」。前者的天花板是数据完整性与可审计性，后者会把系统推到合规红线外。</p>
+  </div>
+</section>
+
+<!-- ==================== 6 判据索引 ==================== -->
+<section id="s6">
+  <h2>判据索引（可逐条复核）</h2>
+  <table>
+    <thead><tr><th style="width:330px">文件:行 / 位置</th><th>支撑了哪个判断</th></tr></thead>
+    <tbody>
+      <tr><td class="mono">14/src/api.py:2578–2676</td><td>59 条后端路由全表；<code>/api/audit/verify</code> 在 :2668</td></tr>
+      <tr><td class="mono">14/src/api.py:847–853</td><td>A5 审计链校验实现（intact / first_break_id）</td></tr>
+      <tr><td class="mono">14/src/api.py:121–135</td><td><code>h_health</code> 只返回库表计数与场景，不含进程健康</td></tr>
+      <tr><td class="mono">14/src/api.py:921 / :2675</td><td><code>h_export</code> 只出 CSV 四种；浏览器打印存 PDF 在 <code>pages.js:1198</code></td></tr>
+      <tr><td class="mono">14/src/api.py:795–832</td><td><code>h_command_send</code> 的 <code>executor=none</code>（C1 挂账）</td></tr>
+      <tr><td class="mono">14/schema.sql（20 张 CREATE TABLE）</td><td>无 soe / aux / health / ota / station / tariff 表 —— 口径修正的硬证据</td></tr>
+      <tr><td class="mono">14/src/importer.py:275</td><td>导入源只有 10/build 仿真三件套</td></tr>
+      <tr><td class="mono">14/src/importer.py:387–402</td><td>告警行 status 写死 active（D3 挂账）</td></tr>
+      <tr><td class="mono">15/assets/app.js:31–44</td><td>菜单 12 项；新增 system</td></tr>
+      <tr><td class="mono">15/assets/api.js</td><td>59 个前端方法；本轮新增 <code>auditVerify</code></td></tr>
+      <tr><td class="mono">15/tests/selftest.js:233 / :252</td><td>菜单数 / Pages 导出数硬断言 11→12，附反向守卫</td></tr>
+      <tr><td class="mono">20/src/soe_store.h:19–38</td><td>SOE 落盘稳定文本契约（外部工具可直接读）</td></tr>
+      <tr><td class="mono">17/data/mod_fire|hvac|sec|switch.json</td><td>辅助系统 111–133 号点定义；<code>17/src/aux_sim.h</code> 已能发布</td></tr>
+      <tr><td class="mono">19/conf/supervisor.linux.json:6–50</td><td>4 个被守护进程 + SCHED_FIFO / CPU3 绑定</td></tr>
+      <tr><td class="mono">22/src/state.py · scripts/make_version.py</td><td>OTA 状态机 state.json 与 VERSION 文件已落盘</td></tr>
+      <tr><td class="mono">ems_point_table.h:88 · P3/src/rtdb_ext_sink.h</td><td>EXT 区唯一写者是 P3 网关；平台不该抢写</td></tr>
+      <tr><td class="mono">CHANGES.md §107–§115</td><td>A 类安全合规、C1、D1/D3、OTA 阶段 0–5 的落地记录</td></tr>
+      <tr><td class="mono">docs/完善点任务清单-2026-10-25.md</td><td>47 项原始清单（文档未同步完成状态，需对照 CHANGES 读）</td></tr>
+      <tr><td class="mono">docs/储能系统UI功能与数据调研-2026-11-07.html</td><td>85 功能点 / 75 数据项 / 30 平台 / 50 链接 / 22 项对照矩阵</td></tr>
+    </tbody>
+  </table>
+  <div class="foot">
+    本文件为单文件 HTML，可离线打开，无外部依赖。所有数字由 2026-11-08 代码实读与自检实跑得到；
+    「不该补」一节的合规依据见 <code>docs/规划/远程OTA方案调研-2026-11-01.md</code>。
+  </div>
+</section>
+
+</div>
+<script>
+const ITEMS = [
+ {L:'L0',n:'系统自检页（第 12 页）',m:'商业产品普遍有「系统状态 / 关于 / 服务健康」',now:'原 11 页无系统级健康视图',g:'页面缺失',d:'无',c:'低',p:'P0',e:'app.js:31–44 · pages.js system()'},
+ {L:'L0',n:'审计链校验入口',m:'等保要求可验证审计记录不可篡改',now:'后端 /api/audit/verify 有实现，前端零调用',g:'门把手缺失',d:'无',c:'低',p:'P0',e:'api.py:847 · api.js auditVerify'},
+ {L:'L0',n:'空表 / 数据接入显式化',m:'「未采集字段显式显示缺失，别用 0 填充」',now:'20 张表行数只能开 SQLite 查',g:'静默失败',d:'无',c:'低',p:'P0',e:'h_health tables · system 页'},
+
+ {L:'L1',n:'SOE 事件流接入',m:'SOE ≤2ms、事故追忆、事件可回溯',now:'20/soe.log 有稳定文本契约，平台无 soe 表、importer 不读',g:'数据未入库',d:'定尾随/导入通道',c:'中',p:'P1',e:'soe_store.h:19–38 · importer.py:275'},
+ {L:'L1',n:'辅助系统监视（消防/空调/安防/开关 23 点）',m:'烟感/水浸/门禁/消防主机状态是标配',now:'17/data/mod_*.json 已定义 111–133 点，仅模拟器发布，未进 14/ 库',g:'数据未入库',d:'运行时采集通道',c:'中',p:'P1',e:'mod_fire.json · aux_sim.h'},
+ {L:'L1',n:'设备健康 KPI（SOH/循环/EFC/RTE/可用率/衰减率）',m:'健康度、寿命预测、衰减分析',now:'economics 有 cost_degradation_cny，无 SOH / 循环 / RTE 表与曲线',g:'数据模型缺失',d:'先定义数据来源与口径',c:'中高',p:'P1',e:'schema.sql（无对应表）· h_economics'},
+ {L:'L1',n:'进程 / 服务健康',m:'服务自监控、进程崩溃告警与自愈',now:'/api/health 只查库表计数；supervisor 管的 4 进程状态平台读不到',g:'数据未接入',d:'supervisor 暴露状态文件',c:'中',p:'P1',e:'api.py:121–135 · supervisor.linux.json:6–50'},
+ {L:'L1',n:'OTA 状态与版本展示',m:'版本管理、远程升级状态可视',now:'VERSION + 22/state.json 已落盘，平台无接口无页面',g:'数据未接入',d:'只读挂载即可',c:'低中',p:'P1',e:'22/src/state.py · make_version.py'},
+ {L:'L1',n:'电价 / 费率日历（峰平谷、需量电价）',m:'分时电价日历、套利与需量策略配置',now:'9 策略已可配，但电价参数来源与是否硬编码待核实',g:'待核实 / 口径',d:'确认口径后建表',c:'中',p:'P1',e:'api.py h_strategies · 清单 E 类'},
+ {L:'L1',n:'多站点维度（fleet / 地图）',m:'多站集控、按区域穿透',now:'schema 无 station 表，单站本地定位',g:'架构级',d:'产品定位决策 + 安全接入区',c:'高',p:'P3',e:'schema.sql（无 station）· 27 号令第六条'},
+
+ {L:'L2',n:'告警确认 / 复归 / 抑制 / 指派工作流',m:'告警中心标配 ops 工作流',now:'alarm 表无 ack 字段，告警中心只读，页面无「确认」',g:'写能力缺失',d:'加字段 + 接口 + 审计 + 权限',c:'中',p:'P2',e:'schema.sql:251 · pages.js alarms()'},
+ {L:'L2',n:'用户停用 / 启用 / 改角色',m:'RBAC 标配',now:'后端只有 GET/POST /api/users + PUT password 三个接口',g:'后端缺接口',d:'无',c:'低中',p:'P2',e:'api.py:2669–2673'},
+ {L:'L2',n:'服务器侧可归档 Word/PDF 套版',m:'报表归档、合规留存',now:'pages.js:1198 已有浏览器打印存 PDF；h_export 只出 CSV 四种',g:'部分完成',d:'文档生成能力（碰零依赖纪律）',c:'中高',p:'P2',e:'api.py:921 / :2675'},
+ {L:'L2',n:'报表留存与合规归档策略',m:'日志/报表留存期限、定期归档',now:'scripts/backup.py 有在线备份，无留存策略与界面',g:'策略缺失',d:'定时任务 + 归档目录',c:'中',p:'P2',e:'backup.py · 27 号令'},
+ {L:'L2',n:'审计链自动定期校验',m:'完整性自动巡检',now:'本轮加了手动按钮，无定时与失败告警',g:'半程',d:'定时任务 + 失败告警',c:'低',p:'P2',e:'api.py:847 · system 页'},
+ {L:'L2',n:'开放 API / 第三方集成',m:'开放 API、webhook、北向对接',now:'59 路由全内部用，无第三方令牌机制',g:'能力缺失',d:'安全评审（涉生产控制区边界）',c:'高',p:'P3',e:'api.py ROUTES · 27 号令第十五条'},
+
+ {L:'L3',n:'C1 平台控制角色定性',m:'—（架构边界）',now:'h_command_send executor=none；现场有 P3 网关，EXT 唯一写者是网关',g:'需产品拍板',d:'判定「控制归调度，平台只监」则 N/A',c:'—',p:'P3',e:'api.py:795–832 · ems_point_table.h:88'},
+ {L:'L3',n:'A7 GPL-3.0 法务',m:'—（合规）',now:'lib60870 静态链接，决策文档已备未签字',g:'外部 / 法务',d:'商务或法务签字',c:'—',p:'P3',e:'CHANGES §107.7'},
+ {L:'L3',n:'B3 真实 485 / B7 Modbus RTU 串口',m:'现场串口设备接入',now:'13/ 只有 modbus_tcp_client.h，真实 485 未验证',g:'需硬件实测',d:'串口硬件与从站',c:'高',p:'P3',e:'13/src/modbus_tcp_client.h'},
+ {L:'L3',n:'H1 消防主机协议',m:'消防联动与主机状态',now:'点表有 11 个消防点，主机协议未接',g:'需厂家手册',d:'协议文档',c:'中',p:'P3',e:'清单 H1 · mod_fire.json'},
+ {L:'L3',n:'负荷 / PV / 电价预测与优化建议',m:'24h 调度计划图、预测与优化建议',now:'无预测数据源，无历史样本积累',g:'需数据 + 算法',d:'历史数据 + 1GB RAM 算力评估',c:'高',p:'P3',e:'清单 E4 · 现场工控机实测'},
+ {L:'L3',n:'3D 舱体热力图 / 数字孪生',m:'3D 场站、电池舱热力图',now:'已有 2D 爆炸图 87 测点，无点位温度场与 3D 渲染',g:'需渲染 + 点位数据',d:'测点密度与渲染性能',c:'高',p:'P3',e:'pages.js structure()'}
+];
+
+const tbody=document.getElementById('items');
+let filter='all', q='';
+function render(){
+  const rows=ITEMS.filter(x=>{
+    const okF = filter==='all' || x.L===filter || x.p===filter;
+    const hay=(x.n+' '+x.m+' '+x.now+' '+x.g+' '+x.d+' '+x.e).toLowerCase();
+    return okF && (!q || hay.includes(q));
+  });
+  tbody.innerHTML=rows.map(x=>`<tr>
+    <td><span class="pill ${x.L.toLowerCase()}">${x.L}</span></td>
+    <td><b>${x.n}</b></td><td class="muted">${x.m}</td><td>${x.now}</td>
+    <td class="muted">${x.g}</td><td class="muted">${x.d}</td><td>${x.c}</td>
+    <td><span class="pill ${x.p.toLowerCase()}">${x.p}</span></td><td class="mono">${x.e}</td></tr>`).join('');
+  document.getElementById('cnt').textContent=`显示 ${rows.length} / ${ITEMS.length} 项`;
+}
+document.querySelectorAll('.filters button').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('.filters button').forEach(y=>y.classList.remove('on'));
+  b.classList.add('on'); filter=b.dataset.f; render();
+}));
+document.getElementById('q').addEventListener('input',e=>{q=e.target.value.trim().toLowerCase();render();});
+render();
+
+document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',()=>{
+  document.querySelectorAll('nav button').forEach(y=>y.classList.remove('on'));
+  document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
+  b.classList.add('on'); document.getElementById(b.dataset.s).classList.add('on');
+  window.scrollTo({top:0,behavior:'smooth'});
+}));
+</script>
+</body>
+</html>

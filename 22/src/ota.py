@@ -122,7 +122,93 @@ def _health_check(root: str, version: str, duration: float) -> tuple:
 # ---------------------------------------------------------------------
 # 子命令
 # ---------------------------------------------------------------------
-def cmd_prepare(root: str, package: str) -> int:
+
+# ---------------------------------------------------------------------
+# 升级前置条件门（M5，仿 iSolarCloud #118「设备升级」：SOC 不足不许升级）
+#
+# 与既有「健康门」的分工：健康门是 activate **之后**跑起来看新版本会不会崩，
+# 崩了自动回滚（事后）；这里是在 prepare **之前**看现在能不能开始升级（事前）。
+# 两者不互相替代 —— 事后回滚救不回一次把电池耗空的升级。
+#
+# ★ 规则文件缺失时是「明确打印 + 记审计」而不是静默跳过：
+#   静默失败比报错危险，现场会以为装了前置门，其实一条都没检查。
+#   但也不能在缺规则文件时默认拦死：老部署没这个文件，升级器会突然全线
+#   不可用。所以显式公告，并要求现场投放规则文件才启用。
+#
+# ★ 缺运行态输入一律拒绝，绝不 0 填充：
+#   SOC 缺失不等于 SOC=0（那会挡住正常升级，是假红），更不等于 100
+#   （那会在低电量时升级导致变砖）。「不知道」就要老实说不知道。
+# ---------------------------------------------------------------------
+PRECHECK_FILE = os.path.join(OTA_DIR, "precheck.json")
+RUN_STATE_FILE = os.path.join("shared", "run_state.json")
+
+
+def _precheck_reject(root: str, msg: str) -> tuple:
+    print("[PRECHECK FAIL] " + msg)
+    _audit(root, "precheck_reject", msg)
+    return False, msg
+
+
+def _precheck(root: str) -> tuple:
+    """返回 (是否允许 prepare, 原因)。规则文件缺失 = 保持原行为但公告。"""
+    rule_path = os.path.join(root, PRECHECK_FILE)
+    if not os.path.isfile(rule_path):
+        msg = ("未配置前置条件（%s 缺失），按原行为继续；现场请投放规则文件"
+               % PRECHECK_FILE)
+        print("[PRECHECK] " + msg)
+        _audit(root, "precheck_disabled", msg)
+        return True, msg
+
+    try:
+        with open(rule_path, "r", encoding="utf-8") as f:
+            rule = json.load(f)
+    except (OSError, ValueError) as e:
+        return _precheck_reject(root, "规则文件不可读或不是合法 JSON：%s" % e)
+    if not isinstance(rule, dict):
+        return _precheck_reject(root, "规则文件顶层必须是对象")
+
+    min_soc = rule.get("min_soc_pct", 20)
+    if isinstance(min_soc, bool) or not isinstance(min_soc, (int, float)):
+        return _precheck_reject(root, "min_soc_pct 必须是数字（不许用布尔混充）")
+    require_idle = bool(rule.get("require_idle", True))
+
+    state_path = os.path.join(root, RUN_STATE_FILE)
+    if not os.path.isfile(state_path):
+        return _precheck_reject(
+            root, "运行态输入缺失（%s 不存在）；不假设 SOC、不 0 填充" % RUN_STATE_FILE)
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            run = json.load(f)
+    except (OSError, ValueError) as e:
+        return _precheck_reject(root, "运行态输入不可读：%s" % e)
+    if not isinstance(run, dict):
+        return _precheck_reject(root, "运行态输入顶层必须是对象")
+
+    soc = run.get("soc_pct")
+    if soc is None or isinstance(soc, bool) or not isinstance(soc, (int, float)):
+        return _precheck_reject(
+            root, "运行态缺少有效 soc_pct；不知道就是不知道，不 0 填充冒充正常值")
+    if soc < min_soc:
+        return _precheck_reject(
+            root, "SOC %.1f%% 低于阈值 %.1f%%，拒绝升级" % (soc, min_soc))
+    if require_idle and bool(run.get("running", False)):
+        return _precheck_reject(root, "设备仍在运行态，前置门要求停机后再升级")
+
+    msg = "SOC %.1f%% >= %.1f%%，运行态检查通过" % (soc, min_soc)
+    print("[PRECHECK OK] " + msg)
+    _audit(root, "precheck_pass", msg)
+    return True, msg
+
+
+def cmd_prepare(root: str, package: str, skip_precheck: bool = False) -> int:
+    if skip_precheck:
+        print("[PRECHECK] 显式跳过（--skip-precheck）")
+        _audit(root, "precheck_skipped", "operator 显式绕过前置条件门")
+    else:
+        ok, why = _precheck(root)
+        if not ok:
+            print("[FAIL] 升级前置条件不满足：%s" % why)
+            return 2
     st = _state(root)
     s = st.load()
     if s.get("status") == state_mod.STATUS_VERIFIED:
@@ -355,6 +441,8 @@ def main(argv=None) -> int:
 
     p_prep = sub.add_parser("prepare", help="解包到 staging + 备份库 + 记录当前版本")
     p_prep.add_argument("package", help="升级包 .tar 路径")
+    p_prep.add_argument("--skip-precheck", action="store_true",
+                        help="显式绕过升级前置条件门（会记审计，仅供现场应急）")
 
     p_ver = sub.add_parser("verify", help="验签 + 逐文件对账，通过后移到 incoming")
     p_ver.add_argument("--key", required=True, help="验签密钥文件")
@@ -390,7 +478,8 @@ def main(argv=None) -> int:
 
     try:
         if args.cmd == "prepare":
-            return cmd_prepare(args.root, args.package)
+            return cmd_prepare(args.root, args.package,
+                               skip_precheck=args.skip_precheck)
         if args.cmd == "verify":
             return cmd_verify(args.root, args.key)
         if args.cmd == "activate":

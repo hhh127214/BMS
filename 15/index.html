@@ -5,22 +5,30 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>工商业储能 EMS · 运行平台</title>
 <link rel="stylesheet" href="assets/app.css">
+<link rel="stylesheet" href="assets/bigscreen.css">
 </head>
 <body>
 
+<!-- 首帧中性遮罩：盖住 boot() 异步验 token 的空档，避免冷启动先闪一下登录页。
+     boot() 里 showLogin()/enterApp() 会关掉它。 -->
+<div id="boot-mask" class="boot-mask">
+  <div class="boot-spinner" aria-hidden="true"></div>
+  <p>正在加载运行平台…</p>
+</div>
+
 <!-- ============================ 登录 ============================ -->
-<div id="login-view" class="login-view">
+<div id="login-view" class="login-view hidden">
   <div class="login-card">
     <div class="login-brand">
       <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
-        <rect x="4" y="10" width="30" height="28" rx="4" fill="none" stroke="#2E6BE6" stroke-width="2.5"/>
-        <rect x="34" y="18" width="8" height="12" rx="2" fill="#2E6BE6"/>
-        <path d="M13 30 L19 20 L23 27 L27 16" fill="none" stroke="#22B07D" stroke-width="2.5"
+        <rect x="4" y="10" width="30" height="28" rx="4" fill="none" stroke="#3ee6ff" stroke-width="2.5"/>
+        <rect x="34" y="18" width="8" height="12" rx="2" fill="#4e8cff"/>
+        <path d="M13 30 L19 20 L23 27 L27 16" fill="none" stroke="#35e08c" stroke-width="2.5"
               stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <div>
         <h1>工商业储能 EMS</h1>
-        <p>运行监控平台 · 平台层 v1.0</p>
+        <p>运行监控平台</p>
       </div>
     </div>
 
@@ -37,12 +45,7 @@
       <p id="login-err" class="login-err" role="alert"></p>
     </form>
 
-    <div class="login-hint">
-      <p>账号由平台后端（<code>14/</code>）的 <code>app_user</code> 表管理，初始口令由运维发放。</p>
-      <p class="warn">本页不回填任何口令、也不列出演示账号；现场部署前必须改掉默认口令。</p>
-    </div>
   </div>
-  <p class="login-foot">站级监控 · 策略配置 · 告警与事件 · 收益核算 · 报表归档，一处入口</p>
 </div>
 
 <!-- ============================ 主界面 ============================ -->
@@ -50,8 +53,8 @@
   <aside class="sidebar">
     <div class="brand">
       <svg viewBox="0 0 48 48" width="26" height="26" aria-hidden="true">
-        <rect x="4" y="10" width="30" height="28" rx="4" fill="none" stroke="#2E6BE6" stroke-width="3"/>
-        <rect x="34" y="18" width="8" height="12" rx="2" fill="#2E6BE6"/>
+        <rect x="4" y="10" width="30" height="28" rx="4" fill="none" stroke="#3ee6ff" stroke-width="3"/>
+        <rect x="34" y="18" width="8" height="12" rx="2" fill="#4e8cff"/>
       </svg>
       <span>储能EMS运行平台</span>
       <button id="nav-toggle" class="nav-toggle" type="button" title="收起 / 展开侧边栏" aria-label="收起或展开侧边栏">
@@ -92,6 +95,16 @@
       <h1 id="page-title">总览</h1>
       <p id="page-sub">—</p>
       <span id="live-badge" class="live-badge hidden" role="status"></span>
+      <!-- ★ 总览右上角「大屏」入口：点击整屏接管进入大屏总览。
+           只在总览页显示（app.js renderPage 按页显隐）。 -->
+      <button id="btn-bigscreen" class="btn-bigscreen hidden" type="button"
+              title="进入大屏总览（整屏显示）">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+          <path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        大屏
+      </button>
     </div>
 
     <section id="content" class="content"></section>
@@ -106,6 +119,7 @@
 
 <script src="assets/api.js"></script>
 <script src="assets/ui.js"></script>
+<script src="assets/orbit3d.js"></script>
 <script src="assets/assembly.js"></script>
 <script src="assets/pages.js"></script>
 <script src="assets/app.js"></script>

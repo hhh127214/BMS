@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<!-- =====================================================================
+  需求响应 VPP 场景包 · 独立监控薄页（schema v1.12）
+  定位：只读观测 + 结算考核触发；不进主菜单、不改 12菜单/14页基线。
+  复用 15/assets/api.js 的登录态（Bearer token 走 localStorage，同源）。
+
+  ★ 诚实边界（项目纪律）：
+    1. 缺数据显式标「未接入」，绝不 0 填充冒充正常值；
+    2. 三态未 verified 时 passed=NULL → 显示「未判定」，不替后端宣称达标；
+    3. 接口 404（平台服务内存里是旧路由表）→ 明确提示重启服务，不白屏、不假绿；
+    4. 渲染全部走 DOM API + textContent，不拼 innerHTML。
+  零依赖，双击或经平台服务打开均可；无 token / file:// 时会给出明确指引。
+===================================================================== -->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>需求响应 VPP · 场景包监控</title>
+<style>
+:root{
+  --bg:#0b0f1a; --panel:rgba(20,26,43,.72); --line:rgba(78,140,255,.18);
+  --txt:#dbe6ff; --txt2:#8593b5; --cyan:#3ee6ff; --blue:#4e8cff;
+  --green:#35e08c; --orange:#ffb03e; --red:#ff5e6a; --gray:#6b7691;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:radial-gradient(1000px 420px at 50% -12%,#131b30 0%,var(--bg) 62%);
+  color:var(--txt);font-family:"Microsoft YaHei",system-ui,sans-serif;font-size:13px;
+  min-height:100vh;padding:18px 22px 40px}
+.wrap{max-width:1180px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:16px}
+.brand{font-size:19px;font-weight:700;letter-spacing:1px}
+.brand small{display:block;font-size:11px;color:var(--txt2);font-weight:400;letter-spacing:0;margin-top:4px}
+.hdr-actions{display:flex;align-items:center;gap:10px}
+button{cursor:pointer;border:1px solid var(--line);background:rgba(78,140,255,.14);
+  color:var(--txt);border-radius:6px;padding:6px 14px;font-size:12px}
+button:hover{background:rgba(78,140,255,.28)}
+button:disabled{opacity:.45;cursor:not-allowed}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:20px;
+  font-size:12px;border:1px solid var(--line)}
+.badge .dot{width:8px;height:8px;border-radius:50%}
+.st-unconfigured{color:var(--gray)} .st-unconfigured .dot{background:var(--gray)}
+.st-configured{color:var(--orange)} .st-configured .dot{background:var(--orange)}
+.st-verified{color:var(--green)} .st-verified .dot{background:var(--green)}
+
+.notice{padding:11px 14px;border-radius:8px;margin-bottom:14px;font-size:12.5px;line-height:1.7;display:none}
+.notice.show{display:block}
+.notice.err{background:rgba(255,94,106,.12);border:1px solid rgba(255,94,106,.4);color:#ffc4c9}
+.notice.warn{background:rgba(255,176,62,.10);border:1px solid rgba(255,176,62,.35);color:#ffdcab}
+.notice code{font-family:Consolas,monospace;background:rgba(0,0,0,.25);padding:1px 5px;border-radius:3px}
+
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.card .k{font-size:11.5px;color:var(--txt2);margin-bottom:8px}
+.card .v{font-size:24px;font-weight:700;font-family:Consolas,monospace}
+.card .v.na{font-size:18px;color:var(--gray);font-family:inherit}
+.card .sub{font-size:11px;color:var(--txt2);margin-top:6px}
+
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+  padding:14px 16px;margin-bottom:16px}
+.ptitle{font-size:14px;font-weight:600;margin-bottom:12px;display:flex;
+  align-items:center;justify-content:space-between}
+.ptitle .hint{font-size:11px;color:var(--txt2);font-weight:400}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(78,140,255,.10)}
+th{color:var(--txt2);font-weight:500;font-size:11.5px}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:rgba(78,140,255,.08)}
+tbody tr.sel{background:rgba(78,140,255,.16)}
+td.num{font-family:Consolas,monospace;text-align:right}
+.na{color:var(--gray)}
+.pass-1{color:var(--green);font-weight:700}
+.pass-0{color:var(--red);font-weight:700}
+.pass-na{color:var(--gray)}
+.empty{padding:22px;text-align:center;color:var(--txt2);font-size:12.5px}
+
+.kv{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 18px;margin-top:8px}
+.kv .item{border-left:2px solid var(--line);padding-left:10px}
+.kv .item .k{font-size:11px;color:var(--txt2)}
+.kv .item .v{font-size:15px;font-family:Consolas,monospace;margin-top:3px}
+.note{font-size:11.5px;color:var(--txt2);margin-top:12px;line-height:1.7}
+footer{color:var(--txt2);font-size:11px;text-align:center;margin-top:24px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">需求响应 VPP · 场景包监控
+      <small>需求响应考核闭环 / EXT 功率设定链路复用 / 只读观测</small>
+    </div>
+    <div class="hdr-actions">
+      <span id="stateBadge" class="badge st-unconfigured"><span class="dot"></span><span id="stateText">未配置</span></span>
+      <button id="btnRefresh">刷新</button>
+    </div>
+  </header>
+
+  <div id="notice" class="notice"></div>
+
+  <div class="grid">
+    <div class="card"><div class="k">事件数</div><div class="v" id="mEvents">—</div><div class="sub">dr_event 记录</div></div>
+    <div class="card"><div class="k">考核启用</div><div class="v" id="mSettle" style="font-size:18px">—</div><div class="sub">三态 = verified 才判达标</div></div>
+    <div class="card"><div class="k">资源档案</div><div class="v na" id="mProfile">未接入</div><div class="sub">本期不做（Q3）</div></div>
+    <div class="card"><div class="k">负荷预测</div><div class="v na" id="mForecast">未接入</div><div class="sub">本期不做（Q3）</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="ptitle">响应事件 <span class="hint">点击一行查看采样与考核</span></div>
+    <div id="eventBox"><div class="empty">加载中…</div></div>
+  </div>
+
+  <div class="panel">
+    <div class="ptitle">事件详情 <span class="hint" id="detailHint">未选择事件</span></div>
+    <div id="detailBox"><div class="empty">请在上表选择一个事件</div></div>
+  </div>
+
+  <footer>
+    数据来源：平台层 14/ 的 <code>/api/dr/*</code>（schema v1.12）· 缺数据标「未接入」，不 0 填充 · 三态未验证时考核显示「未判定」<br>
+    本页为独立监控薄页，不进入主菜单；需经平台服务地址打开以复用登录态。
+  </footer>
+</div>
+
+<script src="assets/api.js"></script>
+<script>
+(function(){
+  'use strict';
+  var $ = function(id){ return document.getElementById(id); };
+  var notice = $('notice');
+
+  function showNotice(kind, html){
+    notice.className = 'notice show ' + kind;
+    notice.innerHTML = ''; // 容器清空；随后全部用 textContent 填充，不拼数据
+    var span = document.createElement('span');
+    span.textContent = html;
+    notice.appendChild(span);
+  }
+  function hideNotice(){ notice.className = 'notice'; }
+
+  function el(tag, cls, text){
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function num(v, digits){
+    if (v === null || v === undefined || v === '') return null;
+    var n = Number(v);
+    return isFinite(n) ? n.toFixed(digits === undefined ? 2 : digits) : null;
+  }
+  function cell(row, cls, text){
+    var td = el('td', cls, text === null || text === undefined ? '—' : String(text));
+    if (text === null || text === undefined || text === '未接入') td.className = (cls||'') + ' na';
+    row.appendChild(td);
+    return td;
+  }
+  function fmtTime(ts){
+    if (ts === null || ts === undefined) return '—';
+    var n = Number(ts);
+    if (!isFinite(n)) return String(ts);
+    var d = new Date(n * 1000);
+    return isNaN(d.getTime()) ? String(ts) : d.toLocaleString('zh-CN', {hour12:false});
+  }
+
+  var currentEvents = [];
+  var selectedId = null;
+
+  function renderState(ov){
+    var st = ov.state || 'unconfigured';
+    var cls = st === 'verified' ? 'st-verified' : (st === 'configured' ? 'st-configured' : 'st-unconfigured');
+    $('stateBadge').className = 'badge ' + cls;
+    $('stateText').textContent = ov.state_label || '未配置';
+    $('mEvents').textContent = (ov.event_count === null || ov.event_count === undefined) ? '—' : String(ov.event_count);
+    $('mSettle').textContent = ov.settlement_enabled ? '已启用' : '未启用';
+    $('mSettle').className = 'v ' + (ov.settlement_enabled ? '' : 'na');
+    $('mProfile').textContent = ov.resource_profile || '未接入';
+    $('mForecast').textContent = ov.forecast || '未接入';
+  }
+
+  function renderEvents(list){
+    currentEvents = list || [];
+    var box = $('eventBox');
+    box.innerHTML = '';
+    if (!currentEvents.length){
+      box.appendChild(el('div','empty','无响应事件记录（未接入）—— 事件由调度指令触发后在此显示'));
+      return;
+    }
+    var tbl = el('table'), thead = el('thead'), hr = el('tr');
+    ['事件 ID','开始时间','状态','聚合容量 MW','调节容量 MW','目标 kW','备注'].forEach(function(h){ hr.appendChild(el('th',null,h)); });
+    thead.appendChild(hr); tbl.appendChild(thead);
+    var tbody = el('tbody');
+    currentEvents.forEach(function(ev){
+      var tr = el('tr');
+      if (ev.event_id === selectedId) tr.className = 'sel';
+      cell(tr,null, ev.event_id);
+      cell(tr,null, fmtTime(ev.start_ts));
+      cell(tr,null, ev.status);
+      cell(tr,'num', num(ev.aggregate_mw,1));
+      cell(tr,'num', num(ev.regulation_mw,1));
+      cell(tr,'num', num(ev.target_kw,1));
+      cell(tr,null, ev.note || '—');
+      tr.addEventListener('click', function(){ selectEvent(ev.event_id); });
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody); box.appendChild(tbl);
+  }
+
+  function renderDetail(d){
+    var box = $('detailBox');
+    box.innerHTML = '';
+    if (!d){
+      $('detailHint').textContent = '未选择事件';
+      box.appendChild(el('div','empty','请在上表选择一个事件'));
+      return;
+    }
+    var ev = d.event || {};
+    $('detailHint').textContent = ev.event_id || selectedId || '';
+    var st = d.settlement || {};
+
+    // 考核概览
+    var kv = el('div','kv');
+    var passV = st.passed;
+    var passTxt = (passV === 1) ? '达标' : (passV === 0 ? '不达标' : '未判定');
+    var passCls = (passV === 1) ? 'pass-1' : (passV === 0 ? 'pass-0' : 'pass-na');
+    [
+      ['考核结论', passTxt, passCls],
+      ['响应时延 s', num(st.response_time_s,1)],
+      ['窗口最大偏差 %', num(st.max_dev_pct,2)],
+      ['平均偏差 %', num(st.avg_dev_pct,2)],
+      ['考核阈值', st.rule || '未接入'],
+      ['结算时间', st.evaluated_at ? fmtTime(Date.parse(st.evaluated_at)/1000) : '—']
+    ].forEach(function(it){
+      var item = el('div','item');
+      item.appendChild(el('div','k',it[0]));
+      var v = el('div','v', it[1] === null || it[1] === undefined ? '—' : String(it[1]));
+      if (it[2]) v.className = 'v ' + it[2];
+      else if (it[1] === null || it[1] === undefined || it[1] === '未接入' || it[1] === '未判定') v.className = 'v na';
+      item.appendChild(v); kv.appendChild(item);
+    });
+    box.appendChild(kv);
+    if (st.data_note) box.appendChild(el('div','note',st.data_note));
+
+    // 采样表
+    var s = d.samples || {};
+    var points = s.points || [];
+    box.appendChild(el('div','ptitle', null));
+    var cap = el('div','ptitle');
+    cap.appendChild(el('span',null,'分钟采样'));
+    cap.appendChild(el('span','hint', points.length ? ('实际粒度 ' + (s.actual_interval_s!==null&&s.actual_interval_s!==undefined ? s.actual_interval_s+'s' : '单点无粒度') + ' / 目标 ' + (s.target_interval_s||'60') + 's') : '无采样数据'));
+    box.appendChild(cap);
+    if (!points.length){
+      box.appendChild(el('div','empty','无采样数据（未接入）'));
+    } else {
+      var tbl = el('table'), thead = el('thead'), hr = el('tr');
+      ['时刻','目标 kW','实际 kW','偏差 kW','偏差 %'].forEach(function(h){ hr.appendChild(el('th',null,h)); });
+      thead.appendChild(hr); tbl.appendChild(thead);
+      var tbody = el('tbody');
+      points.forEach(function(p){
+        var tr = el('tr');
+        cell(tr,null, fmtTime(p.ts));
+        cell(tr,'num', num(p.target_kw,1));
+        cell(tr,'num', num(p.actual_kw,1));
+        cell(tr,'num', num(p.deviation_kw,1));
+        cell(tr,'num', num(p.deviation_pct,2));
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody); box.appendChild(tbl);
+      if (s.data_note) box.appendChild(el('div','note',s.data_note));
+    }
+  }
+
+  function selectEvent(id){
+    selectedId = id;
+    renderEvents(currentEvents);
+    $('detailBox').innerHTML = '';
+    $('detailBox').appendChild(el('div','empty','加载详情中…'));
+    $('btnRefresh').disabled = true;
+    API.drEvent(id).then(function(d){
+      renderDetail(d);
+    }).catch(function(e){
+      $('detailBox').innerHTML = '';
+      $('detailBox').appendChild(el('div','empty','详情加载失败：' + (e.message || e)));
+    }).finally(function(){ $('btnRefresh').disabled = false; });
+  }
+
+  function load(){
+    hideNotice();
+    // ★ api.js 用 `const API` 声明：它是全局词法绑定，**不是** window.API 属性。
+    //   早先写成 `if (!window.API)` 会把 API 当成 window 属性，永远判空 → 页面拒绝工作。
+    if (typeof API === 'undefined'){ showNotice('err','接口脚本 assets/api.js 未加载——请确认本页放在 15/ 目录且该文件存在。'); return; }
+    if (location.protocol === 'file:'){
+      showNotice('warn','当前是 file:// 打开，读不到平台服务的登录态。请经平台服务地址（如 http://<主机>:8765/vpp.html）打开，登录后即可复用 token。以下数据可能为空。');
+    }
+    if (!API.token){
+      showNotice('warn','未检测到登录态。请先在主界面登录，再打开本页；若仍提示，请确认两页同源（同一服务地址与端口）。');
+    }
+    $('btnRefresh').disabled = true;
+    Promise.all([ API.drOverview(), API.drEvents() ]).then(function(res){
+      renderState(res[0]);
+      var evs = (res[1] && res[1].events) || [];
+      renderEvents(evs);
+      if (selectedId){
+        return API.drEvent(selectedId).then(renderDetail);
+      }
+    }).catch(function(e){
+      var msg = (e && e.message) || String(e);
+      if (e && e.status === 401){
+        showNotice('err','登录已失效，请重新登录主界面后再打开本页。');
+      } else if (e && (e.status === 404 || /404/.test(msg))){
+        showNotice('err','接口 /api/dr/* 不存在（404）：平台服务进程内存里仍是旧路由表。请重启平台服务后再打开本页——新增路由不会热加载。');
+      } else {
+        showNotice('err','数据加载失败：' + msg + '（若为连接被拒，请确认平台服务已启动）');
+      }
+      $('mEvents').textContent = '—';
+      $('eventBox').innerHTML = '';
+      $('eventBox').appendChild(el('div','empty','未接入 —— 数据加载失败，见上方提示'));
+    }).finally(function(){ $('btnRefresh').disabled = false; });
+  }
+
+  $('btnRefresh').addEventListener('click', load);
+  load();
+})();
+</script>
+</body>
+</html>

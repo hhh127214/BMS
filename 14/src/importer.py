@@ -29,6 +29,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import emsdb  # noqa: E402
 
+# 辅助点表（17/ 选配模块）—— 只进点表定义层，运行值待 RT_DB 桥接
+import auxpoints  # noqa: E402
+
 # ---------------------------------------------------------------------
 # 设备台账
 #   额定值全部取自 10/build/summary.json 的 config / curves 段，
@@ -813,6 +816,90 @@ def import_live_record(conn, csv_path: str, scenario_id: str,
 
 
 # ---------------------------------------------------------------------
+# SOE 事件导入（20/ soe.log 稳定文本契约）
+# ---------------------------------------------------------------------
+def _parse_soe_line(line: str) -> Optional[dict]:
+    r"""解析一条 SOE 事件行 → dict（失败返回 None，不静默吞）。
+
+    契约见 20/src/soe_store.h:19-38：
+      seq,t,level,source,code,kind,value,message
+    message 是最后一个字段，双引号包裹，内部 `""`→`"`、`\\`→`\`、
+    字面 `\\n`/`\\r` → 真换行/回车。字段数少于 7 即损坏行。
+
+    ★ 用 r"" 而不是普通字符串：正文里要写「反斜杠转义」这件事，普通字符串
+      会把 `\`` 当非法转义序列报 SyntaxWarning —— 每次 import 都往 stderr
+      打一条，凡是靠「stderr 为空」判成败的地方就永远为假。
+    """
+    if not line or line[0] == "#":
+        return None
+    # 前 7 个逗号切出 8 个字段（message 可能含逗号，故用 split 的前 7 次）
+    parts = line.split(",", 7)
+    if len(parts) < 8:
+        return None
+    seq_s, t_s, level, source, code, kind, value_s, msg_raw = parts
+    try:
+        seq = int(seq_s)
+        t = float(t_s)
+        value = float(value_s)
+    except ValueError:
+        return None
+    # 去 message 的外层引号 + 反转义
+    msg = msg_raw.strip()
+    if len(msg) >= 2 and msg[0] == '"' and msg[-1] == '"':
+        msg = msg[1:-1]
+    msg = msg.replace('""', '"').replace("\\\\", "\\")
+    msg = msg.replace("\\n", "\n").replace("\\r", "\r")
+    return {
+        "seq": seq, "ts": t, "level": level.strip(), "source": source.strip(),
+        "code": code.strip(), "kind": kind.strip(), "value": value,
+        "message": msg,
+    }
+
+
+def import_soe(conn, soe_path: str, scenario_id: str = "live") -> dict:
+    """把 20/ 的 soe.log 导入 soe_event 表。
+
+    ★ 幂等：主键是 seq（文件内单调序号，真相源），INSERT OR REPLACE。
+      同一份文件重复导入不产生重复行（与 step_record 的 (scenario_id, t_s)
+      幂等同一套纪律）。
+    ★ 损坏行：显式报错并整体放弃（对齐 soe_store.h 的 S08 —— 不静默跳过，
+      否则一条损坏行会让后续所有 seq 错位，且调用方拿到的是"半加载"状态）。
+    """
+    if not os.path.isfile(soe_path):
+        raise FileNotFoundError(f"SOE 文件不存在: {soe_path}")
+
+    rows: list[tuple] = []
+    with open(soe_path, "r", encoding="utf-8", newline="") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.rstrip("\r\n")
+            if not line or line[0] == "#":
+                continue
+            rec = _parse_soe_line(line)
+            if rec is None:
+                raise ValueError(
+                    f"SOE 损坏行 @{soe_path}:{lineno}（不静默跳过，"
+                    f"对齐 soe_store.h S08）")
+            rows.append((
+                rec["seq"], rec["ts"], rec["level"], rec["source"],
+                rec["code"], rec["kind"], rec["value"], rec["message"],
+                _now(),
+            ))
+
+    conn.executemany(
+        "INSERT OR REPLACE INTO soe_event(seq, ts, level, source, code,"
+        " kind, value, message, imported_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        rows,
+    )
+    conn.commit()
+    return {
+        "path": os.path.relpath(soe_path).replace("\\", "/"),
+        "rows": len(rows),
+        "cumulative": emsdb.query_value(
+            conn, "SELECT COUNT(*) FROM soe_event", (), 0),
+    }
+
+
+# ---------------------------------------------------------------------
 # 总入口
 # ---------------------------------------------------------------------
 def import_all(build_dir: str, db_path: Optional[str] = None,
@@ -826,6 +913,7 @@ def import_all(build_dir: str, db_path: Optional[str] = None,
     n_dev = import_devices(conn, base.get("config", {}), base.get("curves", {}))
     n_str = import_strategies(conn, _f(base.get("config", {}).get("d_target_kw"), 400.0))
     n_mode = import_run_modes(conn)
+    n_aux = auxpoints.import_aux_points(conn)
 
     scenes = [("normal", os.path.join(build_dir), "24h 全场景（无故障）")]
     fault_dir = os.path.join(build_dir, "fault")
@@ -859,6 +947,7 @@ def import_all(build_dir: str, db_path: Optional[str] = None,
     return {
         "db": emsdb.DEFAULT_DB_PATH if db_path is None else db_path,
         "devices": n_dev, "strategies": n_str, "run_modes": n_mode,
+        "aux_points": n_aux["rows"],
         "scenarios": results, "energy": energies,
         "counts": emsdb.table_counts(conn),
     }
@@ -870,6 +959,21 @@ def main() -> int:
         sys.stdout.reconfigure(errors="replace")  # type: ignore[union-attr]
     except (AttributeError, ValueError):
         pass
+
+    # --soe <soe.log>：20/ 的 SOE 事件流入库（运行时产物，独立于仿真三件套）
+    if len(sys.argv) >= 2 and sys.argv[1] == "--soe":
+        if len(sys.argv) < 3:
+            print("[FAIL] --soe 需要 SOE 文件路径：--soe <soe.log> [scenario_id]")
+            return 2
+        soe_path = sys.argv[2]
+        scenario_id = sys.argv[3] if len(sys.argv) > 3 else "live"
+        db_path = sys.argv[4] if len(sys.argv) > 4 else None
+        conn = emsdb.init_db(db_path)
+        r = import_soe(conn, soe_path, scenario_id)
+        print(f"[OK] SOE 入库: 本次 {r['rows']} 条，累计 {r['cumulative']} 条")
+        print(f"     文件: {r['path']}")
+        print(f"     库: {emsdb.DEFAULT_DB_PATH if db_path is None else db_path}")
+        return 0
 
     # --live <csv> [scenario_id]：07/ 现场实录增量入库
     if len(sys.argv) >= 2 and sys.argv[1] == "--live":

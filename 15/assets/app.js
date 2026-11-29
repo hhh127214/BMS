@@ -26,6 +26,10 @@ const ICONS = {
   wiring:     '<path d="M2 12h4M18 12h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><rect x="6" y="8" width="5" height="8" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="13" y="8" width="5" height="8" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M11 12h2" stroke="currentColor" stroke-width="1.7"/>',
   devices:    '<rect x="4" y="4" width="16" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 20h8M12 16v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
   users:      '<circle cx="9" cy="9" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 19c0-2.8 2.2-5 5-5s5 2.2 5 5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16 8h4M18 6v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
+  /* 系统自检：盾牌 + 勾 —— 与健康/完整性语义对应 */
+  system:     '<path d="M12 3l8 3.5v5.5c0 5-3.4 7.7-8 9-4.6-1.3-8-4-8-9V6.5L12 3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8.5 12l2.4 2.4 4.6-4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
+  /* 策略与运维配置中心：三条轨道 + 滑块（可配置项） */
+  opscenter:  '<path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="15" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="8" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.6"/>',
 };
 
 const MENU = [
@@ -40,6 +44,19 @@ const MENU = [
   { id: 'wiring',     name: '一次接线图',  render: Pages.wiring,     sub: '电气连接与当前功率' },
   { id: 'devices',    name: '设备管理',    render: Pages.devices,    sub: '台账与点表' },
   { id: 'users',      name: '用户与权限',  render: Pages.users,      sub: '账号 / 审计', minRole: 'admin' },
+  { id: 'system',     name: '系统自检',    render: Pages.system,     sub: '服务健康 / 数据接入 / 审计链' },
+];
+
+/* ★ 2026-11-16 下线：「策略与运维配置」从侧边栏摘出（用户定：先存起来，等确定
+   单站交付还是上云路线后，再决定恢复还是重做）。
+   —— 为什么搬进独立数组、而不是留在 MENU 里注释掉：selftest 的 menuIds 正则扫的是
+      MENU 数组整段文本（注释也算），留在里面会被当成第 13 项菜单，断言直接假红。
+   —— 为什么不直接删：恢复只需两处 —— 把下面这一项搬回 MENU 末尾，pages.js 的
+      return 里 opscenter 本来就还在。360 行渲染代码不用重写。
+   —— 页面实现仍在 15/assets/pages.js（async function opscenter，未删未改）；
+      原文快照见 _archived_2026-11-16_opscenter/opscenter.render.js.txt。 */
+const MENU_PARKED = [
+  { id: 'opscenter', name: '策略与运维配置', render: Pages.opscenter, sub: '12 项能力 / 配置 / 回看' },
 ];
 
 const ROLE_LEVEL = { viewer: 1, operator: 2, admin: 3 };
@@ -49,6 +66,11 @@ const ROLE_LEVEL = { viewer: 1, operator: 2, admin: 3 };
      定时重渲染会把正在敲的内容冲掉。 */
 /* ★ 「装配视图」与「一次接线图」也在内：两页都是纯展示，没有输入框，
      自动重渲染不会冲掉用户正在敲的东西 —— 判据是"有没有输入控件"，不是"重不重要"。 */
+/* bigscreen 不在 LIVE_PAGES：2026-11-15 起它是整屏接管的独立页
+   （bigscreen.html，自带 15 s 自刷新 + 时钟），壳内不再承载它；
+   进入路径一律 location 导航，不存在 5 s 重建 iframe 的问题。
+   ★ 总览 / 装配视图虽然仍在 LIVE_PAGES，但三维画布由 Orbit3D.acquire()
+     按 key 缓存复用：整页重建只把画布节点搬进新容器，不重建几何、不丢相机。 */
 const LIVE_PAGES = ['overview', 'realtime', 'curves', 'alarms', 'economics', 'report',
                     'structure', 'wiring'];
 /* 重刷周期。数据粒度是 10 s（引擎 log_every=10），5 s 足够"看得见在长"，
@@ -65,6 +87,10 @@ const App = (() => {
   let liveTimer = null;
   let refreshing = false;
   let lastRefreshAt = '';
+  // A3 强制改密会把 #login-form 的子节点整体替换成改密控件。保存原始登录
+  // 表单节点，改密成功后由 showLogin() 原样挂回 —— 否则回到登录页时
+  // #login-user 根本不存在（实测：首次改密成功后抛 null.value，卡在改密页）。
+  let loginFormNodes = null;
 
   /* ------------------- 分段控件滑动指示条（.seg 通用） -------------------
      ensureSegInd / moveSegInd / placeSegs 都在 ui.js 里（全局）：
@@ -87,6 +113,13 @@ const App = (() => {
       try {
         const r = await API.login($('#login-user').value.trim(), $('#login-pass').value);
         API.setSession(r.token, r.user);
+        // A3：首次登录（或管理员重置后）强制改密。must_change 是登录响应的
+        // **顶层**字段（14/src/api.py h_login 返回），不是 r.user 里那份。
+        // 未改密前不让进任何页面 —— 等保「首次登录强制改」。
+        if (r.must_change) {
+          showForceChange(r.user);
+          return;
+        }
         await enterApp(r.user);
       } catch (e) {
         err.textContent = e.message || '登录失败';
@@ -107,6 +140,12 @@ const App = (() => {
       stopLiveTimer();
       API.setSession('', null);
       showLogin('已退出登录');
+    });
+
+    // 总览右上角「大屏」入口：进入大屏总览（整屏接管）
+    const bsBtn = $('#btn-bigscreen');
+    if (bsBtn) bsBtn.addEventListener('click', () => {
+      location.assign('bigscreen.html');
     });
 
     // 侧边栏收起 / 展开（记住偏好，刷新后保持；存的是布局偏好，不是任何口令）
@@ -162,6 +201,9 @@ const App = (() => {
 
     window.addEventListener('hashchange', () => {
       const id = location.hash.replace('#/', '');
+      // ★ 大屏总览 = 整屏接管：#/bigscreen 一律重定向到独立大屏页，
+      //   侧边栏 / 顶栏 / 页头 / 页脚全部退出屏幕（用户 2026-11-15 定稿口径）。
+      if (id === 'bigscreen') { location.replace('bigscreen.html'); return; }
       const target = MENU.find(m => m.id === id);
       if (!target) return;
       // 与 enterApp() 同一道校验：无权页面不能靠手改 hash 进去。
@@ -188,13 +230,102 @@ const App = (() => {
     showLogin('');
   }
 
-  function showLogin(msg) {
+  function showLogin(msg, username) {
     stopLiveTimer();
+    $('#boot-mask').classList.add('hidden');   // 首帧遮罩退场（方案 B）：决定显示登录页
     $('#app-view').classList.add('hidden');
     $('#login-view').classList.remove('hidden');
+    // 强制改密态下 form 里是改密控件，登录控件已被移走。回到登录页必须先把
+    // 原始节点挂回来，否则下面回填用户名会拿到 null，用户卡在改密页。
+    // submit 监听绑在 #login-form 元素本身，恢复子节点不会把它弄丢。
+    const form = $('#login-form');
+    if (loginFormNodes && !$('#login-user')) {
+      clear(form);
+      loginFormNodes.forEach(n => form.appendChild(n));
+    }
+    if (username && $('#login-user')) $('#login-user').value = username;
+    // 回登录页一律不带旧口令：改密后旧口令已失效；退出登录 / 会话过期也不该
+    // 把明文留在框里。注意放在恢复分支**之外** —— 那条分支只在改密态才走。
+    const pass = $('#login-pass');
+    if (pass) pass.value = '';
     const err = $('#login-err');
     if (err) err.textContent = msg || '';
     state.user = null;
+  }
+
+  /* ------------- A3 强制改密 -------------
+     首次登录（默认账号）或管理员重置后，后端在登录响应顶层带 must_change=true。
+     此时**不许进任何页面**，先改密：验旧口令 → 改新口令 → 旧 token 全失效 →
+     清会话、回登录页用新口令重新登录。
+
+     ★ 为什么不放进主界面的一个页面：改密前 token 还是"默认口令签出来的"，
+       让它带着权限进主界面再去改，等于把弱口令会话放进了门里。强制改密
+       必须是一道**门外的门**。 */
+  function showForceChange(user) {
+    $('#app-view').classList.add('hidden');
+    const lv = $('#login-view');
+    lv.classList.remove('hidden');
+
+    const card = lv.querySelector('.login-card');
+    const form = $('#login-form');
+    // 只在第一次进入改密态时保存：此后 form 里已是改密控件，再存就存错了。
+    if (!loginFormNodes) loginFormNodes = Array.from(form.childNodes);
+    clear(form);
+
+    const head = h('div', { style: 'margin-bottom:14px' }, [
+      h('div', { style: 'font-weight:600;margin-bottom:4px',
+                 text: `请为「${user.username}」设置新口令` }),
+      h('div', { class: 'muted', style: 'font-size:12.5px',
+                 text: '首次登录（或管理员重置后）必须先改密，否则无法进入系统。' }),
+    ]);
+
+    const oldIn = h('input', { type: 'password', autocomplete: 'current-password',
+                               placeholder: '原口令', style: 'width:100%' });
+    const newIn = h('input', { type: 'password', autocomplete: 'new-password',
+                               placeholder: '新口令（≥8位，含三类字符）', style: 'width:100%' });
+    const newIn2 = h('input', { type: 'password', autocomplete: 'new-password',
+                                placeholder: '再输一遍新口令', style: 'width:100%' });
+
+    const lbl = (t, inp) => h('label', { class: 'field' }, [
+      h('span', { text: t }), inp ]);
+
+    const err = h('p', { id: 'login-err', class: 'login-err', role: 'alert' });
+    // ★ type=button：不能复用登录表单的 submit。否则点「确认修改」会同时触发
+    //   boot() 绑在 form 上的登录逻辑，而此刻 #login-user 已被移走 —— 错误被
+    //   catch 吞掉，是典型的静默失败。回车提交改由下面的 keydown 承担。
+    const btn = h('button', { type: 'button', class: 'btn-primary',
+                              text: '确认修改并重新登录' });
+
+    async function submitChange() {
+      if (btn.disabled) return;                 // 防连点重复提交改密
+      if (newIn.value !== newIn2.value) { err.textContent = '两次输入的新口令不一致'; return; }
+      btn.disabled = true;
+      err.textContent = '';
+      try {
+        await API.changeOwnPassword(oldIn.value, newIn.value);
+        // 改密成功：后端已作废旧 token。清会话，回登录页用新口令登录。
+        API.setSession('', null);
+        // 用户名回填交给 showLogin：它先恢复登录表单，再填值。
+        showLogin('口令已更新，请用新口令重新登录', user.username);
+      } catch (e) {
+        err.textContent = e.message || '改密失败';
+        btn.disabled = false;
+      }
+    }
+    btn.addEventListener('click', submitChange);
+    [oldIn, newIn, newIn2].forEach(inp => inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); submitChange(); }
+    }));
+
+    form.appendChild(head);
+    form.appendChild(lbl('原口令', oldIn));
+    form.appendChild(lbl('新口令', newIn));
+    form.appendChild(lbl('确认新口令', newIn2));
+    form.appendChild(btn);
+    form.appendChild(err);
+
+    // 焦点落在原口令框
+    oldIn.focus();
   }
 
   function canWrite() {
@@ -203,6 +334,7 @@ const App = (() => {
 
   async function enterApp(user) {
     state.user = user;
+    $('#boot-mask').classList.add('hidden');   // 首帧遮罩退场（方案 B）：token 有效，显示主界面
     $('#login-view').classList.add('hidden');
     $('#app-view').classList.remove('hidden');
 
@@ -224,6 +356,8 @@ const App = (() => {
 
       // 校验 hash 里的页面是否有权限
       const want = location.hash.replace('#/', '');
+      // ★ 大屏总览入口：带 hash 直达（/index.html#/bigscreen）同样整屏接管
+      if (want === 'bigscreen') { location.replace('bigscreen.html'); return; }
       const visible = visibleMenu();
       state.page = visible.some(m => m.id === want) ? want : 'overview';
       if (!location.hash) location.hash = '#/' + state.page;
@@ -328,8 +462,17 @@ const App = (() => {
     if (b) b.classList.add('hidden');
   }
 
+  /* 有没有打开的全页弹层。判据用 .mdl.on —— modal() 开关就是加/去这个类，
+     弹层内容被清空时这个类仍然在，是唯一靠得住的信号。 */
+  function modalOpen() { return !!document.querySelector('.mdl.on'); }
+
   async function liveTick() {
     if (document.hidden || refreshing) return;   // 后台标签页 / 上一次还没画完 → 跳过
+    /* ★ 弹层开着时不做整页重建。
+       定时刷新走的是 renderPage（整页重画），而 modal() 按 key 复用时会把
+       弹层 body 清空 —— 「选择指标」开几秒就只剩个标题，根因就在这里。
+       跳过时徽章必须写明"已暂停"：不写就是静默失败，人以为数据还在刷。 */
+    if (modalOpen()) { updateLiveBadge(); return; }
     refreshing = true;
     try {
       // 走同一个解析入口：采集侧一启动，后端认定的"当前数据集"就可能从历史库
@@ -363,6 +506,13 @@ const App = (() => {
       && lv.state !== 'running' && lv.state !== 'starting' && !!lv.rows;
     const at = String(lv.imported_at || '').slice(-8) || '—';
     b.classList.remove('hidden');
+    /* 弹层打开中：定时刷新被跳过，徽章要如实说 —— 继续显示"每 5 s 自动刷新"
+       就是在骗人，那一刻数据根本没在刷。关闭弹层后下一拍自动恢复。 */
+    if (modalOpen() && LIVE_PAGES.includes(state.page)) {
+      b.className = 'live-badge lv-warn';
+      b.textContent = '弹层打开中 · 自动刷新已暂停（关闭后恢复）';
+      return;
+    }
     b.className = `live-badge ${
       !run ? 'lv-off'
       : (unhealthy || frozen) ? 'lv-warn'
@@ -429,7 +579,9 @@ const App = (() => {
         h('span', { html: `<svg viewBox="0 0 24 24" width="16" height="16">${ICONS[m.id] || ''}</svg>` }),
         h('span', { text: m.name }),
       ]);
-      btn.addEventListener('click', () => { location.hash = '#/' + m.id; });
+      btn.addEventListener('click', () => {
+        location.hash = '#/' + m.id;
+      });
       nav.appendChild(btn);
     });
     highlightNav();
@@ -446,6 +598,9 @@ const App = (() => {
     highlightNav();
     $('#page-title').textContent = meta.name;
     $('#page-sub').textContent = meta.sub || '';
+    // 「大屏」入口只挂在总览页右上角（用户 2026-11-15 定稿：总览 ↔ 大屏互为出入口）
+    const bsBtn2 = $('#btn-bigscreen');
+    if (bsBtn2) bsBtn2.classList.toggle('hidden', state.page !== 'overview');
 
     const content = $('#content');
     // 自动重刷时保留滚动位置：否则运行模式每 5 s 把用户弹回页顶，
@@ -546,14 +701,21 @@ const App = (() => {
         : (lv.data_source_name || '数据源')
           + (lv.source_is_model ? '（模型 · 非现场装置）' : '（现场设备）');
       const sch = ((hh.scenarios || []).find(x => x.scenario_id === state.scenario) || {});
+      /* 采集来源只报「本机」，不报绝对路径：后端字段是给对账用的溯源信息，
+         但 C:/… /10/build 这种研发目录不该印在产品界面上（与 schema v、14/ 同类）。
+         判断留在显示层，字段本身一个字节不动。 */
+      const srcRaw = String(hh.import_source || '');
+      const srcPart = !srcRaw ? ''
+        : (/^[A-Za-z]:[\\/]|^\//.test(srcRaw) ? ' · 本机采集' : ` · 采集 ${srcRaw}`);
       $('#foot-left').textContent =
         `数据源 ${kind} · 数据集 ${state.scenario || '—'}`
         + (sch.name ? `（${String(sch.name).split(' · ')[0]}）` : '')
-        + ` · 采集 ${hh.import_source || '—'}`;
+        + srcPart;
       $('#foot-right').textContent =
-        `schema v${hh.schema_version} · 平台层 14/`
-        + (hh.imported_at ? ` · 入库于 ${hh.imported_at}` : '')
-        + (state.engine === 'run' && lv.rows ? ` · 实时库 ${lv.rows} 行` : '');
+        [
+          hh.imported_at ? `数据入库于 ${hh.imported_at}` : '',
+          (state.engine === 'run' && lv.rows) ? `实时库 ${lv.rows} 行` : '',
+        ].filter(Boolean).join(' · ');
     } else {
       $('#foot-left').textContent = '接口未连通';
       $('#foot-right').textContent = '';

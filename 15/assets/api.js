@@ -74,7 +74,11 @@ const API = (() => {
   const get  = (path, params) => call('GET', path, { params });
   const post = (path, body)   => call('POST', path, { body });
   const put  = (path, body)   => call('PUT', path, { body });
-  const del  = (path)         => call('DELETE', path);
+  /* v1.9：DELETE 也允许带查询参数（配置删除要传 kind / id）。
+     保留单参数调用形态 —— 既有的 del(单路径) 不受影响。
+     ★ 注释里不要写带引号的 /api 占位串：selftest.js 的接口契约检查会把
+       所有引号内的 /api 字面量当成真实调用点，占位串会被判成后端缺路由。 */
+  const del  = (path, params) => call('DELETE', path, { params });
 
   // ---- 具体接口 ----
   return {
@@ -99,6 +103,17 @@ const API = (() => {
     // 但不带自己那份（否则选中 FAULT 后 WARNING 变 0，就再也点不回去了）。
     // 与后端 h_alarm_summary 的 _where() 同一口径。
     alarmSummary:    (sc, p)     => get('/api/alarms/summary', Object.assign({ scenario: sc }, p)),
+    // SOE 事件流（20/ soe.log 接入后）：无 scenario 维度，是「站里发生过什么」的
+    // 按时间线性记录。空表 = 该链路尚未接入，前端按 0 行显式标「未接入」。
+    soe:             (p)         => get('/api/soe', p),
+    // OTA 状态与版本（22/ 离线升级器的只读视图）：平台不驱动升级，只看
+    // 「当前版本 / 升级状态 / 可用版本」。未部署时 deployed=false。
+    otaStatus:       ()          => get('/api/ota/status'),
+    // 进程健康（19/ supervisor 落的 procs.json 只读视图）：supervising=false
+    // = 守护器没在跑，如实报，不伪造「4 进程都在跑」。
+    procHealth:      ()          => get('/api/proc/health'),
+    // 辅助系统点表（17/ 选配模块 mod_*.json 定义层）：只含定义，运行值待桥接。
+    auxPoints:       ()          => get('/api/aux-points'),
 
     devices:         ()          => get('/api/devices'),
 
@@ -130,6 +145,24 @@ const API = (() => {
     // 点表保存是"先校验 → 落盘 → 写库"，任一步失败服务端整体回滚，
     // 所以前端只需处理"成功 / 报错"两种结果，不必自己补偿。
     createDevice:    (body)      => post('/api/devices', body),
+    // ---- 厂家型号模板库（schema v1.10）：一款型号一份定义，建台时直接选 ----
+    // 列表**不带**点表行（32 行 × N 份会把弹层拖死），要看行数用模板详情。
+    meterTemplates:  ()          => get('/api/meter-templates'),
+    meterTemplate:   (id)        => get(`/api/meter-templates/${encodeURIComponent(id)}`),
+    createTemplate:  (body)      => post('/api/meter-templates', body),
+    // 导入现成模板文件：前端把 JSON 文本解析成对象直接传（文本文件，无需 base64）。
+    // 与 createTemplate 走同一个后端校验/入库判据；table_kind→table 由后端归一化。
+    importTemplate:  (body)      => post('/api/meter-templates/import', body),
+    updateTemplate:  (id, body)  => put(`/api/meter-templates/${encodeURIComponent(id)}`, body),
+    deleteTemplate:  (id)        => del(`/api/meter-templates/${encodeURIComponent(id)}`),
+    // 角色分档（schema v1.11）：多份稀疏档按 idx 拼成站级 32 行**只读对账视图**。
+    // 只读：不建台、不改设备点表；冲突由后端 409 显式报，前端不吞。
+    assembleTemplates: (ids) =>
+      post('/api/meter-templates/assemble', { template_ids: ids }),
+    // 模板 → 设备：显式重建这台的点表（改模板不会自动改已建好的设备）
+    pointsFromTemplate: (id, tid) =>
+      post(`/api/devices/${encodeURIComponent(id)}/point-map/from-template`,
+           { template_id: tid }),
     pointMap:        (id)        => get(`/api/devices/${encodeURIComponent(id)}/point-map`),
     savePointMap:    (id, rows)  => put(`/api/devices/${encodeURIComponent(id)}/point-map`, { rows }),
     saveConn:        (id, body)  => put(`/api/devices/${encodeURIComponent(id)}/conn`, body),
@@ -183,10 +216,25 @@ const API = (() => {
     sendCommand:     (body)      => post('/api/control/command', body),
 
     audit:           (limit)     => get('/api/audit', { limit }),
+    auditVerify:     ()          => get('/api/audit/verify'),
     users:           ()          => get('/api/users'),
     createUser:      (body)      => post('/api/users', body),
+    // A1/A3 强制改密：当前用户改自己的口令（验旧口令，改完旧 token 全失效）
+    changeOwnPassword:(oldPw, newPw) => post('/api/me/password',
+                                              { old_password: oldPw, new_password: newPw }),
+    // 管理员重置他人口令（可强制对方下次登录改密）
+    resetUserPassword:(id, newPw, mustChange) => put(`/api/users/${encodeURIComponent(id)}/password`,
+                                                     { new_password: newPw, must_change: mustChange }),
 
-    exportUrl:       (kind, sc)  => url(`/api/export/${kind}`, { scenario: sc }),
+    // ---- 需求响应 VPP 场景包（schema v1.12）：只读监控 + 结算考核 ----
+    // 三态由后端给出；未 verified 时考核 passed 留 NULL（前端据此显示"未判定"，不伪造达标）。
+    // 路径与 14/src/api.py 的 ROUTES 一一对应，接口契约自检会逐条比对。
+    drOverview:   ()          => get('/api/dr/overview'),
+    drEvents:     ()          => get('/api/dr/events'),
+    drEvent:      (id)        => get(`/api/dr/events/${encodeURIComponent(id)}`),
+    drSetStatus:  (id, status)=> put(`/api/dr/events/${encodeURIComponent(id)}/status`, { status }),
+    drAddSample:  (id, body)  => post(`/api/dr/events/${encodeURIComponent(id)}/samples`, body),
+    drSettle:     (id)        => post(`/api/dr/events/${encodeURIComponent(id)}/settle`, {}),
 
     // 走 fetch + Bearer + Blob 下载（A8）：CSV 导出不再依赖 ?token= 查询串。
     // 返回 {ok, error} 供调用方判断（后端会鉴权，401 时不能假装下载成功）。
@@ -205,6 +253,31 @@ const API = (() => {
         });
       }).catch((e) => resolve({ ok: false, error: String(e) }));
     }),
+
+
+    // ---- v1.9 策略与运维配置中心（关联手册 12 项能力）----
+    // 字段定义由 GET /api/ops/overview 下发，前端不写死第二份清单。
+    opsOverview:     ()          => get('/api/ops/overview'),
+    opsSavePolicy:   (kind, item)=> post('/api/ops/policies', { kind, item }),
+    opsDelPolicy:    (kind, id)  => del('/api/ops/policies', { kind, id }),
+    opsSetConfig:    (body)      => put('/api/ops/config', body),
+    opsReview:       (sc)        => get('/api/ops/review', { scenario: sc }),
+    opsAckAlarms:    (body)      => post('/api/ops/alarms/ack', body),
+    // 两个导出走 __raw__ 文件通道（fetch + Bearer + Blob），不是直链
+    opsTouHeader:    ()          => API.downloadFile(
+      '/api/ops/export/tou-header', {}, 'tou_config.h'),
+    opsPrecheck:     ()          => API.downloadFile(
+      '/api/ops/export/ota-precheck', {}, 'precheck.json'),
+
+    // ---- 设备管理页：PDF → 点表向导（会话步骤，最终入库复用 createTemplate）----
+    // PDF 用 base64 JSON 上传：server.py 只解析 JSON，改 multipart 会动到公共服务。
+    p2mUpload:    (b)   => post('/api/pdf2meter/sessions', b),
+    p2mSession:   (sid) => get(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}`),
+    p2mExtract:   (sid) => post(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}/extract`, {}),
+    p2mQc:        (sid) => post(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}/qc`, {}),
+    p2mSkeleton:  (sid) => post(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}/skeleton`, {}),
+    p2mTemplate:  (sid, b) => post(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}/template`, b),
+    p2mDiscard:   (sid) => del(`/api/pdf2meter/sessions/${encodeURIComponent(sid)}`, {}),
 
     download:        (kind, sc)  => API.downloadFile(
       `/api/export/${kind}`, { scenario: sc }, `${kind}_${sc}.csv`),

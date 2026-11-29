@@ -1,13 +1,17 @@
 @echo off
 REM =====================================================================
-REM  13\ build_test: Modbus 单元测试 T01~T15 / T21~T30 / T40~T47
+REM  13\ build_test: Modbus 单元测试 T01~T15 / C01~C08 / T21~T30 / T40~T47
 REM
-REM  三层，职责不重叠（这是本模块测试结构的核心设计）： 
+REM  四层，职责不重叠（这是本模块测试结构的核心设计）： 
 REM
 REM    test_modbus_tcp.exe        协议层（T01~T15） 
 REM        socket ↔ 字节。内置 fake 从站（13/src/fake_modbus_slave.h），
 REM        **不需要 Python**，且能人为造出半包/串包/异常码/ByteCount 不符。 
 REM        → 保证"我们的客户端符合协议，且异常路径处理正确"。 
+REM
+REM    test_conn_set.exe          接入参数集合（C01~C08） 
+REM        一组 <设备号>.conn 怎么找齐 / 怎么拒。只有文件与目录，无 socket。 
+REM        → 保证"配错一份文件"是硬失败且指名是哪一份，而不是少一台设备。 
 REM
 REM    test_modbus_device_io.exe  适配器契约（T21~T30） 
 REM        32 点快照 / 分块读契约 / 指令原子性 / 部分成功 / 安全位。 
@@ -18,7 +22,7 @@ REM        C++ 主站 ↔ **Python pymodbus** 从站。需要外部 Python + pym
 REM        所以单独一层、且**环境缺失时 SKIP 而非 FAIL**。 
 REM        → 保证"两个独立实现之间能真正互通"。 
 REM
-REM  ★ 为什么必须分三层：自己写两端等于自己和自己对答案。 
+REM  ★ 为什么必须分层：自己写两端等于自己和自己对答案。 
 REM    协议层与契约层用的 fake 从站也是我们写的，双方共同误解协议时
 REM    谁都发现不了（比如都把 32 位字序记成 AB）。只有拿别人的实现 
 REM    （pymodbus）当对端，"我们的客户端符合协议"才第一次有外部证据。 
@@ -30,8 +34,8 @@ REM    建环境：python -m venv .venv
 REM            .venv\Scripts\pip install -r sim\requirements.txt
 REM
 REM  ★ 全量基线因此有**两个合法值**（必须按本次实际跑到的那个上报）： 
-REM      有 pymodbus → 13\ 贡献 813，全量 16178
-REM      无 pymodbus → 13\ 贡献 735（第三层 7 条 SKIP），全量 16100
+REM      有 pymodbus → 13\ 贡献 874 (618 + 40 + 133 + 83) 
+REM      无 pymodbus → 13\ 贡献 791 (跨语言层 7 条 SKIP) 
 REM    （数字以 `python scripts\baseline.py` 实测为准；本机实测 = 16178，pymodbus 可用。）
 REM    判据：本脚本末尾那行回显的**层数**，或 build\bridge_status.txt 里的 SKIPPED=。 
 REM    ★ 为什么非要把这件事喊出来：SKIP 本身是有意的（环境问题不是代码缺陷）， 
@@ -76,7 +80,7 @@ set LNK=build\ems_point_table.o -lws2_32
 
 set FAIL=0
 
-REM ---------- [0/4] 独立进程假从站（C1 控闭环实测的**基础设施**） ----------
+REM ---------- [0/5] 独立进程假从站（C1 控闭环实测的**基础设施**） ----------
 REM  为什么必须在这里编：13\scripts\control_loop_test.py 要用 build\fake_slave.exe
 REM  起一个**独立进程**的从站。若只在某人本机手工编过、不进构建脚本，
 REM  换台机器（干净 clone / CI）就表现为"找不到 exe"，而脚本只在缺文件时 
@@ -84,14 +88,14 @@ REM  报一句 —— 这是**静默失败**：看起来是环境没准备好，
 REM  编不出来就让本步直接 FAIL，而不是留个缺口。 
 REM
 REM  ★ 它**不是**测试、不产生断言计数，所以不影响 13\ 的基线（735 / 813）。 
-echo === [0/4] fake_slave.exe (独立进程从站, 供 control_loop_test.py 用) ===
+echo === [0/5] fake_slave.exe (独立进程从站, 供 control_loop_test.py 用) ===
 g++ -std=c++17 -Wall -O2 %INC% ^
     src\fake_slave_main.cpp %LNK% -o build\fake_slave.exe
 if errorlevel 1 ( echo [FAIL] fake_slave compile error & exit /b 1 )
 echo     built build\fake_slave.exe
 
-REM ---------- [1/4] 协议层 ----------
-echo === [1/4] test_modbus_tcp.exe (T01~T15 协议层) ===
+REM ---------- [1/5] 协议层 ----------
+echo === [1/5] test_modbus_tcp.exe (T01~T15 协议层) ===
 g++ -std=c++17 -Wall -O2 %INC% ^
     tests\test_modbus_tcp.cpp %LNK% -o build\test_modbus_tcp.exe
 if errorlevel 1 ( echo [FAIL] test_modbus_tcp compile error & exit /b 1 )
@@ -102,9 +106,25 @@ type build\layer1.log
 if not "%L1_RC%"=="0" ( echo [FAIL] test_modbus_tcp tests did not pass & set "FAIL=1" )
 call :check_summary build\layer1.log test_modbus_tcp
 
-REM ---------- [2/4] 适配器契约 ----------
+REM ---------- [2/5] 接入参数集合契约 ----------
+REM  为什么单独一层：它验的是「一组设备的配置怎么找齐」，既不是协议、 
+REM  也不是点表快照。混进前两层的话，"配置文件坏了"与"代码坏了"在日志上
+REM  长得一模一样，而这两类问题的处置完全不同（改文件 / 改代码）。 
 echo.
-echo === [2/4] test_modbus_device_io.exe (T21~T30 适配器契约) ===
+echo === [2/5] test_conn_set.exe (C01~C08 多设备接入参数) ===
+g++ -std=c++17 -Wall -O2 %INC% ^
+    tests\test_conn_set.cpp -o build\test_conn_set.exe
+if errorlevel 1 ( echo [FAIL] test_conn_set compile error & exit /b 1 )
+build\test_conn_set.exe > build\layer_connset.log 2>&1
+set LCS_RC=%ERRORLEVEL%
+type build\layer_connset.log
+if not "!LCS_RC!"=="0" ( echo [FAIL] test_conn_set tests did not pass & set "FAIL=1" )
+call :check_summary build\layer_connset.log test_conn_set
+
+
+REM ---------- [3/5] 适配器契约 ----------
+echo.
+echo === [3/5] test_modbus_device_io.exe (T21~T30 适配器契约) ===
 g++ -std=c++17 -Wall -O2 %INC% ^
     tests\test_modbus_device_io.cpp %LNK% -o build\test_modbus_device_io.exe
 if errorlevel 1 ( echo [FAIL] test_modbus_device_io compile error & exit /b 1 )
@@ -114,12 +134,12 @@ type build\layer2.log
 if not "%L2_RC%"=="0" ( echo [FAIL] test_modbus_device_io tests did not pass & set "FAIL=1" )
 call :check_summary build\layer2.log test_modbus_device_io
 
-REM ---------- [3/4] 跨语言联调 ----------
+REM ---------- [4/5] 跨语言联调 ----------
 REM  ★ 环境缺失时本层会打印 SKIPPED=N 并以 0 退出 —— 那是**有意的**： 
 REM    环境问题不是代码缺陷。但 SKIP 必须显式出现， 
 REM    否则"静默跳过"与"真的跑过"在输出上不可区分。 
 echo.
-echo === [3/4] test_modbus_bridge.exe (T40~T47 跨语言联调) ===
+echo === [4/5] test_modbus_bridge.exe (T40~T47 跨语言联调) ===
 if "!EMS_PYTHON!"=="" (
     echo     EMS_PYTHON 未设置，将尝试 PATH 上的 python
 )
@@ -139,22 +159,22 @@ set BRIDGE_SKIPPED=1
 findstr /C:"SKIPPED=0" build\bridge_status.txt >nul 2>nul
 if not errorlevel 1 set BRIDGE_SKIPPED=0
 
-REM ---------- [4/4] 收尾 ----------
+REM ---------- [5/5] 收尾 ----------
 echo.
 if "%FAIL%"=="1" (
     echo [FAIL] 13\ Modbus 测试有失败项
     endlocal & exit /b 1
 )
 if "%BRIDGE_SKIPPED%"=="1" (
-    echo [SKIP] 13\ Modbus 前两层通过（597 + 133）；**跨语言层未运行** —— 缺 pymodbus
-    echo        这不是代码缺陷，但本次 13\ 只贡献 735 条：全量口径是 **16100**，不是 16178。 
+    echo [SKIP] 13\ Modbus 前三层通过：618 + 40 + 133；**跨语言层未运行** —— 缺 pymodbus
+    echo        这不是代码缺陷，但本次 13\ 只贡献 791 条：全量以 scripts\baseline.py 实测为准。 
     echo        要补上第三层（83 条）： 
     echo            python -m venv .venv
     echo            .venv\Scripts\pip install -r sim\requirements.txt
     echo            set EMS_PYTHON=%%CD%%\.venv\Scripts\python.exe
     endlocal & exit /b 0
 )
-echo [OK] 13\ Modbus 三层测试全部通过（813 条：597 + 133 + 83） 
+echo [OK] 13\ Modbus 四层测试全部通过 (874 条：618 + 40 + 133 + 83) 
 endlocal & exit /b 0
 
 REM =====================================================================

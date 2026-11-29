@@ -42,6 +42,7 @@
 #pragma once
 
 #include "device_io.h"        // 04/  IDeviceIO / DeviceStatus / DeviceActuals
+#include "../config/tou_config.h"  // M1：相对本文件，不依赖 -I src
 #include "ems_point_table.h"  // 07/src/rtdb  点表真相源（C 头，extern "C"）
 #include "rt_db_api.h"        // 07/vendor/rt_db  RT_DB C API
 
@@ -255,7 +256,7 @@ public:
         const double h = std::fmod(now, 86400.0) / 3600.0;
         const bool valley = (h < 8.0 || h >= 22.0);
         out.pricing.cur_tou_type  = valley ? TouType::kValley : TouType::kPeak;
-        out.pricing.cur_tou_price = valley ? 0.30 : 0.90;
+        out.pricing.cur_tou_price = ems_tou_price_two_tier(valley);
 
         return data_valid();
     }

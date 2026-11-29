@@ -44,6 +44,8 @@ N_SCENES = 3            # normal / fault / stress
 STEPS_PER_SCENE = 8640  # 24 h × 10 s 日志粒度
 
 import ast
+import base64
+import contextlib
 import csv
 import datetime
 import http.client
@@ -79,6 +81,7 @@ os.environ["EMS_SIMPROC_OFF"] = "1"
 
 import api      # noqa: E402
 import auth     # noqa: E402
+import pdf2meter  # noqa: E402
 import connconf  # noqa: E402
 import emsdb    # noqa: E402
 import engine   # noqa: E402
@@ -168,13 +171,74 @@ def main() -> int:
     # =================================================================
     conn = emsdb.init_db(db_path)
     counts = emsdb.table_counts(conn)
-    t.eq(len(emsdb.TABLES), 20,
-         "schema 表数（v1.5 加上端链路、v1.6 加上端转发表后 20 张）")
-    t.eq(emsdb.SCHEMA_VERSION, "1.6", "schema 版本常量")
+    t.eq(len(emsdb.TABLES), 38,
+         "schema 表数（v1.14 加 VPP 完整化 2 张后 38 张）")
+    t.eq(emsdb.SCHEMA_VERSION, "1.14", "schema 版本常量")
     for tb in emsdb.TABLES:
         t.ok(counts.get(tb, -1) >= 0, f"表存在: {tb}")
     t.eq(emsdb.get_meta(conn, emsdb.META_SCHEMA_VERSION), emsdb.SCHEMA_VERSION,
          "schema 版本写入 meta")
+    # v1.12 VPP 场景包（D1）：三张表关键列（列名是接口契约，改名等于改 API）
+    _dr_expected = {
+        "dr_event": ("event_id", "start_ts", "end_ts", "baseline_kw",
+                     "target_kw", "regulation_mw", "aggregate_mw", "status"),
+        "dr_sample": ("event_id", "ts", "target_kw", "actual_kw",
+                      "deviation_kw", "deviation_pct"),
+        "dr_settlement": ("event_id", "window_start", "window_end",
+                          "response_time_s", "max_dev_pct", "avg_dev_pct",
+                          "passed", "rule"),
+    }
+    for _tb, _cols in _dr_expected.items():
+        _have = emsdb._table_columns(conn, _tb)
+        for _c in _cols:
+            t.ok(_c in _have, f"{_tb} 含列 {_c}")
+    # D2：6 个 DR 阈值 + 三态键的默认值（辽宁规范口径）
+    import opsconfig as _oc
+    for _k, _v in (("dr_response_limit_s", "120"),
+                   ("dr_deviation_limit_pct", "10"),
+                   ("dr_sample_interval_s", "60"),
+                   ("dr_retention_days", "1095"),
+                   ("dr_min_aggregate_mw", "10"),
+                   ("dr_min_regulation_mw", "5"),
+                   ("dr_package_state", "unconfigured")):
+        t.eq(_oc.DEFAULT_CONFIG.get(_k), _v, f"DR 配置默认值 {_k}")
+    # v1.13 智算功率协同包：两张表关键列 + 配置默认值
+    _compute_expected = {
+        "compute_load_sample": ("sample_id", "ts", "gpu_power_kw", "source",
+                                "granularity_s", "note"),
+        "compute_power_envelope": ("envelope_id", "ts", "raw_target_kw",
+                                   "limited_kw", "ramp_kw_per_s", "applied"),
+    }
+    for _tb, _cols in _compute_expected.items():
+        _have = emsdb._table_columns(conn, _tb)
+        for _c in _cols:
+            t.ok(_c in _have, f"{_tb} 含列 {_c}")
+    for _k, _v in (("command_dispatch_mode", "off"),
+                   ("command_gateway_ext_mode", "0"),
+                   ("compute_package_state", "unconfigured")):
+        t.eq(_oc.DEFAULT_CONFIG.get(_k), _v, f"v1.13 配置默认值 {_k}")
+    # v1.14 VPP 完整化：两张表关键列
+    _vppres_expected = {
+        "vpp_resource": ("resource_id", "name", "resource_type", "capacity_mw",
+                         "device_id", "status"),
+        "vpp_forecast": ("forecast_id", "horizon", "target_ts", "pred_kw",
+                         "actual_kw", "source"),
+    }
+    for _tb, _cols in _vppres_expected.items():
+        _have = emsdb._table_columns(conn, _tb)
+        for _c in _cols:
+            t.ok(_c in _have, f"{_tb} 含列 {_c}")
+    # v1.10 型号模板库：两张表的关键列（列名是接口契约，改名等于改 API）
+    _tpl_cols = emsdb._table_columns(conn, "meter_template")
+    for _c in ("template_id", "vendor", "model", "meter_type", "protocol",
+               "default_port", "default_unit", "point_count", "source"):
+        t.ok(_c in _tpl_cols, f"meter_template 含列 {_c}")
+    # v1.11 角色分档：role 列（老库 DEFAULT 'station' 回填，存量模板语义不变）
+    t.ok("role" in _tpl_cols, "meter_template 含列 role（设备角色分档）")
+    _tplp_cols = emsdb._table_columns(conn, "meter_template_point")
+    for _c in ("template_id", "idx", "name", "table_kind", "address",
+               "encoding", "word_order", "scale", "writable"):
+        t.ok(_c in _tplp_cols, f"meter_template_point 含列 {_c}")
     # v1.2 新增列：scenario.time_base（时刻口径）
     t.ok("time_base" in emsdb._table_columns(conn, "scenario"),
          "新库 scenario 含 time_base 列")
@@ -234,6 +298,7 @@ def main() -> int:
     t.eq(c["economics"], N_SCENES, "economics 行数")
     t.eq(c["invariant"], N_SCENES, "invariant 行数")
     t.eq(c["energy_statistics"], N_SCENES, "energy_statistics 行数")
+    t.eq(c["aux_point"], 26, "aux_point 行数（fire 14 + hvac 7 + sec 2 + switch 3）")
 
     sc_n = emsdb.query_one(conn, "SELECT * FROM scenario WHERE scenario_id='normal'")
     t.eq(sc_n["steps"], base["steps"], "normal.steps 与 summary 相符")
@@ -878,6 +943,84 @@ def main() -> int:
     # 未知方法
     st, p = api.dispatch(conn, "DELETE", "/api/overview", {}, {}, viewer_u)
     t.eq(st, 404, "未注册的方法返回 404")
+
+    # ---- SOE 事件流（v1.7：20/ soe.log 接入 soe_event 表）----
+    # ★ 空表必须如实返回 0 条（不伪造数据），这是「未接入」的显式态。
+    st, p = call("GET", "/api/soe", user=viewer_u)
+    t.eq(st, 200, "GET /api/soe 200")
+    t.eq(p["total"], 0, "★ soe_event 空表时 total=0（未接入，不伪造）")
+    t.eq(p["items"], [], "空表时 items 为空列表")
+
+    # ---- SOE 导入：先造一份合规的 soe.log，再导入并逐条断言 ----
+    soe_log = os.path.join(tmpdir, "soe.log")
+    with open(soe_log, "w", encoding="utf-8", newline="") as f:
+        f.write("# EMS_SOE v1  fields: seq,t,level,source,code,kind,value,message\n")
+        f.write('1,0.500000,ERROR,COMM,COMM_LOST_BMS,SET,0,"bms comm lost"\n')
+        f.write('2,20.500000,ERROR,COMM,COMM_LOST_BMS,CLEAR,0,"cleared: COMM_LOST_BMS"\n')
+        f.write('3,101.000000,ERROR,FSM,FSM_TRANSITION,SET,0,"state NORMAL -> FAULT"\n')
+        f.write('4,102.000000,WARN,SAFETY,SAFETY_CLIP_START,SET,0,"safety clip active"\n')
+    r_soe = importer.import_soe(conn, soe_log)
+    t.eq(r_soe["rows"], 4, "SOE 导入 4 条（含版本头跳过）")
+    t.eq(r_soe["cumulative"], 4, "SOE 累计 4 条")
+
+    soe_first = emsdb.query_one(conn, "SELECT * FROM soe_event WHERE seq = 1")
+    t.eq(soe_first["level"], "ERROR", "soe seq=1 level")
+    t.eq(soe_first["source"], "COMM", "soe seq=1 source")
+    t.eq(soe_first["code"], "COMM_LOST_BMS", "soe seq=1 code")
+    t.eq(soe_first["kind"], "SET", "soe seq=1 kind = SET")
+    t.eq(soe_first["message"], "bms comm lost", "soe seq=1 message 反转义")
+
+    # ★ 幂等：同一份文件重复导入不产生重复行（seq 是主键真相源）
+    importer.import_soe(conn, soe_log)
+    t.eq(emsdb.query_value(conn, "SELECT COUNT(*) FROM soe_event", (), 0), 4,
+         "★ SOE 重复导入幂等（seq 主键，仍 4 条）")
+
+    # SET/CLEAR 配对统计
+    st, p = call("GET", "/api/soe", user=viewer_u)
+    t.eq(p["total"], 4, "导入后 /api/soe total=4")
+    kinds = {k["kind"]: k["n"] for k in p["by_kind"]}
+    t.eq(kinds.get("SET"), 3, "by_kind SET=3")
+    t.eq(kinds.get("CLEAR"), 1, "by_kind CLEAR=1")
+
+    # ★ 损坏行必须显式报错（对齐 soe_store.h S08，不静默跳过）
+    bad_log = os.path.join(tmpdir, "soe_bad.log")
+    with open(bad_log, "w", encoding="utf-8", newline="") as f:
+        f.write("# EMS_SOE v1  fields: seq,t,level,source,code,kind,value,message\n")
+        f.write("THIS-IS-NOT-A-VALID-LINE\n")
+    try:
+        importer.import_soe(conn, bad_log)
+        t.ok(False, "损坏 SOE 行应抛异常")
+    except ValueError as e:
+        t.ok("损坏行" in str(e), f"损坏 SOE 行显式报错: {e}")
+
+    # ---- OTA 状态与版本（v1.7：22/ 离线升级器只读视图）----
+    st, p = call("GET", "/api/ota/status", user=viewer_u)
+    t.eq(st, 200, "GET /api/ota/status 200")
+    t.ok(isinstance(p, dict) and "deployed" in p, "ota/status 返回 deployed 字段")
+    # ★ 自检环境无部署（EMS_OTA_ROOT 未设、仓库根无 state.json），
+    #   deployed 允许 true 或 false —— 但结构必须完整（version/upgrade_state/current 都在）。
+    t.ok("version" in p and "upgrade_state" in p and "current_version" in p,
+         "ota/status 结构完整（version/upgrade_state/current_version）")
+
+    # ---- 进程健康（v1.7：19/ supervisor 落的 procs.json 只读视图）----
+    st, p = call("GET", "/api/proc/health", user=viewer_u)
+    t.eq(st, 200, "GET /api/proc/health 200")
+    t.ok(isinstance(p, dict) and "supervising" in p and "procs" in p,
+         "proc/health 返回 supervising + procs 字段")
+    # ★ 自检环境守护器没在跑，supervising 应为 false（不伪造「在跑」）
+    #   但即便 EMS_OTA_ROOT 指向了一个真在跑的部署根，也只要结构完整即可。
+    t.ok(isinstance(p.get("procs"), list), "proc/health procs 是列表")
+
+    # ---- 辅助系统点表（v1.8：17/ mod_*.json 定义层）----
+    st, p = call("GET", "/api/aux-points", user=viewer_u)
+    t.eq(st, 200, "GET /api/aux-points 200")
+    t.eq(p["count"], 26, "aux-points 返回 26 个辅助点")
+    t.eq(p["by_device"], {"fire": 14, "hvac": 7, "sec": 2, "switch": 3},
+         "aux-points 按设备计数 fire14/hvac7/sec2/switch3")
+    t.eq(p["runtime_bridged"], False,
+         "★ aux-points runtime_bridged=False（运行值待桥接，不伪造）")
+    t.ok(all("name" in x and "device" in x and "ptype" in x for x in p["items"]),
+         "aux-points 每项含 name/device/ptype")
 
     # =================================================================
     print("\n[G] 设备接入闭环（点表 / 接入参数 / 落盘文件）")
@@ -2085,6 +2228,25 @@ def main() -> int:
     t.eq(emsdb.migrate(oc), [], "迁移幂等：再跑一次不再执行 ALTER")
     oc.close()
 
+    # ★ v1.11 角色分档：老库已有 meter_template 表但无 role 列 —— 必须 ALTER 补上，
+    #   且存量模板回填 'station'（它们本来就是完整 32 行表，语义不能变）。
+    old_tpl_db = os.path.join(tmpdir, "old_v110_tpl.db")
+    ot = emsdb.connect(old_tpl_db)
+    ot.execute("CREATE TABLE meter_template (template_id TEXT PRIMARY KEY,"
+               " vendor TEXT, model TEXT)")
+    ot.execute("INSERT INTO meter_template VALUES('legacy_meter','SDM','DTSD1352')")
+    ot.commit()
+    t.ok("role" not in emsdb._table_columns(ot, "meter_template"),
+         "构造出的 v1.10 老库：meter_template 缺 role")
+    emsdb.migrate(ot)
+    t.ok("role" in emsdb._table_columns(ot, "meter_template"),
+         "迁移后 meter_template 有 role 列")
+    t.eq(emsdb.query_value(ot, "SELECT role FROM meter_template"
+                               " WHERE template_id='legacy_meter'", (), None),
+         "station", "存量模板回填 station（完整表语义不变，不误判成稀疏档）")
+    t.eq(emsdb.migrate(ot), [], "role 迁移幂等：再跑一次不再 ALTER")
+    ot.close()
+
     oc2 = emsdb.init_db(old_db)             # 老库走一次正常启动路径
     t.eq(emsdb.get_meta(oc2, emsdb.META_SCHEMA_VERSION), emsdb.SCHEMA_VERSION,
          "老库经 init_db 后 meta 版本升到当前（不要写死数字，否则每次改 schema 都要连改两处）")
@@ -3022,9 +3184,15 @@ def main() -> int:
     t.ok(hasattr(_o_eng, "note_critical"), "engine 有兜底告警出口 note_critical")
     _o_logdir = tempfile.mkdtemp(prefix="ems_crit_")
     _o_realroot = _o_eng.emsdb.MODULE_ROOT
+    # note_critical 按设计**同时**往 stderr 写（后端常被后台拉起，stderr 没人接，
+    # 所以还要落盘）。它写 stderr 是对的，但自检不该把这几行漏到自己的 stderr 上 ——
+    # 那会让「stderr 为空」这条判据永远为假，别的真问题就淹在里面了。
+    # 捕获下来还能顺带断言「双出口」确实都通。
+    _o_errbuf = io.StringIO()
     try:
         _o_eng.emsdb.MODULE_ROOT = os.path.join(_o_logdir, "mod")
-        _o_eng.note_critical("t.unit", "自检写入的一行")
+        with contextlib.redirect_stderr(_o_errbuf):
+            _o_eng.note_critical("t.unit", "自检写入的一行")
         _o_p = os.path.join(_o_logdir, "mod", "data", "critical.log")
         t.ok(os.path.isfile(_o_p), "★ note_critical 一定落盘"
                                  "（后端常以后台方式拉起，stderr 常常没人接）")
@@ -3032,15 +3200,19 @@ def main() -> int:
         t.ok("t.unit" in _o_txt and "自检写入的一行" in _o_txt,
              "落盘内容带上 tag 与正文")
         t.ok(len(_o_txt.splitlines()) == 1, "一次调用只写一行")
+        t.ok("[t.unit]" in _o_errbuf.getvalue() and "自检写入的一行" in _o_errbuf.getvalue(),
+             "note_critical 同时写 stderr（双出口：前台跑时能立刻看见）")
         # 再写一条：必须**追加**，不能覆盖上一条
-        _o_eng.note_critical("t.unit2", "第二条")
+        with contextlib.redirect_stderr(_o_errbuf):
+            _o_eng.note_critical("t.unit2", "第二条")
         _o_txt2 = io.open(_o_p, encoding="utf-8").read()
         t.ok("自检写入的一行" in _o_txt2 and "第二条" in _o_txt2, "多次调用是追加不是覆盖")
 
         # ② 自身永远不抛 —— 因为调用它的地方全是在 except 里
         _o_eng.emsdb.MODULE_ROOT = os.path.join(_o_logdir, "\0非法路径")
         try:
-            _o_eng.note_critical("t.unit3", "路径不可用时也不能炸")
+            with contextlib.redirect_stderr(_o_errbuf):
+                _o_eng.note_critical("t.unit3", "路径不可用时也不能炸")
             t.ok(True, "★ 落盘失败时 note_critical 自己吞掉、不上抛"
                        "（调用点全在 except 里，一炸就把原异常顶掉）")
         except Exception as e:
@@ -3338,7 +3510,367 @@ def main() -> int:
     t.ok(_srv._cd("access.csv") == 'attachment; filename="access.csv"',
          "ASCII 文件名照旧，不加多余的 filename*")
     _ac.clear_draft(conn)
+    # =================================================================
+    print("\n[N] 策略与运维配置中心（schema v1.9 · 关联手册 12 项能力）")
+    # =================================================================
+    import opsconfig as _oc
+
+    # N1 七张新表 + alarm 五列
+    for _tb in ("comm_fallback_policy", "alarm_rule", "schedule_template",
+                "tou_tariff", "param_task", "econ_target", "ops_config"):
+        t.ok(_tb in emsdb.TABLES, "v1.9 新表登记: " + _tb)
+        t.eq(emsdb.query_value(conn, "SELECT COUNT(*) FROM " + _tb, (), -1), 0,
+             "新表初始为空（不预置假数据）: " + _tb)
+    for _col in ("ack_state", "ack_by", "ack_at", "ack_note", "ack_batch"):
+        t.ok(_col in emsdb._table_columns(conn, "alarm"),
+             "alarm 补列: " + _col)
+    t.eq(emsdb.query_value(conn, "SELECT COUNT(*) FROM alarm WHERE ack_state<>'unacked'",
+                           (), -1), 0, "历史告警一律 unacked（不伪造处置记录）")
+
+    # N2 12 项能力清单与绑定状态
+    st, p = call("GET", "/api/ops/overview", user=viewer_u)
+    t.eq(st, 200, "GET /api/ops/overview 200")
+    t.eq(len(p["capabilities"]), 12, "接口返回 12 项能力")
+    t.eq(sum(1 for c in p["capabilities"] if c["group"] == "增加"), 7,
+         "可增加 7 项")
+    t.eq(sum(1 for c in p["capabilities"] if c["group"] == "修改"), 5,
+         "可修改 5 项")
+    t.eq(sum(1 for c in p["capabilities"] if c["runtime_bound"]), 6,
+         "标注真实接入运行时的 6 项（其余不冒充已生效）")
+    t.eq(len(p["kinds"]), 6, "六类可编辑配置元数据由后端下发")
+    t.eq(p["config"]["command_exec_mode"], "dry_run",
+         "调试档位默认 dry_run（既有指令行为不变）")
+    t.ok("下发通道" in p["layer_note"], "页首明确标注平台层 / 实时层的边界")
+    st, p2 = call("POST", "/api/ops/policies", {"kind": "fallback", "item": {}},
+                  user=viewer_u)
+    t.eq(st, 403, "viewer 不能写配置（403）")
+
+    # N3 通用配置：写入 / 非法值 / 写回一致 / 真实影响指令接口
+    st, p = call("PUT", "/api/ops/config", {"command_exec_mode": "shadow"},
+                 user=operator_u)
+    t.eq(st, 200, "PUT /api/ops/config 200")
+    t.eq(p["config"]["command_exec_mode"], "shadow", "配置写回一致")
+    st, p = call("PUT", "/api/ops/config", {"command_exec_mode": "bogus"},
+                 user=operator_u)
+    t.eq(st, 400, "非法档位被 400 拒（不静默吞）")
+    st, p = call("PUT", "/api/ops/config", {"unknown_key": "1"},
+                 user=operator_u)
+    t.eq(st, 400, "未知配置项被 400 拒")
+    st, p = call("POST", "/api/control/command", {"target_power_kw": 100},
+                 user=operator_u)
+    t.eq(p["exec_mode"], "shadow", "M3：调试档位真的被指令接口读到")
+    t.eq(p["accepted"], False, "★ 任何档位都不假装下发成功")
+    t.eq(p["executor"], "none", "★ 任何档位 executor 仍是 none")
+    t.ok(p["shadow"] and p["shadow"]["recorded"], "shadow 档位留影子回执")
+    call("PUT", "/api/ops/config", {"command_exec_mode": "dry_run"},
+         user=operator_u)
+
+    # N3b 下发通道影子验证（v1.13）：默认 off 不碰网关，accepted 恒 False
+    st, p = call("POST", "/api/control/command", {"target_power_kw": 100},
+                 user=operator_u)
+    t.eq(p.get("dispatch", {}).get("mode"), "off",
+         "下发验证默认 off（不调用网关，历史行为不变）")
+    t.eq(p.get("dispatch", {}).get("attempted"), False,
+         "off 档位不尝试下发")
+    t.eq(p["accepted"], False, "★ 影子验证不改变 accepted=False 诚实契约")
+    st, p = call("PUT", "/api/ops/config", {"command_dispatch_mode": "bogus"},
+                 user=operator_u)
+    t.eq(st, 400, "非法下发验证档位被 400 拒（不静默吞）")
+    st, p = call("PUT", "/api/ops/config", {"command_gateway_ext_mode": "1"},
+                 user=operator_u)
+    t.eq(st, 200, "网关 ext 模式声明可写")
+    call("PUT", "/api/ops/config", {"command_gateway_ext_mode": "0"},
+         user=operator_u)
+    call("PUT", "/api/ops/config", {"command_dispatch_mode": "off"},
+         user=operator_u)
+
+    # N4 六类配置各写一条、读回一致、非法枚举/类型被拒、删除可复核
+    _cases = {
+        "fallback": {"policy_id": "F1", "name": "上位机失联保持",
+                     "trigger": "uplink_lost", "action": "hold",
+                     "hold_value_kw": 0, "enabled": 1},
+        "alarm_rule": {"rule_id": "R1", "level": "FAULT", "source": "BMS",
+                       "enabled": 1, "notify_scope": "operator"},
+        "schedule": {"tpl_id": "S1", "name": "典型日", "granularity_s": 1800,
+                     "slots": [{"start": "00:00", "end": "06:00", "power_kw": 100}],
+                     "enabled": 1},
+        "tou": {"tpl_id": "T1", "name": "四段电价",
+                "segments": [{"key": "valley", "price_cny_kwh": 0.30},
+                             {"key": "flat", "price_cny_kwh": 0.60},
+                             {"key": "peak", "price_cny_kwh": 0.90},
+                             {"key": "sharp", "price_cny_kwh": 1.20}],
+                "enabled": 1},
+        "param_task": {"task_id": "P1", "device_id": "DEV-PCS-01",
+                       "param_name": "P_MAX", "target_value": "500",
+                       "status": "pending", "timeout_s": 30},
+        "econ_target": {"scenario_id": "normal", "expected_benefit_cny": 1000,
+                        "expected_saving_pct": 20},
+    }
+    for _k, _row in _cases.items():
+        st, p = call("POST", "/api/ops/policies", {"kind": _k, "item": _row},
+                     user=operator_u)
+        t.eq(st, 200, "配置新增 200: " + _k)
+        _pk = _oc.KINDS[_k]["pk"]
+        t.eq(p["item"][_pk], _row[_pk], "配置写回一致: " + _k)
+    st, p = call("GET", "/api/ops/overview", user=viewer_u)
+    for _k in _cases:
+        t.eq(len(p["items"][_k]), 1, "配置列表 1 条: " + _k)
+    st, p = call("POST", "/api/ops/policies",
+                 {"kind": "fallback",
+                  "item": {"policy_id": "F2", "name": "坏档位", "action": "fly"}},
+                 user=operator_u)
+    t.eq(st, 400, "非法动作枚举被 400 拒")
+    st, p = call("POST", "/api/ops/policies", {"kind": "nope", "item": {}},
+                 user=operator_u)
+    t.eq(st, 400, "未知配置类型被 400 拒")
+    st, p = call("DELETE", "/api/ops/policies", user=operator_u,
+                 kind="fallback", id="F1")
+    t.eq(st, 200, "配置删除 200")
+    st, p = call("DELETE", "/api/ops/policies", user=operator_u,
+                 kind="fallback", id="F1")
+    t.eq(st, 400, "重复删除明确报错（不静默成功）")
+
+    # N5 电价模板导出编译期常量头：四段缺一即拒，不许 0 填充
+    st, p = call("POST", "/api/ops/policies",
+                 {"kind": "tou",
+                  "item": {"tpl_id": "T2", "name": "缺段模板",
+                           "segments": [{"key": "valley", "price_cny_kwh": 0.30}]}},
+                 user=operator_u)
+    t.eq(st, 200, "缺段电价模板可保存（导出时才拦）")
+    st, p = call("GET", "/api/ops/export/tou-header", user=viewer_u, tpl="T2")
+    t.eq(st, 400, "★ 缺段模板导出被 400 拒（不 0 填充冒充完整）")
+    st, p = call("GET", "/api/ops/export/tou-header", user=viewer_u, tpl="T1")
+    t.eq(st, 200, "四段齐全模板导出 200")
+    t.ok(p.get("__raw__") and p.get("filename") == "tou_config.h",
+         "导出走 server.py 的 __raw__ 文件通道")
+    for _k in ("VALLEY", "FLAT", "PEAK", "SHARP"):
+        t.ok("EMS_TOU_%s_CNY_KWH" % _k in p["body"],
+             "头文件含编译期常量 EMS_TOU_%s_CNY_KWH" % _k)
+    t.ok("static inline double ems_tou_price_of" in p["body"],
+         "头文件提供具名取值函数（编译期约束，不引入运行时 IO）")
+    t.ok("ems_tou_price_two_tier" in p["body"],
+         "★ 导出头必须含 07/ 实际调用的 two_tier 函数（否则覆盖后编不过）")
+    t.ok("0.900000" in p["body"],
+         "默认峰价仍为 0.90（改造不改实时循环的默认数值）")
+    st, p = call("GET", "/api/ops/export/ota-precheck", user=viewer_u)
+    t.eq(st, 200, "升级前置门规则文件可导出")
+    t.ok(p["body"].find("min_soc_pct") >= 0, "规则文件含 SOC 阈值")
+
+    # N6 故障确认闭环：空意见/不存在 id 明确拒绝，正常确认真写库
+    _aid = emsdb.query_value(conn, "SELECT alarm_id FROM alarm LIMIT 1", (), None)
+    t.ok(_aid is not None, "库里有可用于确认的告警")
+    if _aid is not None:
+        st, p = call("POST", "/api/ops/alarms/ack", {"ids": [_aid], "note": ""},
+                     user=operator_u)
+        t.eq(st, 400, "★ 空处理意见被拒（不许静默确认）")
+        st, p = call("POST", "/api/ops/alarms/ack",
+                     {"ids": [999999999], "note": "已处理"}, user=operator_u)
+        t.eq(st, 400, "★ 不存在的告警 id 被拒")
+        st, p = call("POST", "/api/ops/alarms/ack",
+                     {"ids": [_aid], "note": "现场复位并复测通过", "batch": "B1"},
+                     user=operator_u)
+        t.eq(st, 200, "故障确认 200")
+        t.eq(p["acked"], 1, "确认 1 条")
+        t.eq(emsdb.query_value(
+            conn, "SELECT ack_state FROM alarm WHERE alarm_id=?", (_aid,), None),
+            "acked", "确认结果真写进 alarm.ack_state")
+        t.eq(emsdb.query_value(
+            conn, "SELECT ack_note FROM alarm WHERE alarm_id=?", (_aid,), None),
+            "现场复位并复测通过", "处理意见落库")
+
+    # N7 四项只读回看：结构与「无数据如实标注」
+    st, p = call("GET", "/api/ops/review", user=viewer_u, scenario="normal")
+    t.eq(st, 200, "GET /api/ops/review 200")
+    for _k in ("demand", "seconds", "audit", "econ"):
+        t.ok(_k in p, "回看含分区: " + _k)
+    t.ok(p["demand"]["max_demand_kw"] is None or
+         isinstance(p["demand"]["max_demand_kw"], (int, float)),
+         "最大需量要么是真实数值要么是 None（不许 0 填充）")
+    t.ok(p["seconds"]["actual_granularity_s"] is None or
+         p["seconds"]["actual_granularity_s"] > 0,
+         "实际采样粒度由相邻 t_s 差算出，不按目标粒度伪造")
+    t.ok("10 s" in p["seconds"]["data_note"], "秒级曲线如实说明 10 s 落库粒度")
+    t.ok(p["econ"]["target_set"] and p["econ"]["deviation_cny"] is not None,
+         "收益偏差：设了预期目标就能算出偏差")
+    t.ok(all(a in p["audit"]["actions"] for a in
+             ("strategy_update", "ops_config_set", "ops_alarm_ack")),
+         "策略回溯覆盖策略/配置/确认三类动作")
+    t.ok(len(p["audit"]["items"]) >= 1, "审计流水非空（前面确有写操作）")
+
+    # N8 路由条目齐全（前端接口契约的后端一侧）
+    _routes = {(m, pat.pattern) for m, pat, _h, _r in api.ROUTES}
+    for _m, _pat in (("GET", r"/api/ops/overview"),
+                     ("POST", r"/api/ops/policies"),
+                     ("DELETE", r"/api/ops/policies"),
+                     ("PUT", r"/api/ops/config"),
+                     ("GET", r"/api/ops/review"),
+                     ("POST", r"/api/ops/alarms/ack"),
+                     ("GET", r"/api/ops/export/tou-header"),
+                     ("GET", r"/api/ops/export/ota-precheck")):
+        t.ok((_m, _pat) in _routes, "路由存在：" + _m + " " + _pat)
+
+    # =================================================================
+    print("\n[O] PDF → 点表向导接口（会话 / 权限 / 校验 / 入库）")
+    # =================================================================
+    # 真实抽取链路已由 tools/pdf2meter/verify.py 覆盖（6 份真件逐条对拍）；
+    # 这里只守平台侧契约：上传校验、角色权限、稀疏档不补 0、复用模板入库。
+    _p2m_routes = {(m, pat.pattern) for m, pat, _h, _r in api.ROUTES}
+    for _m, _pat in (("POST", r"/api/pdf2meter/sessions"),
+                     ("GET", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)"),
+                     ("POST", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/extract"),
+                     ("POST", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/qc"),
+                     ("POST", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/skeleton"),
+                     ("POST", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)/template"),
+                     ("DELETE", r"/api/pdf2meter/sessions/(?P<sid>[\w\-]+)")):
+        t.ok((_m, _pat) in _p2m_routes, "路由存在：" + _m + " " + _pat)
+
+    _old_data_dir = os.environ.get("EMS_DATA_DIR")
+    os.environ["EMS_DATA_DIR"] = os.path.join(tmpdir, "p2m_sessions")
+    try:
+        st, _ = api.dispatch(conn, "POST", "/api/pdf2meter/sessions",
+                             {}, {"filename": "x.pdf", "pdf_b64": "@@@"}, viewer_u)
+        t.eq(st, 403, "viewer 不能上传 PDF 建会话")
+        st, _ = api.dispatch(conn, "POST", "/api/pdf2meter/sessions",
+                             {}, {"filename": "x.pdf", "pdf_b64": "@@@"}, operator_u)
+        t.eq(st, 400, "非法 base64 被拒")
+        st, _ = api.dispatch(conn, "POST", "/api/pdf2meter/sessions",
+                             {}, {"filename": "x.txt",
+                                  "pdf_b64": base64.b64encode(b"hello").decode()},
+                             operator_u)
+        t.eq(st, 400, "非 PDF 文件头被拒（不靠扩展名蒙混）")
+
+        _fake = base64.b64encode(b"%PDF-1.4\n% fake for session test\n").decode()
+        st, up = api.dispatch(conn, "POST", "/api/pdf2meter/sessions",
+                              {}, {"filename": "fake.pdf", "pdf_b64": _fake}, operator_u)
+        t.eq(st, 201, "合法 PDF 头建立会话 201")
+        _sid = up["session_id"]
+        t.ok(bool(re.match(r"^[0-9a-f]{24}$", _sid)), "会话号是 24 位十六进制")
+        st, sess = api.dispatch(conn, "GET", "/api/pdf2meter/sessions/" + _sid,
+                                {}, {}, operator_u)
+        t.eq(st, 200, "会话可续读（刷新页面不丢）")
+        t.eq(sess["session"]["state"], "uploaded", "新会话状态 uploaded")
+        t.ok("password" not in sess["session"], "口令绝不回传给前端")
+        st, _ = api.dispatch(conn, "GET", "/api/pdf2meter/sessions/" + "0" * 24,
+                             {}, {}, operator_u)
+        t.eq(st, 404, "不存在的会话 404")
+
+        _base = pointmap.normalize(pointmap.read_baseline())
+        _rows = []
+        for _i, _b in enumerate(_base):
+            _rows.append({
+                "idx": str(_i), "name": _b["name"], "table": _b["table"],
+                "encoding": _b["encoding"], "word_order": _b["word_order"],
+                "scale": "0" if _b["encoding"] == "f32" else "1",
+                "writable": _b["writable"], "unit": _b["unit"],
+                "addr": "", "checked": "", "note": "",
+            })
+        for _i in range(3):
+            _rows[_i]["addr"] = str(_base[_i]["address"])
+            _rows[_i]["checked"] = "yes"
+        _meta = {"vendor": "自测电气", "model": "PDF-WIZARD",
+                 "meter_type": "三相电表", "role": "meter", "rows": _rows}
+        st, bad = api.dispatch(conn, "POST",
+                               "/api/pdf2meter/sessions/" + _sid + "/template",
+                               {}, {**_meta, "role": "station"}, operator_u)
+        t.eq(st, 400, "站级档缺 29 行地址被拒（不拿 0 充数）")
+        st, tpl = api.dispatch(conn, "POST",
+                               "/api/pdf2meter/sessions/" + _sid + "/template",
+                               {}, _meta, operator_u)
+        t.eq(st, 200, "稀疏档 3 行出模板 200")
+        t.eq(len(tpl["template"]["points"]), 3, "稀疏档只存勾选的 3 行")
+        t.eq([p["idx"] for p in tpl["template"]["points"]], [0, 1, 2],
+             "稀疏档保留基线 idx（不重排）")
+        t.eq(tpl["template"]["role"], "meter", "角色写进模板元信息")
+        st, saved = api.dispatch(conn, "POST", "/api/meter-templates",
+                                 {}, tpl["template"], operator_u)
+        t.eq(st, 201, "★ 复用已有接口真入库 201")
+        t.eq(len(saved["template"]["points"]), 3, "回读仍是 3 行")
+        st, _ = api.dispatch(conn, "DELETE", "/api/pdf2meter/sessions/" + _sid,
+                             {}, {}, operator_u)
+        t.eq(st, 200, "丢弃会话 200")
+        st, _ = api.dispatch(conn, "GET", "/api/pdf2meter/sessions/" + _sid,
+                             {}, {}, operator_u)
+        t.eq(st, 404, "丢弃后再读 404（不留残留）")
+    finally:
+        if _old_data_dir is None:
+            os.environ.pop("EMS_DATA_DIR", None)
+        else:
+            os.environ["EMS_DATA_DIR"] = _old_data_dir
+
+    # =================================================================
+    # [P] 现成模板文件导入（上传 → 校验 → 入库）
+    # =================================================================
+    # 判据：与 PDF 向导、直接建模板走同一个 metertpl.create；
+    # 字段归一化只补一处差异（详情导出的 table_kind → table）；
+    # 覆盖默认关、权限 operator、审计留痕、DB 真回查。
+    _imp_route = ("POST", r"/api/meter-templates/import")
+    t.ok(_imp_route in {(m, pat.pattern) for m, pat, _h, _r in api.ROUTES},
+         "路由存在：POST /api/meter-templates/import")
+    _base = pointmap.normalize(pointmap.read_baseline())
+
+    # 来源1：make_template.py --out 格式（点表列名 table）
+    # 直接写全 meta 字段（等价于 validate_meta 的输出），不自加模块依赖
+    _imp_meta = {"template_id": "imp_test_1", "vendor": "导入厂家甲",
+                 "model": "IMP-1", "meter_type": "三相表", "role": "station",
+                 "protocol": "modbus_tcp", "default_port": 502,
+                 "default_unit": 1, "source": "", "note": ""}
+    _imp1 = dict(_imp_meta)
+    _imp1["points"] = [dict(x) for x in _base]
+    st, _r = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                          _imp1, viewer_u)
+    t.eq(st, 403, "viewer 不能导入模板（会写库）")
+    st, _r = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                          {"vendor": "x", "model": "y"}, operator_u)
+    t.eq(st, 400, "导入文件缺 points 被拒（不建空模板）")
+    st, imp1 = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                            _imp1, operator_u)
+    t.eq(st, 201, "make_template 格式文件导入 201")
+    t.eq(imp1["template"]["point_count"], len(_base), "站级完整表 32 行入库")
+    t.eq(imp1["template"]["role"], "station", "未写 role 默认 station")
+
+    # 来源2：系统详情导出格式（点表列名 table_kind + idx），稀疏档
+    _imp2 = dict(_imp_meta, template_id="imp_test_pcs", vendor="导入厂家乙",
+                 model="IMP-PCS", role="pcs")
+    _sp = []
+    for _i in (0, 3):
+        _p = dict(_base[_i])
+        _p["table_kind"] = _p.pop("table")
+        _p["idx"] = _i
+        _sp.append(_p)
+    _imp2["points"] = _sp
+    st, imp2 = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                            _imp2, operator_u)
+    t.eq(st, 201, "★ 详情导出格式（table_kind）归一化后导入 201")
+    t.eq(imp2["template"]["role"], "pcs", "文件里的 role 被保留")
+    t.eq(imp2["template"]["point_count"], 2, "稀疏档只存文件里给的 2 行")
+    t.eq([p["idx"] for p in imp2["template"]["points"]], [0, 3],
+         "稀疏档 idx 跟文件走（不按行序重排）")
+    st, imp2get = api.dispatch(conn, "GET",
+                               "/api/meter-templates/" + imp2["template"]["template_id"],
+                               {}, {}, viewer_u)
+    t.eq([p["table_kind"] for p in imp2get["template"]["points"]],
+         [_base[0]["table"], _base[3]["table"]],
+         "回读 table_kind 正确（table→table_kind 映射落库无误）")
+
+    # 覆盖策略：同号重复默认 409，显式 replace 才放行
+    st, _r = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                          _imp1, operator_u)
+    t.eq(st, 409, "同号重复导入默认 409（不静默顶掉）")
+    st, _r = api.dispatch(conn, "POST", "/api/meter-templates/import", {},
+                          {**_imp1, "replace": True}, operator_u)
+    t.eq(st, 201, "显式 replace=True 才覆盖")
+
+    # DB 真回查 + 审计
+    _imp_ids = [imp1["template"]["template_id"], imp2["template"]["template_id"]]
+    for _tid in _imp_ids:
+        t.ok(emsdb.query_one(conn, "SELECT 1 FROM meter_template WHERE template_id=?",
+                             (_tid,)) is not None, "DB 真回查模板 " + _tid)
+    _n_imp = emsdb.query_value(
+        conn, "SELECT COUNT(*) FROM audit_log WHERE action='meter_template_import'", (), 0)
+    t.eq(_n_imp, 3, "3 次成功导入各留一条审计（被 403/400/409 拒的不写）")
+
     conn.close()
+
 
     conn.close()
     # 清理临时库
