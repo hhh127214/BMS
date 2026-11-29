@@ -152,7 +152,6 @@ public:
         last_      = load;
         have_last_ = true;
         ++st_.published;
-        quiet_ = 0;
         why_   = "正常";
         return true;
     }
@@ -178,9 +177,10 @@ private:
         } else {
             ++st_.skipped;
         }
-        // 每 600 拍（10 Hz ≈ 1 分钟）重复喊一次，别每拍刷屏；恢复时 quiet_ 归零。
-        if (++quiet_ == 1 || quiet_ >= 600) {
-            quiet_ = 0;
+        // 第 1 次必喊，之后每 600 次（10 Hz ≈ 1 分钟）一次 —— 别每拍刷屏。
+        // ★ 判据用累计 degraded，不用"自上次打印以来的计数"：那种写法在
+        //   持续降级时会变成每拍都打（+1 就到 1 → 打印 → 归零 → 又是 1）。
+        if (st_.degraded == 1 || st_.degraded % 600 == 0) {
             std::printf("  [WARN] 站级汇聚降级：%s —— %s\n", reason.c_str(),
                         have_last_ ? "P_LOAD 保持上次值并标为不可信"
                                    : "尚未算出过，本次不写（保留初值）");
@@ -220,7 +220,6 @@ private:
     bool             have_last_ = false;
     double           last_      = 0.0;
     std::string      why_       = "尚未运行";
-    int              quiet_     = 0;
 };
 
 }  // namespace ems
