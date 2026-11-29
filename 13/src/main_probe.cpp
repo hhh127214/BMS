@@ -69,6 +69,14 @@ void usage() {
 
 // 打印一个点的值。用点的**编码方式**决定小数位，避免把 u16 也印成浮点。
 void print_point(const ModbusDeviceIO& io, std::size_t i) {
+    // ★ v1.12：设备表可能不含这个点。此时必须明说"未接入"，
+    //   不能退回 binding_for_index 的兜底行 —— 那会把 P_BAT 的地址和名字
+    //   印在 STA.OFFLINE 这一行上，现场会以为"离线位读到了"。
+    if (!is_mapped(i)) {
+        std::printf("  [%2zu] %-24s %s\n", i,
+                    EMS_POINT_NAMES[i] ? EMS_POINT_NAMES[i] : "?", "-- 本表未接入 --");
+        return;
+    }
     const PointBinding& b = binding_for_index(i);
     const double v = io.cached(i);
     const bool ok = io.point_valid(i);
@@ -349,7 +357,10 @@ int main(int argc, char** argv) {
         for (std::size_t i = EMS_CFG_CAP_KWH; i <= EMS_CFG_SOC_MAX; ++i) print_point(io, i);
 
         std::printf("\n状态：\n");
-        for (std::size_t i = EMS_STA_BMS; i < modbus::active_binding_count(); ++i) print_point(io, i);
+        // 上界用**设备侧点数**，不是 active_binding_count()（那是本表行数，
+        // 19 行的 PCS 表会把 STA 段整个截掉）。
+        for (std::size_t i = EMS_STA_BMS; i < static_cast<std::size_t>(EMS_EXT_BEGIN); ++i)
+            print_point(io, i);
 
         DeviceLimits lim;
         io.read_limits(lim);

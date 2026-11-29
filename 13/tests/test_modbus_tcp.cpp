@@ -815,9 +815,32 @@ static void test_19_invalid_csv_rejected_and_rollback() {
         EXPECT_EQ(self_check(), 0);
     };
 
-    must_reject("行数不足",   first_n_lines(good, 20));
+    // ★ v1.12 契约变更：行数不再是契约 —— 20 行的**子集表**是合法的设备表。
+    //   这里原来断言"少行即拒"，现在反过来验三件事：
+    //     ① 少行能载入；② 载入后未包含的点判为"未接入"；③ 自检仍然 0。
+    //   为什么这条必须反向：设备表（PCS 19 行 / 电表 2 行）根本凑不满 32 行，
+    //   如果还按"行数不足即拒"，那所有真实设备表都进不来。
+    {
+        const char* path = "build/_t19_short.csv";
+        EXPECT(write_text_file(path, first_n_lines(good, 20)));
+        std::string r;
+        EXPECT(load_point_map_csv(path, &r));
+        EXPECT(active_binding_count() < static_cast<std::size_t>(EMS_EXT_BEGIN));
+        EXPECT(self_check() == 0);
+        EXPECT(is_mapped(EMS_P_LOAD));        // 开头那几行在
+        EXPECT(!is_mapped(EMS_STA_OFFLINE));  // 末尾状态段被截掉
+        std::printf("     %-14s → 接受：%zu 行（子集表）\n",
+                    "行数不足", active_binding_count());
+    }
+    // 回到"改过的那份完整表"当基线，后面的 must_reject 才有对照
+    EXPECT(load_point_map_csv(goodPath, &rep));
+    EXPECT_NEAR(binding_for_index(EMS_SOC).scale, 100.0, 1e-9);
+
     must_reject("字序非法",   replace_first(good, ",f32,high,", ",f32,wiggle,"));
     must_reject("点名写错",   replace_first(good, "MEAS.P_LOAD,IR,0", "MEAS.P_LOADS,IR,0"));
+    // ★ v1.12 新增：索引由点名决定，所以"两个不同的行写成同一个点名"= 索引重复。
+    //   这条替代了原来靠"行序即索引"自动兜住的错位风险。
+    must_reject("索引重复",   replace_first(good, "MEAS.SOH,IR,10", "MEAS.SOC,IR,10"));
     must_reject("地址重叠",   replace_first(good, "MEAS.P_PV,IR,2", "MEAS.P_PV,IR,0"));
     must_reject("缩放为0",    replace_first(good, "MEAS.SOC,IR,8,u16,high,100,ro",
                                                  "MEAS.SOC,IR,8,u16,high,0,ro"));

@@ -84,15 +84,16 @@ def main():
        "覆盖没有多出一行")
 
     # ---------------- T3 点表校验 ----------------
-    print("\n[T3] 点表校验：缺行 / 改名 / 值域都必须拒")
-    bad = tpl_body(template_id="sdm_bad1")
+    print("\n[T3] 点表校验：缺行（现允许）/ 改名 / 值域")
+    # ★ v1.12：缺行**不再被拒** —— 设备表允许子集（PCS 19 行、电表 3 行都合法）。
+    #   这条改成验"能存，且如实只存 31 行（不悄悄补成 32）"。
+    #   model 换一个，否则先撞"同厂家同型号已存在"的重复检查。
+    bad = tpl_body(template_id="sdm_bad1", model="DTSD1352-B")
     bad["points"] = bad["points"][:-1]
-    try:
-        metertpl.create(conn, bad, "tester")
-        ok(False, "缺一行的模板应被拒")
-    except metertpl.MeterTplError as e:
-        ok("32" in e.message or "行数" in e.message,
-           f"缺行被拒且原因说行数：{e.message[:60]}")
+    tbad = metertpl.create(conn, bad, "tester")
+    ok(len(tbad["points"]) == 31,
+       f"缺行被接受，如实存 31 行（实得 {len(tbad['points'])}）")
+    metertpl.delete(conn, "sdm_bad1")   # T4 假设"库里只有 1 份"，把这条清掉
 
     bad2 = tpl_body(template_id="sdm_bad2")
     bad2["points"] = [dict(r) for r in base_rows]
@@ -236,18 +237,21 @@ def main():
     except metertpl.MeterTplError:
         ok(True, "未知角色被拒（不知道按完整表还是稀疏档校验）")
 
-    # 稀疏档不能直接建台 —— 这是不动 C++ 的前提保障
+    # ★ v1.12 契约变更：稀疏档**可以**直接建台了。
+    #   以前卡在这里是因为 13/ 的 validate_map() 硬锁 32 行（行序即索引）；
+    #   v1.12 改成按点名寻址、允许表只覆盖部分点，这个限制的根因没了。
+    #   现在验的是"能建台，且设备拿到的就是它自己那几行"（不是被补成 32 行）。
     before = emsdb.query_value(conn, "SELECT COUNT(*) FROM device", (), 0)
-    try:
-        api.h_device_create(
-            conn, {}, {"device_id": "DEV-SPARSE", "device_type": "METER",
-                       "template_id": "sfere_ps19_m"}, {"username": "tester"}, {})
-        ok(False, "稀疏档直接建台应被拒")
-    except api.ApiError as e:
-        ok(e.status == 400 and "拼装" in e.message,
-           f"稀疏档建台被拒且提示拼装（{e.status}）")
-    ok(emsdb.query_value(conn, "SELECT COUNT(*) FROM device", (), 0) == before,
-       "被拒后没留下半个台账")
+    api.h_device_create(
+        conn, {}, {"device_id": "DEV-SPARSE", "device_type": "METER",
+                   "template_id": "sfere_ps19_m"}, {"username": "tester"}, {})
+    ok(emsdb.query_value(conn, "SELECT COUNT(*) FROM device", (), 0) == before + 1,
+       "稀疏档建台成功（台账多一台）")
+    sparse_rows = metertpl.points_for_device(conn, "sfere_ps19_m")
+    ok(len(sparse_rows) == 3,
+       f"建台只带模板自己的 3 行，不补成 32 行（实得 {len(sparse_rows)}）")
+    ok(all(r["name"] in pointmap.baseline_names() for r in sparse_rows),
+       "带出的点名逐字等于基线（否则端侧按名字查不到索引）")
 
     # ---------------- T7 拼装：多档按 idx 合并成 32 行站级视图 ----------------
     print("\n[T7] assemble：拼装站级视图，冲突/未接入如实标注")

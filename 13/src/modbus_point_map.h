@@ -399,6 +399,14 @@ constexpr std::size_t kMaxReadBlocks = 16;
 
 // 活动表 + 活动分块 + 来源信息。
 // 来源要留着：排障时"现在跑的到底是哪张表"永远是第一个要回答的问题。
+//
+// ★ v1.12 设备级点表：`count` 是**本表行数**，不再恒等于 EMS_EXT_BEGIN。
+//   一张表可以只覆盖部分站级槽位（PCS 19 行 / 光伏 1 行 / 电表 2 行），
+//   靠 items[i].index 映射到站级点位 —— 这一列就是"设备点 → 站级槽"的映射，
+//   不需要额外再存一张对照表。
+//   items 的容量仍是 EMS_EXT_BEGIN（任何单台设备的手册点数都不会超过一个站的
+//   点位总数），所以数组长度不变，只是 count 变成可变的。
+//   多台设备并存时各持一份 PointMap，用 ModbusDeviceIO::set_point_map() 绑定。
 struct PointMap {
     PointBinding items[EMS_EXT_BEGIN]{};
     std::size_t  count = EMS_EXT_BEGIN;   // 恒等于 EMS_EXT_BEGIN（加载时校验行数）
@@ -525,24 +533,40 @@ inline void reset_point_map() { active_map() = make_default_map(); }
 inline bool validate_map(const PointMap& m, std::string* why) {
     auto fail = [&](const std::string& s) { if (why) *why = s; return false; };
 
-    if (m.count != static_cast<std::size_t>(EMS_EXT_BEGIN)) {
-        return fail("点数不符：应为 " + std::to_string(EMS_EXT_BEGIN) + " 行");
+    // ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过设备侧点数。
+    //   v1.12 起"恰好 32 行"不再是契约 —— 一台 PCS 的手册只有 19 个点，
+    //   硬凑 32 行只能靠编造地址，那比"少行"危险得多。
+    if (m.count == 0) {
+        return fail("点表为空：至少要有 1 行（空表会让所有点恒为 0 地址）");
+    }
+    if (m.count > static_cast<std::size_t>(EMS_EXT_BEGIN)) {
+        return fail("点表 " + std::to_string(m.count) + " 行，超过设备侧点数上限 " +
+                    std::to_string(EMS_EXT_BEGIN) + " 行");
     }
 
+    // ① 逐行：索引落在设备侧区、点名是该索引的真相源名字、索引不重复。
+    //    ★ 不再要求"位置 == 索引"：设备表的行位置是它自己的排布，
+    //      索引是站级槽位，两者靠 b.index 关联 —— 这一列就是设备→站级的映射。
+    bool seen_index[EMS_EXT_BEGIN] = {};
     for (std::size_t i = 0; i < m.count; ++i) {
         const PointBinding& b = m.items[i];
-        const char* truth = EMS_POINT_NAMES[i];
 
-        // ① 位置 == 索引，点名逐字等于点表真相源。
-        //    这不是形式主义：点位靠索引寻址，插错一行后面会全体错位。
-        if (b.index != i) {
-            return fail("第 " + std::to_string(i + 1) + " 行的索引不对（应为 " +
-                        std::to_string(i) + "）");
+        if (b.index >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
+            return fail("第 " + std::to_string(i + 1) + " 行：索引 " +
+                        std::to_string(b.index) + " 落在 EXT 区，设备总线不承载 EXT 点");
         }
+        const char* truth = EMS_POINT_NAMES[b.index];
         if (truth == nullptr || b.name == nullptr || std::strcmp(b.name, truth) != 0) {
-            return fail("第 " + std::to_string(i + 1) + " 行的点名应为 " +
-                        (truth ? truth : "?") + "，实际是 " + (b.name ? b.name : "(空)"));
+            return fail("第 " + std::to_string(i + 1) + " 行：索引 " +
+                        std::to_string(b.index) + " 对应的点名应为 " +
+                        (truth ? truth : "?") + "，实际是 " + (b.name ? b.name : "(空)") +
+                        "（点名与索引必须同时对上真相源）");
         }
+        if (seen_index[b.index]) {
+            return fail("第 " + std::to_string(i + 1) + " 行：索引 " +
+                        std::to_string(b.index) + "（" + truth + "）重复出现");
+        }
+        seen_index[b.index] = true;
 
         // ② 编码与表类型必须匹配；缩放规则随编码而定
         if (b.encoding == Encoding::kBit) {
@@ -569,9 +593,10 @@ inline bool validate_map(const PointMap& m, std::string* why) {
             }
         }
 
-        // ③ 段的可写性由点表段决定（量测/配置/状态只读；指令可写）
-        const bool is_cmd = (i >= static_cast<std::size_t>(EMS_CMD_P_BAT) &&
-                             i <= static_cast<std::size_t>(EMS_CMD_P_LOWER));
+        // ③ 段的可写性由**站级槽位**决定（量测/配置/状态只读；指令可写）。
+        //    v1.12 起不能用行位置 i 判断：设备表里第 8 行可能是状态位，不是指令。
+        const bool is_cmd = (b.index >= static_cast<std::size_t>(EMS_CMD_P_BAT) &&
+                             b.index <= static_cast<std::size_t>(EMS_CMD_P_LOWER));
         if (is_cmd) {
             if (!b.writable) return fail(std::string("指令点 ") + b.name + " 必须可写");
             if (b.table != Table::kHoldingReg) {
@@ -582,14 +607,31 @@ inline bool validate_map(const PointMap& m, std::string* why) {
         }
     }
 
-    // ④ 指令三点必须同表且地址连续 —— 原子下发的前提（见上面的 static_assert）
-    const PointBinding& ca = m.items[EMS_CMD_P_BAT];
-    const PointBinding& cb = m.items[EMS_CMD_P_UPPER];
-    const PointBinding& cc = m.items[EMS_CMD_P_LOWER];
-    if (!(ca.table == cb.table && cb.table == cc.table && ca.table == Table::kHoldingReg &&
-          static_cast<std::uint16_t>(ca.address + 2) == cb.address &&
-          static_cast<std::uint16_t>(cb.address + 2) == cc.address)) {
-        return fail("指令点必须同表且地址连续（否则权限区间无法与指令原子下发）");
+    // ④ 指令三点：**要么全在，要么全不在**。只含一部分 = 原子性破了，必须拒。
+    //    PCS 表含全部三点；电表/光伏表一个都不含。按索引找，不能再用
+    //    `m.items[EMS_CMD_P_BAT]` —— 第 8 行不一定是 P_BAT。
+    const PointBinding* cmd[3] = { nullptr, nullptr, nullptr };
+    for (std::size_t i = 0; i < m.count; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            if (m.items[i].index ==
+                static_cast<std::size_t>(EMS_CMD_P_BAT) + static_cast<std::size_t>(k)) {
+                cmd[k] = &m.items[i];
+            }
+        }
+    }
+    if (cmd[0] != nullptr || cmd[1] != nullptr || cmd[2] != nullptr) {
+        if (cmd[0] == nullptr || cmd[1] == nullptr || cmd[2] == nullptr) {
+            return fail("指令点 CMD.P_BAT / CMD.P_UPPER / CMD.P_LOWER 必须三点齐全"
+                        "（只含一部分时，新功率与旧权限区间无法原子下发）");
+        }
+        const PointBinding& ca = *cmd[0];
+        const PointBinding& cb = *cmd[1];
+        const PointBinding& cc = *cmd[2];
+        if (!(ca.table == cb.table && cb.table == cc.table && ca.table == Table::kHoldingReg &&
+              static_cast<std::uint16_t>(ca.address + 2) == cb.address &&
+              static_cast<std::uint16_t>(cb.address + 2) == cc.address)) {
+            return fail("指令点必须同表且地址连续（否则权限区间无法与指令原子下发）");
+        }
     }
 
     // ⑤ 分块必须覆盖到每一个点。漏一个点 = 该点恒为默认值，
@@ -790,6 +832,18 @@ inline std::string export_point_map_csv(const PointMap& m) {
     return out;
 }
 
+// 点名 → 站级索引（不在真相源里返回 EMS_EXT_BEGIN = 越界哨兵）。
+// ★ 为什么要这一步：设备表按"该设备手册真有的点"排列，行号只在本表内有意义；
+//   落进站级槽位必须靠点名查。以前"行序即索引"把两件事混成一件，
+//   代价是任何一台设备都必须凑满 32 行。
+inline std::size_t index_of_name(const std::string& nm) {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_EXT_BEGIN); ++i) {
+        const char* t = EMS_POINT_NAMES[i];
+        if (t != nullptr && nm == t) return i;
+    }
+    return static_cast<std::size_t>(EMS_EXT_BEGIN);
+}
+
 // 从 CSV 加载点表。
 //
 // 失败时：活动表**一个字节都不改**（仍然跑默认表或上一次成功的表），
@@ -807,10 +861,10 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
     if (f == nullptr) return fail(std::string("打不开点表文件：") + path);
 
     PointMap m;
-    m.count = EMS_EXT_BEGIN;
-    // 先用默认表填底：CSV 没覆盖到的字段不会留下垃圾值。
-    // 注意这只是**局部变量**的初值，不是"部分生效"——全部校验通过后才替换活动表。
-    for (std::size_t i = 0; i < EMS_EXT_BEGIN; ++i) m.items[i] = kBindings[i];
+    // ★ v1.12：不再用默认表填底。CSV 是一张**设备表**，它只含该设备真有的点；
+    //   填底会把 32 行全填满，等于把"这台设备没有的点"伪造成默认地址。
+    //   仍然只是局部变量，全部校验通过后才替换活动表（失败不碰 active_map）。
+    m.count = 0;
 
     char        buf[1024];
     char        msg[512];
@@ -859,19 +913,21 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
             return fail(msg);
         }
 
-        PointBinding& b = m.items[row];
-        b.index = row;
-
+        // 点名 → 站级索引。**索引来自名字，不来自行号** —— 这是设备表能
+        // 只含部分点的前提（PCS 表 19 行，行号 0..18 和站级索引根本不是一回事）。
         const std::string nm = trim_copy(r.col[0]);
-        const char* truth = EMS_POINT_NAMES[row];
-        if (truth == nullptr || nm != truth) {
+        const std::size_t idx = index_of_name(nm);
+        if (idx >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
             std::snprintf(msg, sizeof(msg),
-                          "第 %d 行：点名应为 %s，实际是 %s（行序即索引，不能乱序）",
-                          lineNo, truth ? truth : "?", nm.c_str());
+                          "第 %d 行：点名 %s 不在点表真相源里（点名必须逐字相同）",
+                          lineNo, nm.c_str());
             std::fclose(f);
             return fail(msg);
         }
-        b.name = truth;   // 指回真相源的静态字符串，生命周期无需操心
+
+        PointBinding& b = m.items[row];
+        b.index = idx;
+        b.name  = EMS_POINT_NAMES[idx];   // 指回真相源的静态字符串，生命周期无需操心
 
         if (!parse_table(trim_copy(r.col[1]), &b.table)) {
             std::snprintf(msg, sizeof(msg), "第 %d 行：表类型应为 IR/HR/DI/CO，实际是 %s",
@@ -917,12 +973,13 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
     }
     std::fclose(f);
 
-    if (row != static_cast<std::size_t>(EMS_EXT_BEGIN)) {
-        std::snprintf(msg, sizeof(msg),
-                      "点表只有 %u 行，应为 %d 行（少一行 = 该点恒为默认值，静默）",
-                      static_cast<unsigned>(row), EMS_EXT_BEGIN);
+    if (row == 0) {
+        std::snprintf(msg, sizeof(msg), "点表没有任何数据行（只有注释或表头）");
         return fail(msg);
     }
+    // ★ v1.12：行数 = 实际读到的数据行数，不再要求凑满 EMS_EXT_BEGIN。
+    //   一张 PCS 表 19 行、电表表 2 行都是合法的设备表。
+    m.count = row;
 
     std::string err;
     if (!derive_read_blocks(m, &err)) return fail("分块推导失败：" + err);
@@ -1058,22 +1115,66 @@ inline bool load_point_map_default(std::string* report, MapSource* src,
 // kBindings 是安全的（默认装配下两者逐位相同），但**产品路径必须走这里**，
 // 否则加载了点表却不生效 —— 那正是本项目最忌讳的"看起来在工作"。
 // =====================================================================
+// ★ 语义（v1.12 设备级点表起）：**按站级索引查**，不是按行位置取。
+//   以前 items[i].index 恒等于 i，所以 `items[index]` 能用；现在一张表可能只
+//   覆盖部分点（PCS 表 19 行、电表表 2 行），第 0 行的 index 可能是 2 —— 
+//   再用 `items[index]` 就会取到别的点，而值看起来完全正常（最难查的一类错）。
+//   找不到时退回第 0 行：调用方只把它当"没有这个点"，
+//   真正判断"在不在表里"必须用 is_mapped()。
+//
+// 带 `const PointMap&` 的重载是给**多设备并存**用的：一个进程可以同时装
+// PCS / 光伏 / 电表 / 站级四份表，各台设备按自己的表寻址，互不干扰。
+// 不带 map 的版本走全局 active_map()（单表模式，与历史行为一致）。
+inline const PointBinding& binding_for_index(const PointMap& m, std::size_t index) {
+    for (std::size_t i = 0; i < m.count; ++i) {
+        if (m.items[i].index == index) return m.items[i];
+    }
+    return m.items[0];
+}
+
 inline const PointBinding& binding_for_index(std::size_t index) {
-    const PointMap& m = active_map();
-    return m.items[index < m.count ? index : 0];
+    return binding_for_index(active_map(), index);
+}
+
+// 按**行位置**取（遍历本表用：apply_block / 打印点表）。
+// 与 binding_for_index 分开是因为两者的入参域不同：这里是 0..count-1，
+// 那里是站级枚举 0..EMS_EXT_BEGIN-1。混用就是上面说的"取到别的点"。
+inline const PointBinding& binding_at(const PointMap& m, std::size_t pos) {
+    return m.items[pos < m.count ? pos : 0];
+}
+
+inline const PointBinding& binding_at(std::size_t pos) {
+    return binding_at(active_map(), pos);
+}
+
+// 该站级点是否被本表绑定（决定"没采到"与"这张表不管这个点"的区别）。
+// ★ 不能拿 `index < count` 判断：count 是**行数**，
+//   一张 19 行的 PCS 表绑定的是 index {2,3,4,5,8,9,10,32..37}，不是 0..18。
+inline bool is_mapped(const PointMap& m, std::size_t index) {
+    for (std::size_t i = 0; i < m.count; ++i) {
+        if (m.items[i].index == index) return true;
+    }
+    return false;
+}
+
+inline bool is_mapped(std::size_t index) {
+    return is_mapped(active_map(), index);
 }
 
 // 按点名查找；找不到返回 nullptr（**不要**退化成"返回默认点"——
 // 现场点名打错必须报出来，静默用默认点等于采了一个假值）
-inline const PointBinding* binding_for_name(const char* name) {
+inline const PointBinding* binding_for_name(const PointMap& m, const char* name) {
     if (name == nullptr) return nullptr;
-    const PointMap& m = active_map();
     for (std::size_t i = 0; i < m.count; ++i) {
         if (m.items[i].name != nullptr && std::strcmp(m.items[i].name, name) == 0) {
             return &m.items[i];
         }
     }
     return nullptr;
+}
+
+inline const PointBinding* binding_for_name(const char* name) {
+    return binding_for_name(active_map(), name);
 }
 
 // 某个分块在缓冲区里的偏移（0 = 不存在）
@@ -1115,27 +1216,35 @@ enum class DecodeError {
 // =====================================================================
 inline DecodeError decode_point(const PointBinding& b, const std::uint16_t* regs,
                                 std::size_t reg_count, const bool* bits,
-                                std::size_t bit_count, double* out) {
+                                std::size_t bit_count, double* out,
+                                std::uint32_t base = 0) {
     if (out == nullptr) return DecodeError::kWrongTable;
+
+    // ★ v1.12 的 base：缓冲区里存的是**本分块**的数据，下标 0 对应地址 base。
+    //   以前块总是从地址 0 起（整站表），所以 base 恒为 0、"绝对地址做下标"
+    //   这个前提一直成立；设备表用真实地址（IR 10 / 32080）后它立刻不成立 ——
+    //   数据在 buf[0..count-1]，却按 buf[address] 去取，读到的全是 0。
+    //   传 base 之后，内部一律用 off（相对偏移），对外语义不变（默认 base=0）。
+    if (static_cast<std::uint32_t>(b.address) < base) return DecodeError::kWrongTable;
+    const std::size_t off = static_cast<std::size_t>(b.address) - base;
 
     switch (b.encoding) {
     case Encoding::kBit: {
         if (b.table != Table::kDiscreteInput && b.table != Table::kCoil) {
             return DecodeError::kWrongTable;
         }
-        if (bits == nullptr || b.address >= bit_count) return DecodeError::kNotEnoughData;
-        *out = bits[b.address] ? 1.0 : 0.0;
+        if (bits == nullptr || off >= bit_count) return DecodeError::kNotEnoughData;
+        *out = bits[off] ? 1.0 : 0.0;
         return DecodeError::kNone;
     }
     case Encoding::kF32: {
         if (b.table != Table::kInputReg && b.table != Table::kHoldingReg) {
             return DecodeError::kWrongTable;
         }
-        if (regs == nullptr ||
-            static_cast<std::size_t>(b.address) + 2 > reg_count) {
+        if (regs == nullptr || off + 2 > reg_count) {
             return DecodeError::kNotEnoughData;
         }
-        const float v = get_f32(regs + b.address, b.word_order);
+        const float v = get_f32(regs + off, b.word_order);
         // ★ 这一行是现场第一大坑的守卫：字序写错时解出来的通常**不是**"差一点"
         //   的值，而是 NaN / Inf / 天文数字。放它进算法，05/ 的区间求交会得到
         //   全 NaN 的权限区间，而故障语义上"数据无效"与"数据是 NaN"完全是两回事。
@@ -1147,18 +1256,18 @@ inline DecodeError decode_point(const PointBinding& b, const std::uint16_t* regs
         if (b.table != Table::kInputReg && b.table != Table::kHoldingReg) {
             return DecodeError::kWrongTable;
         }
-        if (regs == nullptr || b.address >= reg_count) return DecodeError::kNotEnoughData;
-        *out = static_cast<double>(regs[b.address]) / b.scale;
+        if (regs == nullptr || off >= reg_count) return DecodeError::kNotEnoughData;
+        *out = static_cast<double>(regs[off]) / b.scale;
         return DecodeError::kNone;
     }
     case Encoding::kI16: {
         if (b.table != Table::kInputReg && b.table != Table::kHoldingReg) {
             return DecodeError::kWrongTable;
         }
-        if (regs == nullptr || b.address >= reg_count) return DecodeError::kNotEnoughData;
+        if (regs == nullptr || off >= reg_count) return DecodeError::kNotEnoughData;
         // 有符号：位模式按 int16_t 重解释（**不是** (int)reg - 32768 那种手写偏移，
         // 那种写法在 reg 恰好是 32768 时会错）
-        const std::int16_t raw = static_cast<std::int16_t>(regs[b.address]);
+        const std::int16_t raw = static_cast<std::int16_t>(regs[off]);
         *out = static_cast<double>(raw) / b.scale;
         return DecodeError::kNone;
     }
@@ -1169,37 +1278,42 @@ inline DecodeError decode_point(const PointBinding& b, const std::uint16_t* regs
 // 编码：物理值 → 原始寄存器（写指令用）
 inline DecodeError encode_point(const PointBinding& b, double value,
                                 std::uint16_t* regs, std::size_t reg_count,
-                                bool* bits, std::size_t bit_count) {
+                                bool* bits, std::size_t bit_count,
+                                std::uint32_t base = 0) {
+    // base 与 decode_point 同义：缓冲区下标 0 对应地址 base。
+    if (static_cast<std::uint32_t>(b.address) < base) return DecodeError::kWrongTable;
+    const std::size_t off = static_cast<std::size_t>(b.address) - base;
+
     switch (b.encoding) {
     case Encoding::kBit: {
-        if (bits == nullptr || b.address >= bit_count) return DecodeError::kNotEnoughData;
-        bits[b.address] = (value > 0.5);
+        if (bits == nullptr || off >= bit_count) return DecodeError::kNotEnoughData;
+        bits[off] = (value > 0.5);
         return DecodeError::kNone;
     }
     case Encoding::kF32: {
-        if (regs == nullptr || static_cast<std::size_t>(b.address) + 2 > reg_count) {
+        if (regs == nullptr || off + 2 > reg_count) {
             return DecodeError::kNotEnoughData;
         }
         if (!std::isfinite(value)) return DecodeError::kNonFinite;
-        put_f32(regs + b.address, static_cast<float>(value), b.word_order);
+        put_f32(regs + off, static_cast<float>(value), b.word_order);
         return DecodeError::kNone;
     }
     case Encoding::kU16: {
-        if (regs == nullptr || b.address >= reg_count) return DecodeError::kNotEnoughData;
+        if (regs == nullptr || off >= reg_count) return DecodeError::kNotEnoughData;
         if (!std::isfinite(value)) return DecodeError::kNonFinite;
         const double raw = value * b.scale;
         // 溢出**不静默饱和**：饱和会让"指令 5000 kW"变成"指令 65535"，
         // 设备照做就出事。宁可报错让上层知道这条线走不通。
         if (raw < 0.0 || raw > 65535.0) return DecodeError::kOutOfRange;
-        regs[b.address] = static_cast<std::uint16_t>(raw + 0.5);
+        regs[off] = static_cast<std::uint16_t>(raw + 0.5);
         return DecodeError::kNone;
     }
     case Encoding::kI16: {
-        if (regs == nullptr || b.address >= reg_count) return DecodeError::kNotEnoughData;
+        if (regs == nullptr || off >= reg_count) return DecodeError::kNotEnoughData;
         if (!std::isfinite(value)) return DecodeError::kNonFinite;
         const double raw = value * b.scale;
         if (raw < -32768.0 || raw > 32767.0) return DecodeError::kOutOfRange;
-        regs[b.address] = static_cast<std::uint16_t>(static_cast<std::int16_t>(raw < 0 ? raw - 0.5 : raw + 0.5));
+        regs[off] = static_cast<std::uint16_t>(static_cast<std::int16_t>(raw < 0 ? raw - 0.5 : raw + 0.5));
         return DecodeError::kNone;
     }
     }
@@ -1228,21 +1342,24 @@ inline const char* decode_error_name(DecodeError e) {
 // 检查的是**活动表**而不是 kBindings：CSV 加载过之后两者不同，
 // 而"现在跑的表对不对"才是运维要问的问题。
 // =====================================================================
-inline int self_check() {
-    const PointMap& m = active_map();
+inline int self_check(const PointMap& m) {
     int bad = 0;
     for (std::size_t i = 0; i < m.count; ++i) {
         const PointBinding& b = m.items[i];
-        const char* truth = EMS_POINT_NAMES[i];
-        if (b.name == nullptr || truth == nullptr) { ++bad; continue; }
-        if (std::strcmp(b.name, truth) != 0) { ++bad; continue; }
-        if (b.index != i) { ++bad; continue; }        // 位置必须等于索引
+        if (b.name == nullptr ||
+            b.index >= static_cast<std::size_t>(EMS_EXT_BEGIN)) { ++bad; continue; }
+        // ★ v1.12：按 **b.index** 对真相源，不再要求"位置 == 索引"。
+        //   设备表的第 0 行可能是 P_BAT（index 2），位置和索引本来就不该相等。
+        const char* truth = EMS_POINT_NAMES[b.index];
+        if (truth == nullptr || std::strcmp(b.name, truth) != 0) { ++bad; continue; }
         // 反查必须回到同一个索引（有重复点名时这条会红）
-        const PointBinding* back = binding_for_name(truth);
-        if (back == nullptr || back->index != i) { ++bad; }
+        const PointBinding* back = binding_for_name(m, truth);
+        if (back == nullptr || back->index != b.index) { ++bad; }
     }
     return bad;
 }
+
+inline int self_check() { return self_check(active_map()); }
 
 // 覆盖的点数（应当等于 EMS_EXT_BEGIN —— EXT 区不经设备总线，故不绑定）
 inline std::size_t mapped_point_count() {

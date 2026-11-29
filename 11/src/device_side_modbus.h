@@ -124,8 +124,8 @@ public:
             if (i >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
                 continue;   // 设备侧不写 EXT 区（A3.2 起：EXT 归网关 RtDbExtWriter）
             }
-            if (i >= modbus::active_binding_count()) {
-                continue;   // 非设备总线点（安全边界：不在映射表里的点绝不瞎写）
+            if (!modbus::is_mapped(i)) {
+                continue;   // 本表不承载这个点（安全边界：不在映射表里的点绝不瞎写）
             }
             const long quality = modbus_.point_valid(i) ? rtdb_quality::kGood
                                                         : rtdb_quality::kBad;

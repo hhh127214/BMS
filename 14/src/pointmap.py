@@ -357,24 +357,35 @@ def validate(rows: list[dict]) -> list[dict]:
     """
     baseline = read_baseline()
     want = len(baseline)
+    idx_of = {r["name"]: i for i, r in enumerate(baseline)}
 
-    if len(rows) != want:
+    # ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过设备侧点数。
+    #   v1.12 起"恰好 32 行"不是契约 —— 一台 PCS 的手册只有 19 个点、
+    #   电表 2 个点，硬凑 32 行只能靠编造地址，那比"少行"危险得多。
+    if not rows:
+        raise PointMapError("点表为空：至少要有 1 行", 400)
+    if len(rows) > want:
         raise PointMapError(
-            f"点表应为 {want} 行，实际 {len(rows)} 行"
-            f"（少一行 = 该点恒为默认值，静默；多出来的行会被丢弃，所以一并拒绝）", 400)
+            f"点表 {len(rows)} 行，超过设备侧点数上限 {want} 行", 400)
 
     cmd_a, cmd_b = command_span()
     if cmd_a < 0:
         raise PointMapError(
             "点表基线里找不到指令点 CMD.P_BAT / CMD.P_LOWER，无法校验", 500)
 
+    seen: set[int] = set()
     for i, r in enumerate(rows):
-        truth = baseline[i]["name"]
-        # ① 位置 == 索引，点名逐字相等。点位靠索引寻址，插错一行后面全体错位。
-        if r["name"] != truth:
+        # ① 点名必须在基线里、索引不重复；**不再要求位置 == 索引**。
+        #   行位置是这张设备表自己的排布，索引是站级槽位，两者靠点名关联。
+        nm = r["name"]
+        if nm not in idx_of:
             raise PointMapError(
-                f"第 {i + 1} 行的点名应为 {truth}，实际是「{r['name']}」"
-                f"（行序即索引，不能乱序、不能删行）", 400)
+                f"第 {i + 1} 行：点名「{nm}」不在点表基线里"
+                f"（点名必须逐字相同，索引由点名决定）", 400)
+        idx = idx_of[nm]
+        if idx in seen:
+            raise PointMapError(f"第 {i + 1} 行：点名「{nm}」重复出现", 400)
+        seen.add(idx)
 
         enc, tab = r["encoding"], r["table"]
 
@@ -402,8 +413,8 @@ def validate(rows: list[dict]) -> list[dict]:
                     f"第 {i + 1} 行 {r['name']}：整数编码只能落在输入寄存器(IR)或保持寄存器(HR)表，"
                     f"实际是 {tab}", 400)
 
-        # ③ 段的可写性
-        if cmd_a <= i <= cmd_b:
+        # ③ 段的可写性（按**站级索引**判断，不是行位置）
+        if cmd_a <= idx <= cmd_b:
             if not r["writable"]:
                 raise PointMapError(
                     f"第 {i + 1} 行 {r['name']}：指令点必须可写(rw)", 400)
@@ -414,15 +425,24 @@ def validate(rows: list[dict]) -> list[dict]:
             raise PointMapError(
                 f"第 {i + 1} 行 {r['name']}：属于只读段，不能标为可写(rw)", 400)
 
-    # ④ 指令三点必须同表且地址连续
-    ca, cb, cc = rows[cmd_a], rows[cmd_a + 1], rows[cmd_a + 2]
-    if not (ca["table"] == cb["table"] == cc["table"] == "HR" and
-            ca["address"] + 2 == cb["address"] and
-            cb["address"] + 2 == cc["address"]):
-        raise PointMapError(
-            f"指令点 {ca['name']}/{cb['name']}/{cc['name']} 必须同表且地址连续"
-            f"（否则权限区间无法与指令原子下发，会出现「新功率 + 旧权限区间」的中间态）。"
-            f"实际地址：{ca['address']} / {cb['address']} / {cc['address']}", 400)
+    # ④ 指令三点：要么全在，要么全不在（按**点名**找，不再按位置）。
+    #   只含一部分 = 原子性破了：新功率与旧权限区间无法在同一事务里下发。
+    cmd_names = [baseline[cmd_a + k]["name"] for k in range(3)]
+    present = [r for r in rows if r["name"] in cmd_names]
+    if present:
+        if len(present) != 3:
+            raise PointMapError(
+                f"指令点 {'/'.join(cmd_names)} 必须三点齐全"
+                f"（只含一部分时，新功率与旧权限区间无法原子下发）", 400)
+        by_name = {r["name"]: r for r in present}
+        ca, cb, cc = (by_name[n] for n in cmd_names)
+        if not (ca["table"] == cb["table"] == cc["table"] == "HR" and
+                ca["address"] + 2 == cb["address"] and
+                cb["address"] + 2 == cc["address"]):
+            raise PointMapError(
+                f"指令点 {ca['name']}/{cb['name']}/{cc['name']} 必须同表且地址连续"
+                f"（否则权限区间无法与指令原子下发，会出现「新功率 + 旧权限区间」的中间态）。"
+                f"实际地址：{ca['address']} / {cb['address']} / {cc['address']}", 400)
 
     # ⑤ 分块推导（内含地址重叠检查），并验证覆盖
     blocks = derive_blocks(rows)

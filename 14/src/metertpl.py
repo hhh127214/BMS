@@ -26,17 +26,23 @@
 
 ★ v1.11 设备角色分档（用户 2026-11-22 拍板「路线1：分档只做在模板库」）：
   真件实测 32 行是**站级口径**——华为 PCS 手册只有 2 个点、阳光 3 个、
-  安科瑞电表 ~10 个，没有任何单一厂家的手册能填满 32 行。但采集侧
-  C++ validate_map() 硬锁 32 行且点名逐字、行序即索引，不能动（动了就是
-  方案 A 的 874 条断言）。所以分档落在模板库：
-    · role=station —— 完整 32 行站级主控表（存量模板默认这个），可直接建台；
+  安科瑞电表 ~10 个，没有任何单一厂家的手册能填满 32 行。所以分档落在模板库：
+    · role=station —— 完整 32 行站级主控表（存量模板默认这个）；
     · role=meter/pcs/bms/inverter —— **稀疏档模板**，只含该角色手册真有的点，
-      每行带 idx（0..31 的基线索引，跳着存、**绝不重排**）；
-      档模板**不能直接建台**（C++ 要 32 行），只能参与 assemble() 拼装。
+      每行带 idx（0..31 的基线索引，跳着存、**绝不重排**）。
   assemble() 把多份档模板按 idx 合并成一张 32 行站级视图：同一 idx 被两份
   模板占据 = 冲突报错（不静默覆盖）；没有任何模板覆盖的 idx = provided=0
   「未接入」，不补 0 地址——0 在 Modbus 上合法，读到的是别的设备第一个寄存器。
-  拼装产物只用于**选点对账和覆盖率**，不落设备点表、不改采集侧任何一行。
+
+★ v1.12 改口（2026-11-30）：**采集侧不再是 32 行契约了**，所以"稀疏档不能建台"
+  这条限制取消了。13/ 的 validate_map() 改成按**点名**寻址、允许表只覆盖部分点
+  （见 modbus_point_map.h 的 binding_for_index / index_of_name），
+  于是 PCS 的 19 行表、电表的 2 行表可以直接落到设备上，端侧加载得动。
+    · points_for_device() 现在走 pointmap.validate()（不是只 normalize）——
+      设备表同样要过点名/索引/编码/指令三点齐全/分块覆盖这几关；
+    · assemble() 保留：它是**对账工具**（看一个站的 32 个槽位谁提供了、
+      谁空着、哪两家撞了），不再是建台的前置步骤。
+  一句话：分档从"绕过校验的办法"变成"真实设备表本身"。
 """
 
 from __future__ import annotations
@@ -377,11 +383,11 @@ def points_for_device(conn, template_id: str) -> list[dict]:
     #   EMS_EXT_BEGIN、点名逐字、行序即索引）。把 6 行的电表档直接落到设备，
     #   端侧一加载就拒；就算放开校验，缺的 26 行也会让读块覆盖不全。
     #   正路是 assemble() 拼成站级视图后，另行生成完整表。
-    if t.get("role", ROLE_STATION) != ROLE_STATION:
-        raise MeterTplError(
-            f"模板 {template_id} 是 {ROLE_LABELS.get(t['role'], t['role'])}，"
-            f"只有 {len(t['points'])} 行，不能直接建台。必须先按角色拼装成完整 "
-            "32 行站级点表（assemble），再落到主控设备。")
+    # ★ v1.12：稀疏档**可以**直接建台了。
+    #   以前卡在这里是因为 13/ 的 validate_map() 硬锁 32 行（行序即索引），
+    #   6 行的电表档落到设备上，端侧一加载就拒。v1.12 改成按**点名**寻址、
+    #   允许表只覆盖部分点，这个限制的根因消失了。
+    #   仍然拒绝的只有"空模板"（上面那条）—— 空表会拿到 0 地址。
     rows = []
     for p in t["points"]:
         rows.append({
@@ -391,8 +397,10 @@ def points_for_device(conn, template_id: str) -> list[dict]:
             "writable": bool(p["writable"]), "unit": p["unit"],
             "note": p["note"],
         })
-    # 再走一遍设备侧校验：模板存进来之后被手工改过库也拦得住
-    return pointmap.normalize(rows)
+    # 再走一遍设备侧校验：模板存进来之后被手工改过库也拦得住。
+    # ★ v1.12 起用 validate（不是只 normalize）：设备表同样要过
+    #   点名/索引/编码/指令三点齐全/分块覆盖这几关，否则"能存进去但端侧加载不了"。
+    return pointmap.validate(pointmap.normalize(rows))
 
 
 # =====================================================================

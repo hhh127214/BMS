@@ -85,6 +85,21 @@ public:
     explicit ModbusDeviceIO(Config cfg) : cfg_(std::move(cfg)) {}
 
     // =================================================================
+    // 本设备自己的点表（v1.12 设备级点表）
+    //
+    // 不设置 = 用全局活动表（单表模式，与历史行为完全一致）。
+    // 设置之后，本实例的读分块、寻址、可信性判断全走这张表 ——
+    // 一个进程里因此可以同时装 PCS / 光伏 / 电表 / 站级四份不同的表。
+    //
+    // ★ 为什么是裸指针而不是值：同一型号的两台设备可以共享同一张表，
+    //   而表的生命周期由装配层持有（通常 static）。本类不负责释放。
+    // =================================================================
+    void set_point_map(const modbus::PointMap* m) { map_ = m; }
+    const modbus::PointMap& point_map() const {
+        return map_ != nullptr ? *map_ : modbus::active_point_map();
+    }
+
+    // =================================================================
     // 连接管理
     // =================================================================
     bool connect() {
@@ -214,16 +229,16 @@ public:
         // ★ 走 binding_for_index 而不是直接索引 kBindings：现场点表可由 CSV
         //   覆盖，直接索引编译期常量会在加载之后仍然写**旧地址** ——
         //   那是最难查的一类故障（指令确实发出去了、设备没收到、日志全绿）。
-        const std::uint16_t base = modbus::binding_for_index(EMS_CMD_P_BAT).address;
+        const std::uint16_t base = modbus::binding_for_index(point_map(), EMS_CMD_P_BAT).address;
         const std::uint16_t span = 6;   // 3 个 f32
 
         std::uint16_t regs[6] = {0};
         const modbus::DecodeError e1 = modbus::encode_point(
-            modbus::binding_for_index(EMS_CMD_P_BAT),   cmd.p_bat_cmd_kw, regs, 6, nullptr, 0);
+            modbus::binding_for_index(point_map(), EMS_CMD_P_BAT),   cmd.p_bat_cmd_kw, regs, 6, nullptr, 0, base);
         const modbus::DecodeError e2 = modbus::encode_point(
-            modbus::binding_for_index(EMS_CMD_P_UPPER), cmd.p_upper,     regs, 6, nullptr, 0);
+            modbus::binding_for_index(point_map(), EMS_CMD_P_UPPER), cmd.p_upper,     regs, 6, nullptr, 0, base);
         const modbus::DecodeError e3 = modbus::encode_point(
-            modbus::binding_for_index(EMS_CMD_P_LOWER), cmd.p_lower,     regs, 6, nullptr, 0);
+            modbus::binding_for_index(point_map(), EMS_CMD_P_LOWER), cmd.p_lower,     regs, 6, nullptr, 0, base);
         if (e1 != modbus::DecodeError::kNone ||
             e2 != modbus::DecodeError::kNone ||
             e3 != modbus::DecodeError::kNone) {
@@ -257,11 +272,13 @@ public:
         // 而后者在设备侧看起来完全合法。
         if (has_last_cmd_) {
             std::uint16_t regs[6] = {0};
-            if (modbus::encode_point(modbus::binding_for_index(EMS_CMD_P_BAT), p_cmd_kw, regs, 6,
-                                     nullptr, 0) == modbus::DecodeError::kNone &&
+            if (modbus::encode_point(modbus::binding_for_index(point_map(), EMS_CMD_P_BAT), p_cmd_kw, regs, 6,
+                                     nullptr, 0,
+                                     modbus::binding_for_index(point_map(), EMS_CMD_P_BAT).address) ==
+                    modbus::DecodeError::kNone &&
                 ensure_connected() &&
                 client_.write_multiple_regs(
-                    modbus::binding_for_index(EMS_CMD_P_BAT).address, regs, 2).ok()) {
+                    modbus::binding_for_index(point_map(), EMS_CMD_P_BAT).address, regs, 2).ok()) {
                 ++writes_;
             } else {
                 ++write_failures_;
@@ -314,41 +331,48 @@ public:
     //   EXT 外部设定根本不从这条路过（它们由网关的 RtDbExtWriter 写 RT_DB）。
     int stale_points() const {
         int n = 0;
-        for (std::size_t i = 0; i < modbus::active_binding_count(); ++i) {
-            if (!point_valid(i)) ++n;
+        // ★ v1.12：数"本表绑定的点里有几个不可信"，不是"0..count-1"。
+        //   设备表的站级索引是散的（19 行可能是 2,3,4,5,8,...），拿行号当索引会漏数。
+        for (std::size_t i = 0; i < point_map().count; ++i) {
+            if (!point_valid(modbus::binding_at(point_map(), i).index)) ++n;
         }
         return n;
     }
 
     double cached(std::size_t index) const {
-        return (index < modbus::active_binding_count()) ? cache_[index] : 0.0;
+        // 上界用设备侧点数（= cache_ 的长度），不是 binding_count（行数）。
+        return (index < static_cast<std::size_t>(EMS_EXT_BEGIN)) ? cache_[index] : 0.0;
     }
 
     // ★ 本点的值当前是否可信 = **所在分块本拍成功** 且 **该点解码成功**。
     //   两个条件缺一不可：块成功但解码失败（字序错）时必须报 false，
     //   否则一个 NaN 或天文数字会被当作"采到了"。
     bool point_valid(std::size_t index) const {
-        if (index >= modbus::active_binding_count()) return false;
+        // 不在本表里 = 这条路根本不提供这个点（不等于"采到了 0"）。
+        if (!modbus::is_mapped(point_map(), index)) return false;
         const int b = block_of(index);
         if (b < 0 || !block_ok_[b]) return false;
         return point_ok_[index];
     }
 
     // 自检：映射表 ↔ 点表是否逐字一致（现场配置错误在这里报出来）
-    int self_check() const { return modbus::self_check(); }
-    // 读全 32 点需要几次请求（= 分块数，应为 3）
-    std::size_t full_scan_request_count() const { return modbus::full_scan_request_count(); }
+    int self_check() const { return modbus::self_check(point_map()); }
+    // 读全**本表**的点需要几次请求（= 本表分块数）
+    // ★ 必须用 point_map()：多设备并存时各表块数不同，
+    //   全局 active_map() 报的是另一台设备的数字。
+    std::size_t full_scan_request_count() const { return point_map().block_count; }
 
 private:
     using clock = std::chrono::steady_clock;
 
     // 点 → 所属分块下标（-1 = 没有被任何分块覆盖；static_assert 已排除）
-    static int block_of(std::size_t index) {
-        const modbus::PointBinding& b = modbus::binding_for_index(index);
+    // ★ v1.12 去掉 static：它要读**本实例**绑定的表（多设备并存时各表不同）。
+    int block_of(std::size_t index) const {
+        const modbus::PointBinding& b = modbus::binding_for_index(point_map(), index);
         const std::uint16_t width =
             (b.encoding == modbus::Encoding::kBit) ? 1 : b.reg_count();
-        const modbus::ReadBlock* blocks = modbus::active_blocks();
-        const std::size_t nBlocks = modbus::active_block_count();
+        const modbus::ReadBlock* blocks = point_map().blocks;
+        const std::size_t nBlocks = point_map().block_count;
         for (std::size_t k = 0; k < nBlocks; ++k) {
             if (blocks[k].table != b.table) continue;
             if (b.address >= blocks[k].start &&
@@ -376,15 +400,15 @@ private:
         if (!client_.is_connected() && !try_reconnect()) {
             // 完全没连上：一个块都没机会试。**不**逐个点去标 stale ——
             // 那会制造 32 条噪声记录，掩盖"其实只是没连上"这一个事实。
-            for (std::size_t k = 0; k < modbus::active_block_count(); ++k) block_ok_[k] = false;
+            for (std::size_t k = 0; k < point_map().block_count; ++k) block_ok_[k] = false;
             ++unconnected_scans_;
             ++scans_;
             return;
         }
 
         int failed = 0;
-        const modbus::ReadBlock* blocks  = modbus::active_blocks();
-        const std::size_t        nBlocks = modbus::active_block_count();
+        const modbus::ReadBlock* blocks  = point_map().blocks;
+        const std::size_t        nBlocks = point_map().block_count;
         for (std::size_t k = 0; k < nBlocks; ++k) {
             const modbus::ReadBlock& blk = blocks[k];
             if (!with_holding && blk.table == modbus::Table::kHoldingReg) continue;
@@ -433,10 +457,11 @@ private:
     void apply_block(std::size_t block_index, bool ok) {
         if (!ok) return;   // block_ok_ 已在 scan() 里置好，点值原地保留
 
-        const modbus::ReadBlock& blk = modbus::active_blocks()[block_index];
-        const std::size_t nPoints = modbus::active_binding_count();
+        const modbus::ReadBlock& blk = point_map().blocks[block_index];
+        const std::size_t nPoints = point_map().count;
         for (std::size_t i = 0; i < nPoints; ++i) {
-            const modbus::PointBinding& b = modbus::binding_for_index(i);
+            // ★ v1.12：i 是**本表行位置**，b.index 是**站级槽位**，两者不再相等。
+            const modbus::PointBinding& b = modbus::binding_at(point_map(), i);
             if (b.table != blk.table) continue;
             const std::uint16_t width =
                 (b.encoding == modbus::Encoding::kBit) ? 1 : b.reg_count();
@@ -447,20 +472,26 @@ private:
             }
 
             double v = 0.0;
+            // ★ 传 blk.start 作为 base：读回的缓冲区下标 0 对应块起始地址。
+            //   不传的话，块从 IR 10 / 32080 起时解码会去 buf[10] / buf[32080]
+            //   取值 —— 前者读到 0，后者直接越界（越界读不崩，但值是垃圾）。
             const modbus::DecodeError e = modbus::decode_point(
                 b, regs_of(blk.table), reg_count_of(blk.table),
-                bits_of(blk.table), bit_count_of(blk.table), &v);
+                bits_of(blk.table), bit_count_of(blk.table), &v, blk.start);
             if (e != modbus::DecodeError::kNone) {
                 // ★ 解码失败**不覆盖缓存**：保留上一次有效值。
                 //   字序配错的现场表现就是这里持续报 kNonFinite，
                 //   而值还停在上一拍 —— "设备没坏，是表配错了"。
-                point_ok_[i]       = false;
+                point_ok_[b.index] = false;
                 last_decode_error_ = e;
                 ++decode_fails_;
                 continue;
             }
-            cache_[i]    = v;
-            point_ok_[i] = true;
+            // ★ v1.12：缓存按**站级索引**落，不是按行位置。
+            //   设备表只有 19 行时第 0 行的站级索引可能是 2；写 cache_[0]
+            //   会让 value(EMS_P_LOAD) 读到 P_BAT 的值 —— 数值看着完全正常。
+            cache_[b.index]    = v;
+            point_ok_[b.index] = true;
         }
     }
 
@@ -505,8 +536,11 @@ private:
     // 不代表"你要的三块我都答上了"；反过来三块都答上了但设备说 valid=0
     // （它自己正在重启）也不能用。两者都满足才敢把量测交给安全层。
     bool data_valid() const {
-        if (value(EMS_STA_VALID) <= 0.5) return false;
-        for (std::size_t k = 0; k < modbus::active_block_count(); ++k) {
+        // ★ v1.12：只在**本表真的绑定了** STA.DATA_VALID 时才用它。
+        //   设备表（PCS/电表）通常不带这一位；若拿"没采到"当"数据无效"，
+        //   这类表会永远判不可用，而现场表现只是"这台设备一直没数据"。
+        if (modbus::is_mapped(point_map(), EMS_STA_VALID) && value(EMS_STA_VALID) <= 0.5) return false;
+        for (std::size_t k = 0; k < point_map().block_count; ++k) {
             if (!block_ok_[k]) return false;
         }
         return true;
@@ -514,9 +548,15 @@ private:
 
     Config cfg_{};
 
+    // 本设备自己的点表（v1.12）。nullptr = 用全局活动表（单表模式）。
+    // 由装配层通过 set_point_map() 注入，生命周期由装配层持有。
+    const modbus::PointMap* map_ = nullptr;
+
     // 值缓存：初值 = 0。未采集前不瞎猜（点表默认值在设备侧，
     // 主站没读到时"没有值"比"凭空给一个默认值"更诚实）。
-    // 点数恒为 EMS_EXT_BEGIN（加载时校验行数，少一行直接拒），故这里用常量即可。
+    // ★ 长度是**设备侧点数上限**（EMS_EXT_BEGIN），下标是**站级槽位**。
+    //   v1.12 起本表可以只覆盖其中一部分（PCS 表 19 点），但缓存仍按满 32 格开：
+    //   下标必须始终是站级槽位，否则 value(EMS_P_LOAD) 会读到别的点。
     double cache_[modbus::kBindingCount]    = {0.0};
     bool   point_ok_[modbus::kBindingCount] = {false};
     // ★ 分块数必须按**上限**开：现场点表推导出的块可以比默认的 3 块多，

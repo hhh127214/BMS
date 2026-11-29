@@ -528,6 +528,108 @@ static void test_30_bms_forbid() {
 }
 
 // =====================================================================
+// T31 多设备并存（v1.12 设备级点表）
+//
+// 验的事只有一件：**两个实例各带自己的表，寻址与可信性互不干扰**。
+//
+// 为什么这条必须单独存在：以前 active_map() 是全局单例，一个进程只能跑
+// 一张 32 行整站表 —— 想接 PCS + 电表两台设备，只能把两家地址挤进一张表，
+// 然后由一台从站假装是两台。这条测试把"两实例两表"钉住，那个退路就不需要了。
+// =====================================================================
+namespace {
+
+PointMap make_map_of(std::initializer_list<PointBinding> rows) {
+    PointMap m;
+    m.count = 0;
+    for (const PointBinding& r : rows) m.items[m.count++] = r;
+    std::string why;
+    derive_read_blocks(m, &why);
+    return m;
+}
+
+PointBinding pb(std::size_t idx, Table t, std::uint16_t addr, Encoding e,
+                double scale, bool rw) {
+    PointBinding b;
+    b.index      = idx;
+    b.name       = EMS_POINT_NAMES[idx];
+    b.table      = t;
+    b.address    = addr;
+    b.encoding   = e;
+    b.word_order = WordOrder::kHighWordFirst;
+    b.scale      = scale;
+    b.writable   = rw;
+    return b;
+}
+
+}  // namespace
+
+static void test_31_multi_device_independent_maps() {
+    std::printf("T31 多设备并存：两实例各带自己的表，互不干扰\n");
+
+    // PCS 表：7 行（电池功率 / SOC / 三条指令 / 两个状态位）。
+    // 地址用 0 起的小地址 —— fake 从站只有 64 个寄存器，够用且能验寻址。
+    PointMap mapPcs = make_map_of({
+        pb(EMS_P_BAT,       Table::kInputReg,      0, Encoding::kF32, 0.0,    false),
+        pb(EMS_SOC,         Table::kInputReg,      2, Encoding::kU16, 10000.0, false),
+        pb(EMS_CMD_P_BAT,   Table::kHoldingReg,    0, Encoding::kF32, 0.0,    true),
+        pb(EMS_CMD_P_UPPER, Table::kHoldingReg,    2, Encoding::kF32, 0.0,    true),
+        pb(EMS_CMD_P_LOWER, Table::kHoldingReg,    4, Encoding::kF32, 0.0,    true),
+        pb(EMS_STA_BMS,     Table::kDiscreteInput, 0, Encoding::kBit, 0.0,    false),
+        pb(EMS_STA_PCS,     Table::kDiscreteInput, 1, Encoding::kBit, 0.0,    false),
+    });
+
+    // 电表表：2 行。**和 PCS 表没有任何一个共同的点** —— 这才是真实现场。
+    PointMap mapMeter = make_map_of({
+        pb(EMS_P_GRID,        Table::kInputReg,      10, Encoding::kF32, 0.0, false),
+        pb(EMS_STA_METER,     Table::kDiscreteInput,  2, Encoding::kBit, 0.0, false),
+    });
+
+    EXPECT_EQ(mapPcs.count,   static_cast<std::size_t>(7));
+    EXPECT_EQ(mapMeter.count, static_cast<std::size_t>(2));
+    // 两张表各自推导分块：PCS = IR + HR + DI 共 3 块，电表 = IR + DI 共 2 块。
+    EXPECT_EQ(mapPcs.block_count,   static_cast<std::size_t>(3));
+    EXPECT_EQ(mapMeter.block_count, static_cast<std::size_t>(2));
+    // 表内自检各自通过（点名与索引对上真相源）
+    EXPECT_EQ(self_check(mapPcs),   0);
+    EXPECT_EQ(self_check(mapMeter), 0);
+
+    DeviceFixture fa, fb;
+    EXPECT(fa.up());
+    EXPECT(fb.up());
+    fa.io->set_point_map(&mapPcs);
+    fb.io->set_point_map(&mapMeter);
+
+    // 从站给值：电池 -50 kW、SOC 55%、关口 232 kW（各写自己的地址）
+    fa.slave.set_ir_f32(0, -50.0f, WordOrder::kHighWordFirst);
+    fa.slave.set_ir(2, 5500);
+    fb.slave.set_ir_f32(10, 232.0f, WordOrder::kHighWordFirst);
+
+    RealtimeSnapshot sp{};
+    EXPECT(fa.io->read_snapshot(100.0, sp));
+    EXPECT_NEAR(sp.p_bat_actual_kw, -50.0, 1e-3);
+    EXPECT_NEAR(sp.soc, 0.55, 1e-6);
+
+    RealtimeSnapshot sm{};
+    EXPECT(fb.io->read_snapshot(100.0, sm));
+    EXPECT_NEAR(sm.p_grid_kw, 232.0, 1e-3);
+
+    // ★ 关键：交叉点的值必须是 0，而不是"另一台设备的值"。
+    //   表 A 不管关口，表 B 不管电池 —— 拿到 0 是"未接入"，不是"读到了 0"。
+    EXPECT_NEAR(sp.p_grid_kw,      0.0, 1e-9);
+    EXPECT_NEAR(sm.p_bat_actual_kw, 0.0, 1e-9);
+
+    // 表绑定关系（is_mapped 的语义就是"这张表管不管这个点"）
+    EXPECT(is_mapped(mapPcs, EMS_P_BAT));
+    EXPECT(!is_mapped(mapPcs, EMS_P_GRID));
+    EXPECT(is_mapped(mapMeter, EMS_P_GRID));
+    EXPECT(!is_mapped(mapMeter, EMS_P_BAT));
+
+    // request 次数各算各的：PCS 3 次、电表 2 次（不是"整站 3 次"）
+    EXPECT_EQ(fa.io->full_scan_request_count(), static_cast<std::size_t>(3));
+    EXPECT_EQ(fb.io->full_scan_request_count(), static_cast<std::size_t>(2));
+}
+
+// =====================================================================
 int main() {
     // ★ stdout 必须**无缓冲** —— 同 test_modbus_tcp.cpp：输出被重定向到文件时
     //   stdio 默认全缓冲，整份输出要等进程退出的那一次 flush；没 flush 就整份
@@ -546,6 +648,7 @@ int main() {
     test_28_self_check();
     test_29_execute_no_integration();
     test_30_bms_forbid();
+    test_31_multi_device_independent_maps();
 
     std::printf("\n");
     if (g_fail == 0) {
