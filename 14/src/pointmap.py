@@ -71,10 +71,14 @@ TABLE_ALIASES = {
     "CO": "CO", "COIL": "CO",
 }
 ENCODING_ALIASES = {
-    "F32": "f32", "FLOAT": "f32",
-    "U16": "u16",
-    "I16": "i16",
+    "F32": "f32", "FLOAT": "f32", "REAL": "f32",
+    "U16": "u16", "WORD": "u16", "UINT16": "u16",
+    "I16": "i16", "S16": "i16", "INT16": "i16",
     "BIT": "bit", "BOOL": "bit",
+    # v1.13：32 位整型。华为 32080 有功功率是 I32、阳光电量累计是 U32 ——
+    # 手册里的写法各家不同，别名一并收下，免得每接一台设备都要现场改表。
+    "I32": "i32", "S32": "i32", "INT32": "i32", "DINT": "i32",
+    "U32": "u32", "UINT32": "u32", "UDINT": "u32", "DWORD": "u32",
 }
 WORD_ORDER_ALIASES = {
     "HIGH": "high", "ABCD": "high",
@@ -247,7 +251,8 @@ def norm_table(s: str) -> str:
 def norm_encoding(s: str) -> str:
     v = ENCODING_ALIASES.get(s.strip().upper())
     if not v:
-        raise PointMapError(f"编码应为 f32/u16/i16/bit，实际是「{s}」", 400)
+        raise PointMapError(
+            f"编码应为 f32/u16/i16/i32/u32/bit，实际是「{s}」", 400)
     return v
 
 
@@ -266,8 +271,17 @@ def norm_writable(s: str) -> bool:
 
 
 def reg_width(encoding: str) -> int:
-    """该编码占几个寄存器 / 位。f32 占 2，其余占 1（与 PointBinding::reg_count 一致）。"""
-    return 2 if encoding == "f32" else 1
+    """该编码在**分块覆盖**里占几个寄存器 / 位。
+
+    与 13/ 的 `(encoding == kBit) ? 1 : b.reg_count()` **逐字等价**：
+      · 32 位宽（f32 / i32 / u32）→ 2 个寄存器；
+      · u16 / i16 → 1 个寄存器；
+      · bit → 1（位表里按"位"计，不是 0）。
+
+    ★ i32/u32 必须算 2：算成 1 会让后面的点整体前移两个寄存器，
+      读出来的值"看起来正常但属于别的点"——最难查的一类错。
+    """
+    return 2 if encoding in ("f32", "i32", "u32") else 1
 
 
 # ---------------------------------------------------------------------
@@ -404,7 +418,7 @@ def validate(rows: list[dict]) -> list[dict]:
                 raise PointMapError(
                     f"第 {i + 1} 行 {r['name']}：浮点只能落在输入寄存器(IR)或保持寄存器(HR)表，"
                     f"实际是 {tab}", 400)
-        else:  # u16 / i16
+        else:  # u16 / i16 / i32 / u32（整数编码：物理值 = raw / scale）
             if not (r["scale"] > 0.0):
                 raise PointMapError(
                     f"第 {i + 1} 行 {r['name']}：{enc} 的缩放必须大于 0"

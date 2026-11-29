@@ -1963,7 +1963,9 @@ const Pages = (() => {
 
   /* ---- 点表枚举（与 13/src/modbus_point_map.h、14/src/pointmap.py 同一套取值域） ---- */
   const PM_TABLES = ['IR', 'HR', 'DI', 'CO'];
-  const PM_ENCODINGS = ['f32', 'u16', 'i16', 'bit'];
+  // v1.13 加 i32 / u32：华为 PCS 32080 有功功率是 I32、阳光电量累计是 U32。
+  // 顺序按"现场出现频率"排：f32 → u16 → i16 → i32 → u32 → bit。
+  const PM_ENCODINGS = ['f32', 'u16', 'i16', 'i32', 'u32', 'bit'];
   const PM_WORD_ORDERS = ['high', 'low'];
   const PM_WRITABLE = ['ro', 'rw'];
 
@@ -1985,7 +1987,7 @@ const Pages = (() => {
       return `点名 ${nm} 重复出现（同一台设备一份表里只能出现一次）`;
     }
     if (!PM_TABLES.includes(r.table)) return '表类型应为 IR/HR/DI/CO';
-    if (!PM_ENCODINGS.includes(r.encoding)) return '编码应为 f32/u16/i16/bit';
+    if (!PM_ENCODINGS.includes(r.encoding)) return '编码应为 f32/u16/i16/i32/u32/bit';
     if (!PM_WORD_ORDERS.includes(r.word_order)) return '字序应为 high/low';
     const sc = Number(r.scale);
     if (!Number.isFinite(sc)) return '缩放应为数值';
@@ -5159,7 +5161,7 @@ const Pages = (() => {
           const table = h('select', { style: 'width:62px' }, ['IR', 'HR', 'DI', 'CO'].map(
             v => h('option', { value: v, text: v })));
           table.value = row.table || 'IR';
-          const enc = h('select', { style: 'width:66px' }, ['f32', 'u16', 'i16', 'bit'].map(
+          const enc = h('select', { style: 'width:66px' }, PM_ENCODINGS.map(
             v => h('option', { value: v, text: v })));
           enc.value = row.encoding || 'f32';
           const word = h('select', { style: 'width:58px' }, [

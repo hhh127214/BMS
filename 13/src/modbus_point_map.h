@@ -60,12 +60,31 @@ enum class Table : std::uint8_t {
 };
 
 // 点的编码方式
+//
+// ★ v1.13 加 kI32 / kU32（值取 4/5，**不动**前四个的编号）：
+//   华为 PCS2000HA 的 32080 有功功率、阳光 SG 的电量累计都是 32 位整型，
+//   这是现场最常见的编码之一。缺少它时只能拿 f32 硬读 —— 对电量的后果是
+//   24 位尾数把 16777217 静默变成 16777216，对功率的后果是负值全乱。
+//   只认 f32/u16/i16/bit 的校验（14/ 与 15/ 各有一份）同步放开。
 enum class Encoding : std::uint8_t {
     kF32 = 0,   // 32 位浮点，占 2 个寄存器（字序见 WordOrder）
     kU16,       // 无符号 16 位整数，物理值 = raw / scale
     kI16,       // 有符号 16 位整数，物理值 = raw / scale
     kBit,       // 单个位（离散输入 / 线圈）
+    kI32,       // 有符号 32 位整数，占 2 个寄存器，物理值 = raw / scale
+    kU32,       // 无符号 32 位整数，占 2 个寄存器，物理值 = raw / scale
 };
+
+// 是否 32 位宽（占 2 个寄存器，受字序影响）
+constexpr bool is_wide_encoding(Encoding e) {
+    return e == Encoding::kF32 || e == Encoding::kI32 || e == Encoding::kU32;
+}
+
+// 是否整数编码（物理值 = raw / scale；f32 的 scale 无意义）
+constexpr bool is_scaled_encoding(Encoding e) {
+    return e == Encoding::kU16 || e == Encoding::kI16 ||
+           e == Encoding::kU32 || e == Encoding::kI32;
+}
 
 struct PointBinding {
     std::size_t   index;       // ems_point_table.h 的枚举值（0..31）
@@ -79,7 +98,7 @@ struct PointBinding {
 
     // 占用几个寄存器（位类型为 0）
     constexpr std::uint16_t reg_count() const {
-        return (encoding == Encoding::kF32) ? 2 : (encoding == Encoding::kBit ? 0 : 1);
+        return is_wide_encoding(encoding) ? 2 : (encoding == Encoding::kBit ? 0 : 1);
     }
 };
 
@@ -229,15 +248,21 @@ constexpr bool bindings_well_formed() {
         if (kBindings[i].name == nullptr) return false;
         if (kBindings[i].index != i)      return false;   // 位置必须等于索引
         if (kBindings[i].name[0] == '\0') return false;
-        // 位类型的缩放必须为 0（位不做量纲换算），寄存器类型的必须 > 0
+        // 位类型的缩放必须为 0（位不做量纲换算），其余编码的必须 > 0
         if (kBindings[i].encoding == Encoding::kBit) {
             if (kBindings[i].scale != 0.0) return false;
             if (kBindings[i].table != Table::kDiscreteInput &&
                 kBindings[i].table != Table::kCoil) return false;
-        } else if (kBindings[i].encoding != Encoding::kF32) {
+        } else if (is_scaled_encoding(kBindings[i].encoding)) {
             if (!(kBindings[i].scale > 0.0)) return false;
             if (kBindings[i].table != Table::kInputReg &&
                 kBindings[i].table != Table::kHoldingReg) return false;
+        } else if (kBindings[i].encoding == Encoding::kF32) {
+            // f32 的 scale 无意义，只校验表类型
+            if (kBindings[i].table != Table::kInputReg &&
+                kBindings[i].table != Table::kHoldingReg) return false;
+        } else {
+            return false;   // 未知编码
         }
     }
     return true;
@@ -660,12 +685,14 @@ inline bool validate_map(const PointMap& m, std::string* why) {
 // CSV 读写 —— 配置的交换格式
 //
 // 列：name,table,address,encoding,word_order,scale,writable,unit,note
-//   name       点名（必须与点表真相源逐字相同；行序即索引，不许乱序）
+//   name       点名（必须与点表真相源逐字相同；**点名决定站级槽位**，
+//              行序不参与寻址 —— v1.12 起一张表可以只含部分点）
 //   table      IR / HR / DI / CO
 //   address    起始地址（十进制）
-//   encoding   f32 / u16 / i16 / bit
-//   word_order high(ABCD) / low(CDAB)——仅 f32 有意义，其它填空即可
-//   scale      u16/i16 的缩放（物理值 = raw / scale）；bit 填 0；f32 忽略
+//   encoding   f32 / u16 / i16 / i32 / u32 / bit
+//   word_order high(ABCD) / low(CDAB)——仅 32 位宽（f32/i32/u32）有意义，其它填空即可
+//   scale      整数编码（u16/i16/i32/u32）的缩放（物理值 = raw / scale）；
+//              bit 填 0；f32 忽略
 //   writable   rw / ro
 //   unit/note  仅信息，不参与解析（方便对着厂家手册看）
 //
@@ -758,10 +785,17 @@ inline bool parse_table(const std::string& s, Table* out) {
 
 inline bool parse_encoding(const std::string& s, Encoding* out) {
     const std::string u = upper_copy(s);
-    if (u == "F32" || u == "FLOAT")        { *out = Encoding::kF32; return true; }
-    if (u == "U16")                        { *out = Encoding::kU16; return true; }
+    if (u == "F32" || u == "FLOAT" || u == "REAL") { *out = Encoding::kF32; return true; }
+    if (u == "U16" || u == "WORD" || u == "UINT16") { *out = Encoding::kU16; return true; }
     if (u == "I16" || u == "S16" || u == "INT16") { *out = Encoding::kI16; return true; }
     if (u == "BIT" || u == "BOOL")         { *out = Encoding::kBit; return true; }
+    // 32 位整型：华为/阳光手册里分别写成 I32、DINT、S32 与 U32、UDINT、DWORD
+    if (u == "I32" || u == "S32" || u == "INT32" || u == "DINT") {
+        *out = Encoding::kI32; return true;
+    }
+    if (u == "U32" || u == "UINT32" || u == "UDINT" || u == "DWORD") {
+        *out = Encoding::kU32; return true;
+    }
     return false;
 }
 
@@ -799,6 +833,8 @@ inline const char* encoding_code(Encoding e) {
     case Encoding::kU16: return "u16";
     case Encoding::kI16: return "i16";
     case Encoding::kBit: return "bit";
+    case Encoding::kI32: return "i32";
+    case Encoding::kU32: return "u32";
     }
     return "?";
 }
@@ -942,7 +978,8 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
             return fail(msg);
         }
         if (!parse_encoding(trim_copy(r.col[3]), &b.encoding)) {
-            std::snprintf(msg, sizeof(msg), "第 %d 行：编码应为 f32/u16/i16/bit，实际是 %s",
+            std::snprintf(msg, sizeof(msg),
+                          "第 %d 行：编码应为 f32/u16/i16/i32/u32/bit，实际是 %s",
                           lineNo, trim_copy(r.col[3]).c_str());
             std::fclose(f);
             return fail(msg);
@@ -1271,6 +1308,27 @@ inline DecodeError decode_point(const PointBinding& b, const std::uint16_t* regs
         *out = static_cast<double>(raw) / b.scale;
         return DecodeError::kNone;
     }
+    case Encoding::kU32: {
+        if (b.table != Table::kInputReg && b.table != Table::kHoldingReg) {
+            return DecodeError::kWrongTable;
+        }
+        if (regs == nullptr || off + 2 > reg_count) return DecodeError::kNotEnoughData;
+        const std::uint32_t raw = get_u32(regs + off, b.word_order);
+        *out = static_cast<double>(raw) / b.scale;
+        return DecodeError::kNone;
+    }
+    case Encoding::kI32: {
+        if (b.table != Table::kInputReg && b.table != Table::kHoldingReg) {
+            return DecodeError::kWrongTable;
+        }
+        if (regs == nullptr || off + 2 > reg_count) return DecodeError::kNotEnoughData;
+        // 先拼成 u32 再按位重解释成 int32 —— 与 i16 同一个道理：
+        // 手写 `raw - 4294967296` 在 raw 恰好是 2147483648 时会错。
+        const std::int32_t raw =
+            static_cast<std::int32_t>(get_u32(regs + off, b.word_order));
+        *out = static_cast<double>(raw) / b.scale;
+        return DecodeError::kNone;
+    }
     }
     return DecodeError::kWrongTable;
 }
@@ -1314,6 +1372,26 @@ inline DecodeError encode_point(const PointBinding& b, double value,
         const double raw = value * b.scale;
         if (raw < -32768.0 || raw > 32767.0) return DecodeError::kOutOfRange;
         regs[off] = static_cast<std::uint16_t>(static_cast<std::int16_t>(raw < 0 ? raw - 0.5 : raw + 0.5));
+        return DecodeError::kNone;
+    }
+    case Encoding::kU32: {
+        if (regs == nullptr || off + 2 > reg_count) return DecodeError::kNotEnoughData;
+        if (!std::isfinite(value)) return DecodeError::kNonFinite;
+        const double raw = value * b.scale;
+        if (raw < 0.0 || raw > 4294967295.0) return DecodeError::kOutOfRange;
+        put_u32(regs + off,
+                static_cast<std::uint32_t>(raw + 0.5), b.word_order);
+        return DecodeError::kNone;
+    }
+    case Encoding::kI32: {
+        if (regs == nullptr || off + 2 > reg_count) return DecodeError::kNotEnoughData;
+        if (!std::isfinite(value)) return DecodeError::kNonFinite;
+        const double raw = value * b.scale;
+        if (raw < -2147483648.0 || raw > 2147483647.0) return DecodeError::kOutOfRange;
+        // 四舍五入到最近的整数再按位重解释（负数 -0.5 的取整方向要和 i16 一致）
+        const std::int32_t v =
+            static_cast<std::int32_t>(raw < 0 ? raw - 0.5 : raw + 0.5);
+        put_u32(regs + off, static_cast<std::uint32_t>(v), b.word_order);
         return DecodeError::kNone;
     }
     }
@@ -1378,15 +1456,13 @@ inline std::size_t full_scan_request_count() { return active_map().block_count; 
 // 人类可读的一行（日志/自检用）
 inline std::string describe_binding(const PointBinding& b) {
     char buf[160];
-    const char* enc = (b.encoding == Encoding::kF32) ? "f32"
-                    : (b.encoding == Encoding::kU16) ? "u16"
-                    : (b.encoding == Encoding::kI16) ? "i16" : "bit";
+    const char* enc = encoding_code(b.encoding);
     const char* tbl = (b.table == Table::kInputReg)      ? "IR"
                     : (b.table == Table::kHoldingReg)    ? "HR"
                     : (b.table == Table::kCoil)          ? "CO" : "DI";
     std::snprintf(buf, sizeof(buf), "%-22s %s[%u] %s%s%s", b.name, tbl,
                   static_cast<unsigned>(b.address), enc,
-                  (b.encoding == Encoding::kF32 &&
+                  (is_wide_encoding(b.encoding) &&
                    b.word_order == WordOrder::kLowWordFirst) ? " (word-swap)" : "",
                   b.writable ? " rw" : " ro");
     return buf;

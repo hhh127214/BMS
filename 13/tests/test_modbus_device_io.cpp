@@ -629,6 +629,55 @@ static void test_31_multi_device_independent_maps() {
     EXPECT_EQ(fb.io->full_scan_request_count(), static_cast<std::size_t>(2));
 }
 
+// T32 32 位整型走真实读路径（i32 / u32 + 非 0 起址）
+//
+// T15b 只验了纯函数。真实现场的麻烦在两处叠加：
+//   ① 块从 IR 10 起 → 解码要靠 base 把相对偏移换算回绝对地址
+//      （v1.12 之前的错位 bug 就藏在这里，默认表从 0 起所以从未暴露）；
+//   ② i32/u32 与 f32 混在同一个块里 → 宽度算错会让后面的点整体挪两个寄存器，
+//      读出来的值"看起来正常但属于别的点"。
+// =====================================================================
+static void test_32_int32_over_the_wire() {
+    std::printf("T32 32 位整型走真实读路径（i32/u32，块从 IR 10 起）\n");
+
+    PointMap m = make_map_of({
+        pb(EMS_P_BAT,  Table::kInputReg, 10, Encoding::kI32, 1000.0, false),
+        pb(EMS_P_GRID, Table::kInputReg, 14, Encoding::kU32, 100.0,  false),
+        pb(EMS_SOC,    Table::kInputReg, 18, Encoding::kU16, 10000.0, false),
+    });
+    // pb() 的默认字序是高字在前；这里把电池功率改成**低字在前**（与真实
+    // MEAS.P_BAT 同风格），顺便验证字序对 32 位整数同样生效。
+    m.items[0].word_order = WordOrder::kLowWordFirst;
+    // 三点都在 IR、间隙 2 个寄存器（< kMergeGap=16）→ 合并成 1 块 IR[10..18]
+    EXPECT_EQ(m.block_count, static_cast<std::size_t>(1));
+    EXPECT_EQ(self_check(m), 0);
+
+    DeviceFixture f;
+    EXPECT(f.up());
+    f.io->set_point_map(&m);
+
+    // -1234567 = 0xFFED2979，**低字在前**：regs[10]=0x2979、regs[11]=0xFFED
+    f.slave.set_ir(10, 0x2979);
+    f.slave.set_ir(11, 0xFFED);
+    // 123456 = 0x0001E240，高字在前：regs[14]=0x0001、regs[15]=0xE240
+    f.slave.set_ir(14, 0x0001);
+    f.slave.set_ir(15, 0xE240);
+    f.slave.set_ir(18, 4321);            // SOC 43.21%
+
+    RealtimeSnapshot s{};
+    EXPECT(f.io->read_snapshot(100.0, s));
+    EXPECT_NEAR(s.p_bat_actual_kw, -1234.567, 1e-6);
+    EXPECT_NEAR(s.p_grid_kw,       1234.56,  1e-6);
+    EXPECT_NEAR(s.soc,             0.4321,   1e-9);
+    EXPECT_EQ(f.io->full_scan_request_count(), static_cast<std::size_t>(1));
+
+    // ★ 宽度必须是 2：把 i32 当 1 个寄存器算，SOC 会落在 IR[17] 读到 0，
+    //   而"读到 0"和"没接这个点"在界面上长得一样 —— 这条断言就是防这个。
+    EXPECT_EQ(m.items[2].address, static_cast<std::uint16_t>(18));
+    EXPECT_EQ(m.items[0].reg_count(), static_cast<std::uint16_t>(2));
+    EXPECT_EQ(m.items[1].reg_count(), static_cast<std::uint16_t>(2));
+}
+
 // =====================================================================
 int main() {
     // ★ stdout 必须**无缓冲** —— 同 test_modbus_tcp.cpp：输出被重定向到文件时
@@ -649,6 +698,7 @@ int main() {
     test_29_execute_no_integration();
     test_30_bms_forbid();
     test_31_multi_device_independent_maps();
+    test_32_int32_over_the_wire();
 
     std::printf("\n");
     if (g_fail == 0) {

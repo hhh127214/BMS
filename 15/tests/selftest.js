@@ -1702,6 +1702,23 @@ t.head('[N] renderPage 静默刷新');
                     word_order: 'low', scale: '0', writable: 'rw' }];
       t.ok(!!check(rw[0], 0, rw, vocab),
            '★ 只读段标 rw 仍被拦（这条不能跟着行数一起放松）');
+
+      /* ---- v1.13：i32 / u32 ----
+         华为 32080 有功功率是 I32、阳光电量累计是 U32。前端下拉若还只有
+         四项，用户在界面上根本选不到，导入 CSV 也会被判"编码非法"。 */
+      t.ok(pagesCode.includes("const PM_ENCODINGS = ['f32', 'u16', 'i16', 'i32', 'u32', 'bit']"),
+           '★ 编码下拉含 i32/u32（与 13/ 的 Encoding 同一取值域）');
+      const i32ok = [{ name: 'MEAS.P_BAT', table: 'IR', address: '32080', encoding: 'i32',
+                       word_order: 'low', scale: '1000', writable: 'ro' }];
+      t.eq(check(i32ok[0], 0, i32ok, vocab), '', '★ i32 行（scale=1000）预检通过');
+      const i32bad = [{ name: 'MEAS.P_BAT', table: 'IR', address: '32080', encoding: 'i32',
+                        word_order: 'low', scale: '0', writable: 'ro' }];
+      t.ok(/缩放/.test(check(i32bad[0], 0, i32bad, vocab) || ''),
+           '★ i32 缩放为 0 被拦（换算会除零）');
+      const u32bad = [{ name: 'MEAS.P_BAT', table: 'DI', address: '0', encoding: 'u32',
+                        word_order: 'high', scale: '100', writable: 'ro' }];
+      t.ok(/整数编码/.test(check(u32bad[0], 0, u32bad, vocab) || ''),
+           '★ u32 落在 DI 表被拦（寄存器编码不能进位表）');
     }
   }
 

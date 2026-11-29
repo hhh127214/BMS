@@ -81,23 +81,21 @@ void print_point(const ModbusDeviceIO& io, std::size_t i) {
     const double v = io.cached(i);
     const bool ok = io.point_valid(i);
     char num[32];
-    if (b.encoding == Encoding::kF32) {
-        std::snprintf(num, sizeof(num), "%12.4f", v);
-    } else if (b.encoding == Encoding::kI16) {
-        std::snprintf(num, sizeof(num), "%12.4f", v);
-    } else if (b.encoding == Encoding::kU16) {
-        std::snprintf(num, sizeof(num), "%12.6f", v);
-    } else {
+    if (b.encoding == Encoding::kBit) {
         std::snprintf(num, sizeof(num), "%12s", (v > 0.5) ? "1 (true)" : "0 (false)");
+    } else if (b.encoding == Encoding::kF32) {
+        std::snprintf(num, sizeof(num), "%12.4f", v);
+    } else {
+        // 整数编码（u16/i16/i32/u32）统一按 6 位小数：缩放是 /scale，
+        // 1/10000 的量给 4 位会把 0.0001 印成 0.0001 与 0.0000 无法区分。
+        std::snprintf(num, sizeof(num), "%12.6f", v);
     }
     std::printf("  [%2zu] %-24s %s[%2u] %-3s  %s  %s\n",
                 i, b.name, (b.table == Table::kInputReg) ? "IR"
                           : (b.table == Table::kHoldingReg) ? "HR"
                           : (b.table == Table::kDiscreteInput) ? "DI" : "CO",
                 static_cast<unsigned>(b.address),
-                (b.encoding == Encoding::kF32) ? "f32"
-                        : (b.encoding == Encoding::kU16) ? "u16"
-                        : (b.encoding == Encoding::kI16) ? "i16" : "bit",
+                encoding_code(b.encoding),
                 num, ok ? "ok" : "--");
 }
 

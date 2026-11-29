@@ -345,6 +345,46 @@ def main():
     ok("MEAS.P_BAT" in vocab,
        "词表是基线全集，不是本表现有行（3 行表里也能判 19 行表点名合法）")
 
+    # ---------------- T8 32 位整型（i32 / u32） ----------------
+    # 华为 PCS 32080 有功功率是 I32、阳光电量累计是 U32。以前只认
+    # f32/u16/i16/bit，现场只能拿 f32 硬读 —— 电量会丢精度（24 位尾数）。
+    print("\n[T8] 32 位整型编码")
+    for raw, want in (("I32", "i32"), ("DINT", "i32"), ("S32", "i32"),
+                      ("UDINT", "u32"), ("DWORD", "u32"), ("REAL", "f32")):
+        ok(pointmap.norm_encoding(raw) == want, f"编码别名 {raw} → {want}")
+
+    ok(pointmap.reg_width("i32") == 2 and pointmap.reg_width("u32") == 2
+       and pointmap.reg_width("f32") == 2
+       and pointmap.reg_width("u16") == 1 and pointmap.reg_width("bit") == 1,
+       "分块宽度：32 位宽(f32/i32/u32)=2，u16/i16=1，bit 也计 1")
+
+    i32_rows = [
+        {"name": "MEAS.P_BAT", "table": "IR", "address": 10, "encoding": "i32",
+         "word_order": "low", "scale": 1000.0, "writable": False, "unit": "kW", "note": ""},
+        {"name": "MEAS.P_GRID", "table": "IR", "address": 14, "encoding": "u32",
+         "word_order": "high", "scale": 100.0, "writable": False, "unit": "kW", "note": ""},
+        {"name": "MEAS.SOC", "table": "IR", "address": 18, "encoding": "u16",
+         "word_order": "high", "scale": 10000.0, "writable": False, "unit": "", "note": ""},
+    ]
+    norm = pointmap.normalize(i32_rows)
+    ok(len(norm) == 3, f"i32/u32 表通过校验（3 行，实得 {len(norm)}）")
+    blks = pointmap.derive_blocks(norm)
+    # i32(10..11) / u32(14..15) / u16(18) 都在 IR、间隙小 → 合并成 IR[10..18]
+    ok(len(blks) == 1 and blks[0]["start"] == 10 and blks[0]["count"] == 9,
+       f"分块把 i32/u32 算成 2 寄存器宽（{blks}）")
+
+    # scale=0 的 i32 必须被拒（换算除零）。
+    # ★ 走 validate() 而不是 normalize()：后者只做类型适配，
+    #   业务校验全在 validate 里（14/ 的分工，与 13/ 的 validate_map 对应）。
+    bad = [dict(r) for r in i32_rows]
+    bad[0]["scale"] = 0.0
+    try:
+        pointmap.validate(pointmap.normalize(bad))
+        ok(False, "i32 缩放为 0 应被拒")
+    except pointmap.PointMapError as e:
+        ok(e.status == 400 and "缩放" in e.message,
+           "i32 缩放为 0 → 400，理由是缩放")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nPASS={_PASS}  FAIL={_FAIL}")
     return 0 if _FAIL == 0 else 1

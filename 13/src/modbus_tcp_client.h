@@ -184,6 +184,27 @@ inline float get_f32(const std::uint16_t* regs, WordOrder wo) {
     return v;
 }
 
+// 32 位整数（i32 / u32）的两字拼装。
+//
+// ★ 与 f32 **共用同一套字序语义**：`kHighWordFirst` = 寄存器[n] 放高 16 位
+//   （ABCD），`kLowWordFirst` = 寄存器[n] 放低 16 位（CDAB）。
+//   现场还有"字内字节交换"的两种变体（BADC / DCBA），本实现不支持 ——
+//   那是另一维（byte swap），要单独建模；用 f32/i32 都读不对时先怀疑这一层。
+//
+// ★ 为什么 i32 不能"当 f32 读再取整"：f32 只有 24 位尾数，
+//   16777217 这类值会静默变成 16777216，而电表的有功总电量恰恰是这个量级。
+inline void put_u32(std::uint16_t* regs, std::uint32_t v, WordOrder wo) {
+    const std::uint16_t hi = static_cast<std::uint16_t>((v >> 16) & 0xFFFF);
+    const std::uint16_t lo = static_cast<std::uint16_t>(v & 0xFFFF);
+    regs[0] = (wo == WordOrder::kHighWordFirst) ? hi : lo;
+    regs[1] = (wo == WordOrder::kHighWordFirst) ? lo : hi;
+}
+inline std::uint32_t get_u32(const std::uint16_t* regs, WordOrder wo) {
+    const std::uint16_t hi = (wo == WordOrder::kHighWordFirst) ? regs[0] : regs[1];
+    const std::uint16_t lo = (wo == WordOrder::kHighWordFirst) ? regs[1] : regs[0];
+    return (static_cast<std::uint32_t>(hi) << 16) | static_cast<std::uint32_t>(lo);
+}
+
 // =====================================================================
 // PDU 编解码 —— **纯函数，不碰 socket**
 //

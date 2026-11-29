@@ -652,6 +652,82 @@ static void test_15_codec_roundtrip() {
 }
 
 // =====================================================================
+// T15b 32 位整型（i32 / u32）—— 华为 32080、阳光电量累计的编码
+//
+// 为什么单开一组：i32/u32 与 f32 共用"两寄存器 + 字序"，但**数值语义完全不同**。
+// 最容易犯的错是"i32 当 f32 读再取整"：f32 只有 24 位尾数，
+// 16777217 会静默变成 16777216，而电表的有功总电量恰好在这个量级。
+// =====================================================================
+static void test_15b_int32_codec() {
+    std::printf("T15b 32 位整型编解码（i32 / u32）\n");
+    double v = 0.0;
+    std::uint16_t ir[64] = {0};
+
+    PointBinding u32 = kBindings[EMS_P_GRID];   // 只借它的名字，字段下面全改
+    u32.table      = Table::kInputReg;
+    u32.address    = 20;
+    u32.encoding   = Encoding::kU32;
+    u32.word_order = WordOrder::kHighWordFirst;
+    u32.scale      = 1000.0;
+
+    PointBinding i32 = u32;
+    i32.address    = 24;
+    i32.encoding   = Encoding::kI32;
+    i32.word_order = WordOrder::kLowWordFirst;   // 低字在前，与 P_BAT 同风格
+
+    EXPECT(u32.reg_count() == 2);
+    EXPECT(i32.reg_count() == 2);
+
+    // ① u32 高字在前：bit 模式可直接核对
+    EXPECT(encode_point(u32, 4000000000.0 / 1000.0, ir, 64, nullptr, 0) == DecodeError::kNone);
+    // 4000000000 = 0xEE6B2800 → 高字 0xEE6B、低字 0x2800
+    EXPECT_EQ(ir[20], 0xEE6B);
+    EXPECT_EQ(ir[21], 0x2800);
+    EXPECT(decode_point(u32, ir, 64, nullptr, 0, &v) == DecodeError::kNone);
+    EXPECT_NEAR(v, 4000000.0, 1e-9);
+
+    // ② i32 低字在前，负值
+    EXPECT(encode_point(i32, -1234.567, ir, 64, nullptr, 0) == DecodeError::kNone);
+    // -1234567 = 0xFFED2979 → 低字在前：regs[0]=0x2979、regs[1]=0xFFED
+    EXPECT_EQ(ir[24], 0x2979);
+    EXPECT_EQ(ir[25], 0xFFED);
+    EXPECT(decode_point(i32, ir, 64, nullptr, 0, &v) == DecodeError::kNone);
+    EXPECT_NEAR(v, -1234.567, 1e-6);
+
+    // ③ 反向守卫：用错字序解不出原值（与 T06 同一个道理）
+    EXPECT(std::fabs(get_u32(ir + 24, WordOrder::kHighWordFirst) / 1000.0 - (-1234.567)) > 1000.0);
+
+    // ④ ★ 这条是本组存在的理由：同一个数经 f32 会丢精度，经 u32 不会。
+    //    16777217 = 0x01000001，f32 尾数只有 24 位 → 一定被舍成 16777216。
+    ir[20] = 0x0100;
+    ir[21] = 0x0001;
+    EXPECT(decode_point(u32, ir, 64, nullptr, 0, &v) == DecodeError::kNone);
+    EXPECT_NEAR(v, 16777217.0 / 1000.0, 1e-9);
+    EXPECT(get_f32(ir + 20, WordOrder::kHighWordFirst) < 16777217.0f);
+
+    // ⑤ 越界必须报错（不静默饱和）——u32 上界 4294967295、i32 上界 2147483647
+    EXPECT(encode_point(u32, 4294968.0, ir, 64, nullptr, 0) == DecodeError::kOutOfRange);
+    EXPECT(encode_point(i32, 2147484.0, ir, 64, nullptr, 0) == DecodeError::kOutOfRange);
+    EXPECT(encode_point(i32, -2147484.0, ir, 64, nullptr, 0) == DecodeError::kOutOfRange);
+    EXPECT(encode_point(u32, -1.0, ir, 64, nullptr, 0) == DecodeError::kOutOfRange);
+
+    // ⑥ 缓冲区不够 / 表类型不对
+    EXPECT(decode_point(u32, ir, 21, nullptr, 0, &v) == DecodeError::kNotEnoughData);
+    PointBinding bad = u32;
+    bad.table = Table::kDiscreteInput;
+    EXPECT(decode_point(bad, ir, 64, nullptr, 0, &v) == DecodeError::kWrongTable);
+
+    // ⑦ 编码名与别名：手册里 I32/DINT/S32、U32/UDINT/DWORD 都出现过
+    Encoding e{};
+    EXPECT(parse_encoding("I32", &e) && e == Encoding::kI32);
+    EXPECT(parse_encoding("DINT", &e) && e == Encoding::kI32);
+    EXPECT(parse_encoding("UDINT", &e) && e == Encoding::kU32);
+    EXPECT(parse_encoding("DWORD", &e) && e == Encoding::kU32);
+    EXPECT(std::string(encoding_code(Encoding::kI32)) == "i32");
+    EXPECT(std::string(encoding_code(Encoding::kU32)) == "u32");
+}
+
+// =====================================================================
 // T16~T19：运行期点表（现场配置那一层）
 //
 // 这一组测的是"两层结构"本身，而不是协议：
@@ -1258,6 +1334,7 @@ int main() {
     test_13_timeout();
     test_14_point_map();
     test_15_codec_roundtrip();
+    test_15b_int32_codec();
     test_16_default_map_blocks_match();
     test_17_csv_roundtrip();
     test_18_csv_overrides_take_effect();
