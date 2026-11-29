@@ -49,6 +49,14 @@ struct Args {
     bool        control = false;              // ★ 默认只读
     bool        force   = false;              // 跳过闭环前的预读体检
     bool        mirror_rtdb = false;          // 每拍把采集值镜像写进 RT_DB（上端 104 的数据源）
+    // ---- 站级汇聚（v1.14）----
+    //   设备级点表下**没有一台设备给得出 MEAS.P_LOAD**，必须由某个进程按
+    //   P_LOAD = P_GRID + P_PV + P_BAT 反算。默认关：老部署（整站 32 点表）
+    //   自己就带 P_LOAD，开了反而变成两个写入者。
+    bool        aggregate_station = false;
+    double      agg_stale_s = 5.0;            // 输入超过这么久没更新 → 降级
+    bool        agg_stale_given = false;      // 只用于校验"给了 --agg-stale 却没开汇聚"
+    bool        agg_no_pv   = false;          // 站里没有光伏测点 → P_LOAD 少一项
     int         steps   = 0;                  // 0 = 用该模式的默认拍数
     double      dt      = 0.1;
     bool        help    = false;
@@ -104,6 +112,20 @@ inline std::string usage_text(const char* exe) {
         "                  （0 kW / SOC 50% / 25℃），品质还是 GOOD，不报错。\n"
         "                  ★ 仅 --device modbus：rtdb 模式自己就是读写方（会双写），\n"
         "                    dlt645 只有关口功率一路量测（其余写 0 = 假数据）。\n"
+        "  --aggregate-station\n"
+        "                  本进程兼任**站级汇聚**：按功率平衡反算 MEAS.P_LOAD，\n"
+        "                     P_LOAD = P_GRID + P_PV + P_BAT\n"
+        "                  为什么需要：一台设备一张表之后，PCS/PV/电表三张表里都\n"
+        "                  没有 P_LOAD，按台采集时它永远是初值 0，闭环拿 0 当负荷跑。\n"
+        "                  现场也没有「负荷表」这只表 —— 行业惯例就是这三路相加。\n"
+        "                  ★ 必须同时给 --mirror-rtdb；且本表**不许绑定 MEAS.P_LOAD**\n"
+        "                    （绑了说明本进程自己就是 P_LOAD 的来源，再加汇聚就是\n"
+        "                     两个写入者，谁后写谁赢）。\n"
+        "                  ★ 输入品质非 GOOD 或超过 --agg-stale 没更新 → 降级：\n"
+        "                    已算过就保持上次值并标 UNCERTAIN，没算过就一个字不写，\n"
+        "                    **不把 NG 值当 GOOD 发**。\n"
+        "  --agg-stale <s> 汇聚输入的新鲜度上限，默认 5 秒\n"
+        "  --agg-no-pv     站里没有光伏测点：P_LOAD = P_GRID + P_BAT\n"
         "  -v, --verbose   打印限值与状态位明细\n"
         "  -h, --help      显示本帮助\n"
         "\n"
@@ -261,6 +283,14 @@ inline bool parse_args(int argc, char** argv, Args& out, std::string& err) {
             out.force = true;
         } else if (k == "--mirror-rtdb") {
             out.mirror_rtdb = true;
+        } else if (k == "--aggregate-station") {
+            out.aggregate_station = true;
+        } else if (k == "--agg-stale") {
+            if (!take()) return false;
+            if (!detail::parse_double(v, 0.1, 3600.0, out.agg_stale_s, err, "--agg-stale (秒)")) return false;
+            out.agg_stale_given = true;
+        } else if (k == "--agg-no-pv") {
+            out.agg_no_pv = true;
         } else if (k == "-v" || k == "--verbose") {
             out.verbose = true;
         } else {
@@ -289,6 +319,16 @@ inline bool parse_args(int argc, char** argv, Args& out, std::string& err) {
     if (out.mirror_rtdb && out.device != DeviceKind::kModbus) {
         err = "--mirror-rtdb 只能与 --device modbus 同用"
               "（rtdb 模式会双写、dlt645 只有一路量测、sim 没有真实设备）";
+        return false;
+    }
+    // ---- 站级汇聚 ----
+    //   它写的是 RT_DB 里的 MEAS.P_LOAD，所以必须先有镜像通道；
+    //   而镜像通道本来就只有 modbus 分支有（见上一条）。
+    if ((out.aggregate_station || out.agg_no_pv || out.agg_stale_given) && !out.mirror_rtdb) {
+        err = "--aggregate-station 必须与 --mirror-rtdb 同用：\n"
+              "      站级汇聚写的是实时库里的 MEAS.P_LOAD（P_LOAD = P_GRID + P_PV + P_BAT），\n"
+              "      不接实时库就没有写的地方。另外本表不能绑定 MEAS.P_LOAD ——\n"
+              "      绑了就说明本进程自己就是 P_LOAD 的来源，再加汇聚会有两个写入者。";
         return false;
     }
     // ★ `--record` 在只读巡检下**是允许的**（2026-10-18 改）。

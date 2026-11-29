@@ -471,6 +471,17 @@ bool rt_db_get_point_info(const rt_db_handle_t* handle, size_t index,
     return true;
 }
 
+size_t rt_db_get_point_writes(const rt_db_handle_t* handle, size_t index) {
+    if (!validate_handle(handle) || !validate_index(index)) {
+        return 0;
+    }
+    const SharedMemorySegment* segment = (const SharedMemorySegment*)handle->shm_addr;
+    const long seq = (long)atomic_load_explicit(
+        (atomic_long*)&segment->data_points[index].sequence, memory_order_acquire);
+    // 每次 rt_db_set_value() 加 2（奇数 = 正在写）。向下取整后 0 恒表示"没写过"。
+    return (seq <= 0) ? 0u : (size_t)(seq / 2);
+}
+
 // =============================================================================
 // 指令队列操作实现
 // =============================================================================

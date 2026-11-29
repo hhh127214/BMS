@@ -41,6 +41,19 @@ bool rt_db_set_value(rt_db_handle_t* handle, size_t index, double value, long qu
 size_t rt_db_find_index_by_id(const rt_db_handle_t* handle, const char* point_id);
 bool rt_db_get_point_info(const rt_db_handle_t* handle, size_t index, char* point_id, char* units);
 
+// 某点被 rt_db_set_value() 真正写过多少次（0 = 建段以来**从来没被写过**）。
+//
+// 为什么需要这一个接口（2026-11-30，站级汇聚）：
+//   初始化器建段时会把每个点写成默认值，并且**品质给 GOOD、时标给"现在"**
+//   （ems_rt_db_setup.c 的 initialize_segment）。于是「设备还没接上」与
+//   「设备读到 0」在值/品质/时标三个维度上**完全一样** —— 下游没有任何办法
+//   区分。序列号是唯一能区分的痕迹：初始化器直接写内存（sequence 恒 0），
+//   只有 rt_db_set_value() 才会把它加 2。
+//
+// 返回值 = sequence / 2（写成功几次）。读取过程中正撞上写者时 sequence 为奇数，
+// 本函数向下取整，调用方不必关心。
+size_t rt_db_get_point_writes(const rt_db_handle_t* handle, size_t index);
+
 // --- 指令队列操作 ---
 bool rt_db_push_command(rt_db_handle_t* handle, const ControlCommand* command);
 bool rt_db_pop_command(rt_db_handle_t* handle, ControlCommand* command);

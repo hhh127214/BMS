@@ -133,6 +133,10 @@ public:
     bool is_open() const { return w_.ok(); }
     const Stats& stats() const { return st_; }
 
+    // 借出本条 RT_DB 连接，给同进程的站级汇聚器用（`--aggregate-station`）。
+    // ★ 仍然只有一个 rt_db 句柄：一个进程一条连接，别让汇聚器自己再 init 一次。
+    rt_db_handle_t* handle() const { return io_.handle(); }
+
     // SOH 是慢变量（日变化 < 0.1%），闭环路径每拍拿不到它 ——
     // 启动时由调用方从一次 read_snapshot 取回，之后原样发布。
     double soh() const { return soh_; }

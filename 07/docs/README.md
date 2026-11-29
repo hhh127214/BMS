@@ -14,9 +14,10 @@
 | 关键常量 | 控制周期 `dt = 100 ms`；实时层纠偏上限 `l2_correction_max_kw = ±100 kW`；输出死区 `2 kW` / 滞环 `3` 拍 |
 | 设备 I/O 抽象 | 接口在 `04/src/device_io.h`（P0）；本模块提供 3 个实现：`src/sim_device_io.h`（仿真）、`src/memory_device_io.h`（P0.5 进程内点表）、`src/rtdb/rtdb_device_io.h`（RT_DB 共享内存） |
 | RT_DB 接入测试 | `tests/test_rtdb_device_io.cpp`，**T25~T29 / 554 断言，全过**（`scripts\build_test_rtdb.bat` 第一步） |
-| RT_DB 镜像测试 | `tests/test_rtdb_mirror.cpp`，**T35~T40 / 44 断言，全过**（同上脚本第二步）—— 采集值写 MEAS/STA/CFG，**只读路径不写 CMD** |
-| **现场进程入口** | `src/main_field.cpp` → `build\main_field.exe`：`--device sim\|rtdb\|modbus\|dlt645`（**默认 sim**）。接真机时**默认只读**，下发指令必须显式 `--control`；闭环实录用 `--record`；`--mirror-rtdb` 把每拍采集值写进共享内存实时库（**上端 IEC104 的唯一数据源**，仅 modbus） |
-| 现场入口测试 | `tests/test_field_entry.cpp`（T-F1~T-F11 / 159 断言）+ 输出等价性 P-F1，全过（`scripts\build_test_field.bat`） |
+| RT_DB 镜像测试 | `tests/test_rtdb_mirror.cpp`，**T35~T40 / 51 断言，全过**（同上脚本第二步）—— 采集值写 MEAS/STA/CFG，**只读路径不写 CMD** |
+| **站级汇聚测试** | `tests/test_station_aggregator.cpp`，**T41~T48 / 36 断言，全过**（同上脚本第三步）—— `P_LOAD = P_GRID + P_PV + P_BAT`，三种降级（品质 / 从没写过 / 时标陈旧） |
+| **现场进程入口** | `src/main_field.cpp` → `build\main_field.exe`：`--device sim\|rtdb\|modbus\|dlt645`（**默认 sim**）。接真机时**默认只读**，下发指令必须显式 `--control`；闭环实录用 `--record`；`--mirror-rtdb` 把每拍采集值写进共享内存实时库（**上端 IEC104 的唯一数据源**，仅 modbus）；`--aggregate-station` 让本进程兼任 **`MEAS.P_LOAD` 的唯一写入者**（设备级点表下必需，见 `13/docs/设备级点表_v1_12.md` §7.5 / §9） |
+| 现场入口测试 | `tests/test_field_entry.cpp`（T-F1~T-F12 / 177 断言）+ 输出等价性 P-F1，全过（`scripts\build_test_field.bat`） |
 
 ---
 

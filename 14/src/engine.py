@@ -176,6 +176,29 @@ def _exe(*parts: str) -> str:
     return os.path.join(PROJECT_ROOT, *parts)
 
 
+def _map_has_point(map_path: str, point: str) -> bool:
+    """这张点表里有没有这个名字。
+
+    用途只有一个：决定「谁当 MEAS.P_LOAD 的写入者」（v1.14 站级汇聚）。
+    读不出来就返回 False —— 保守的那一侧：**不开汇聚**。
+    开错的后果是两个进程写同一个点（谁后写谁赢、都不报错），
+    不开启的后果是这个点恒为 0（一眼能看出来）。后者可查，前者不可查。
+    """
+    if not map_path:
+        return False
+    try:
+        with io.open(map_path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+    except OSError:
+        return False
+    try:
+        import pointmap                      # 与 14/ 其余点表逻辑同一份解析
+        rows = pointmap.parse_text(text)
+    except Exception:                        # noqa: BLE001 —— 解析不出来就当没有
+        return False
+    return any(str(r.get("name") or "").strip() == point for r in rows)
+
+
 def _rtdb_exe() -> str:
     """C3 板内 RT_DB 导出器（11/build/ems_record）的定位。
 
@@ -596,6 +619,44 @@ class LiveEngine:
         return (out, skipped)
 
     @staticmethod
+    def _apply_station_aggregation(targets: list, sid: str) -> None:
+        """定下「谁镜像实时库」与「谁当 MEAS.P_LOAD 的唯一写入者」（v1.14）。
+
+        设备级点表下一台设备一张表：PCS 有 P_BAT、光伏有 P_PV、电表有 P_GRID，
+        **谁都没有 P_LOAD**。没人写它，EMS 就读到 0（+站用电）当负荷跑。
+
+        两条互斥的部署形态，判据只有一条 —— **主目标的点表里有没有 P_LOAD**：
+
+        | 形态 | 镜像 | 汇聚 |
+        |---|---|---|
+        | 整站 32 点表（老部署，多台共用一份） | 只主目标（老行为，逐字节不变） | 不做 |
+        | 一设备一张表（v1.12） | **每台都写**（掩码保证只写自己那份） | 主目标兼 |
+
+        为什么整站表仍然只让主目标镜像：多台都拿整站表时，每台都绑定全部 40 点，
+        于是 N 个进程写同一个 seqlock 槽 —— 值会跳、且不报错。那不是"配置错误
+        要提示"能救的，是历史部署形态，保持原样。
+
+        汇聚的额外条件：至少两台（一台设备凑不出三项求和）。整组点表里都没有
+        MEAS.P_PV → 加 --agg-no-pv（纯 IDC 场景），否则汇聚会一直等一个永不出现
+        的点，降级到天荒地老。
+        """
+        for t in targets:
+            t["mirror"] = bool(t.get("primary"))
+        if sid not in ("sim", "real") or len(targets) < 2:
+            return
+        prim = next((t for t in targets if t.get("primary")), None)
+        if prim is None or not prim.get("map_path"):
+            return
+        if _map_has_point(prim["map_path"], "MEAS.P_LOAD"):
+            return                     # 整站表：保持"只主目标镜像"
+        for t in targets:
+            t["mirror"] = True         # 设备表：每台都写自己那一份
+        has_pv = any(_map_has_point(str(t.get("map_path") or ""), "MEAS.P_PV")
+                     for t in targets)
+        prim["aggregate"] = True
+        prim["no_pv"] = not has_pv
+
+    @staticmethod
     def _map_for(row: dict, pointmap) -> str:
         """这一台自己的点表文件；不存在返回空串（**不编一个回落到 active.csv**）。"""
         did = str(row.get("device_id") or "")
@@ -609,9 +670,12 @@ class LiveEngine:
                    log_every: int, n_steps: int) -> list:
         """一台采集进程的命令行。
 
-        ★ `--mirror-rtdb` **只给主目标**。多台下每个进程都写同一批 MEAS 索引，
-          就是 N 个写者抢同一组 seqlock 槽 —— 值会跳、且不报错。站级实时库
-          由主表一台提供，这是明确的取舍，写在界面提示里（见 snapshot）。
+        ★ `--mirror-rtdb` 给不给，由 `_apply_station_aggregation()` 事先算好
+          写在 `t["mirror"]` 上（整站表 → 只主目标；设备表 → 每台都写）。
+          旧版无条件"只给主目标"，理由是「多台下每个进程都写同一批 MEAS 索引」——
+          那个理由在 v1.12 只对**整站表**成立：镜像器现在带掩码，设备表只写
+          本表绑定到的点（07/src/rtdb/rtdb_mirror.h 的 set_mapped）。而按台
+          采集恰恰必须每台都写，否则 P_PV / P_GRID 只有一台有值，站级汇聚永远降级。
         ★ `--map` 与 `--conn` 都逐台给：不给的话端侧回落 active.csv /
           active.conn，几台读同一份表，数据一模一样却没有任何报错。
         """
@@ -634,10 +698,16 @@ class LiveEngine:
                "--dt", repr(float(dt)),
                "--steps", str(int(n_steps)),
                "--record", t["csv_path"]]
-        if t.get("primary"):
+        if t.get("mirror", t.get("primary")):
             cmd.append("--mirror-rtdb")
         if src.get("control"):
             cmd.append("--control")
+        # 站级汇聚：只有主目标那台带，且**只在本表没有 MEAS.P_LOAD 时**带
+        # （带错了 07/ 会直接拒绝启动，见 main_field.cpp 的唯一写入者判据）。
+        if t.get("aggregate"):
+            cmd.append("--aggregate-station")
+            if t.get("no_pv"):
+                cmd.append("--agg-no-pv")
         if t.get("map_path"):
             cmd += ["--map", t["map_path"]]
         if sid == "sim":
@@ -918,6 +988,10 @@ class LiveEngine:
             raise EngineError(
                 "没有可采集的目标：\n  - "
                 + "\n  - ".join(skipped or ["（没有任何启用中的设备接入）"]))
+
+        # 谁当 MEAS.P_LOAD 的唯一写入者 —— 在起进程**之前**定下来，
+        # 因为它要变成那一台的命令行参数；起来之后再补就是两套真相。
+        self._apply_station_aggregation(targets, sid)
 
         _up = {"model": COLLECTOR_UP_MODEL_S,
                "rtdb": COLLECTOR_UP_RTD_S}.get(sid, COLLECTOR_UP_SIM_S)

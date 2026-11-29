@@ -174,10 +174,74 @@ def main():
     engine.LIVE.targets = []
     engine.LIVE.proc = None
 
+    # ---------------- 站级汇聚：谁镜像、谁当 P_LOAD 的写入者 ----------------
+    #   v1.14。两条形态的判据只有一条：主目标的点表里有没有 MEAS.P_LOAD。
+    #   这里只测**不依赖网络与进程**的决策逻辑（真拉起由 live 脚本覆盖）。
+    def _write_map(path, names):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("name,table,address,encoding,word_order,scale,writable\n")
+            for i, n in enumerate(names):
+                f.write("%s,IR,%d,f32,low,0,ro\n" % (n, 100 + i))
+        return path
+
+    full = os.path.join(tmp, "full.csv")
+    shutil.copyfile(os.path.join(ROOT, "13", "docs", "point_map_template.csv"), full)
+    pcs = _write_map(os.path.join(tmp, "pcs.csv"), ["MEAS.P_BAT", "MEAS.SOC"])
+    meter = _write_map(os.path.join(tmp, "meter.csv"), ["MEAS.P_GRID", "MEAS.P_PV"])
+    meter_nopv = _write_map(os.path.join(tmp, "meter_nopv.csv"), ["MEAS.P_GRID"])
+
+    def _t(did, mp, primary):
+        return {"device_id": did, "map_path": mp, "primary": primary,
+                "conn_path": "", "host": "127.0.0.1", "port": 1502, "unit": 1,
+                "csv_path": os.path.join(tmp, did + ".csv")}
+
+    def _plan(ts, sid="real"):
+        for x in ts:
+            x.pop("aggregate", None)
+            x.pop("no_pv", None)
+            x.pop("mirror", None)
+        engine.LiveEngine._apply_station_aggregation(ts, sid)
+        return ts
+
+    src = {"exe": "main_field.exe", "control": True}
+
+    # ① 整站表（老部署）：只主目标镜像，不做汇聚
+    ts = _plan([_t("A", full, True), _t("B", full, False)])
+    ok(ts[0]["mirror"] is True and ts[1]["mirror"] is False,
+       "整站表：只主目标镜像（老行为逐字节不变）")
+    ok(not ts[0].get("aggregate"), "整站表：不做站级汇聚（它自己带 P_LOAD）")
+
+    # ② 设备表：每台都镜像 + 主目标兼汇聚
+    ts = _plan([_t("A", pcs, True), _t("B", meter, False)])
+    ok(ts[0]["mirror"] is True and ts[1]["mirror"] is True,
+       "设备表：每台都镜像（掩码保证只写自己那份）")
+    ok(ts[0].get("aggregate") is True and not ts[1].get("aggregate"),
+       "设备表：只有主目标兼站级汇聚")
+    ok(ts[0].get("no_pv") is False, "组里有 P_PV → 不带 --agg-no-pv")
+
+    # ③ 整组都没有 P_PV（纯 IDC）→ --agg-no-pv
+    ts = _plan([_t("A", pcs, True), _t("B", meter_nopv, False)])
+    ok(ts[0].get("aggregate") is True and ts[0].get("no_pv") is True,
+       "组里没有 P_PV → 汇聚带 --agg-no-pv（否则永远等一个不存在的点）")
+
+    # ④ 单台：凑不出三项求和，不做汇聚（但主目标照旧镜像）
+    ts = _plan([_t("A", pcs, True)])
+    ok(not ts[0].get("aggregate"), "只有一台：不做汇聚（P_GRID/P_PV 没有来源）")
+    ok(ts[0]["mirror"] is True, "只有一台：镜像照旧")
+
+    # ⑤ 命令行真的带上了（决策要落到参数上，否则等于没算）
+    ts = _plan([_t("A", pcs, True), _t("B", meter_nopv, False)])
+    cmd0 = engine.LiveEngine._build_cmd("real", src, ts[0], 0.1, 100, 1000)
+    cmd1 = engine.LiveEngine._build_cmd("real", src, ts[1], 0.1, 100, 1000)
+    ok("--aggregate-station" in cmd0 and "--agg-no-pv" in cmd0,
+       "主目标的命令行带 --aggregate-station --agg-no-pv")
+    ok("--aggregate-station" not in cmd1, "其余台不带 --aggregate-station")
+    ok(cmd0.count("--mirror-rtdb") == 1 and cmd1.count("--mirror-rtdb") == 1,
+       "两台都带 --mirror-rtdb（且各一次）")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nPASS={_PASS}  FAIL={_FAIL}")
     return 0 if _FAIL == 0 else 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

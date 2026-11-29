@@ -98,8 +98,12 @@ public:
         return index != static_cast<std::size_t>(-1) &&
                rt_db_set_value(h_, index, value, quality);
     }
-    bool read(std::size_t index, double* out, long* quality = nullptr) const {
-        return ok() && rt_db_get_value(h_, index, out, quality, nullptr);
+    // ★ ts 可选：站级汇聚（StationAggregator）必须看时标。
+    //   只有品质位没有时标的话，「进程死了、最后一个值品质仍是 GOOD」
+    //   和「刚刚写过」在数据上不可区分 —— 那是本仓库反复踩过的坑。
+    bool read(std::size_t index, double* out, long* quality = nullptr,
+              struct timespec* ts = nullptr) const {
+        return ok() && rt_db_get_value(h_, index, out, quality, ts);
     }
     bool read_by_name(const char* point_id, double* out,
                       long* quality = nullptr) const {

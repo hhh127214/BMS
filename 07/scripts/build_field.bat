@@ -46,14 +46,25 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo === [3/4] 编译现场入口 main_field.exe ===
+echo === [3/5] build ems_rt_db_init.exe (RTDB initializer) ===
+REM  Resident by default (--once = build-and-exit). On Windows the shared
+REM  memory segment is a pagefile-backed mapping: the last handle closing
+REM  destroys it. An initializer that exits right away leaves nothing behind,
+REM  and the next rt_db_init() fails with "Shared memory not found".
+gcc -std=c11 -O2 -D__USE_MINGW_ANSI_STDIO=1 -DEMS_RT_DB_STANDALONE -I src\rtdb -I vendor\rt_db src\rtdb\ems_rt_db_setup.c build\ems_point_table.o build\rt_db_api.o -o build\ems_rt_db_init.exe
+if errorlevel 1 (
+    echo [FAIL] ems_rt_db_init.exe build failed
+    exit /b 1
+)
+
+echo === [4/5] 编译现场入口 main_field.exe ===
 g++ -std=c++17 -Wall -O2 -I src -I src\rtdb -I vendor\rt_db -I ..\04\src -I ..\05\src -I ..\06\src -I ..\08\src -I ..\13\src -I ..\21\src src\main_field.cpp build\rt_db_api.o build\ems_point_table.o -lws2_32 -o build\main_field.exe
 if errorlevel 1 (
     echo [FAIL] main_field.exe 编译失败
     exit /b 1
 )
 
-echo === [4/4] 编译演示程序 loop_demo.exe（等价性比对用）===
+echo === [5/5] 编译演示程序 loop_demo.exe（等价性比对用）===
 g++ -std=c++17 -Wall -O2 -I src -I ..\04\src -I ..\05\src -I ..\06\src -I ..\08\src -I src\rtdb src\main.cpp -o build\loop_demo.exe
 if errorlevel 1 (
     echo [FAIL] loop_demo.exe 编译失败
@@ -61,9 +72,11 @@ if errorlevel 1 (
 )
 
 echo.
-echo === 编译成功 ===
-echo   build\main_field.exe   现场入口（--device sim^|rtdb^|modbus^|dlt645，默认 sim） 
-echo   build\loop_demo.exe    演示程序
+echo === build OK ===
+echo   build\main_field.exe       field entry (--device sim^|rtdb^|modbus^|dlt645, default sim)
+echo                            +--aggregate-station = station P_LOAD writer
+echo   build\ems_rt_db_init.exe   RTDB initializer (resident; --once to exit)
+echo   build\loop_demo.exe        demo program
 echo.
 echo 下一步：scripts\build_test_field.bat  （单元测试 + 输出等价性判据）
 endlocal

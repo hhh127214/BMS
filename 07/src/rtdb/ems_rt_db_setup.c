@@ -174,13 +174,29 @@ bool ems_rt_db_setup(bool reset, bool* out_created) {
 
 // ---------------------------------------------------------------------
 // 单独的可执行入口（可选）：
-//   ems_rt_db_init.exe [--reset]
+//   ems_rt_db_init.exe [--reset] [--once]
+//
+// ★ 默认**常驻**（2026-11-30 改）。原来写完就 return 0 ——
+//   在 Windows 上等于段刚建好就被销毁（页面文件支撑的文件映射对象，
+//   最后一个句柄关闭即消失），下一个进程 rt_db_init() 立刻报
+//   "Shared memory not found"。表现是：初始化器"成功"了，采集进程却
+//   永远起不来，而两边都不报错。
+//   现场部署本来就要一个常驻的初始化器（WARN 文案里写的就是
+//   "确认 rtdb_initializer.exe 已常驻"），所以默认常驻；CI/脚本里
+//   只需要建段就走人的，加 --once。
 // ---------------------------------------------------------------------
 #ifdef EMS_RT_DB_STANDALONE
+#include <signal.h>
+
+static volatile sig_atomic_t g_stop = 0;
+static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
 int main(int argc, char** argv) {
     bool reset = false;
+    bool once  = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--reset") == 0) reset = true;
+        else if (strcmp(argv[i], "--once") == 0) once = true;
     }
     bool created = false;
     if (!ems_rt_db_setup(reset, &created)) {
@@ -189,6 +205,25 @@ int main(int argc, char** argv) {
     }
     printf("[ems_rt_db] ready: %zu points (%s)\n",
            (size_t)EMS_POINT_COUNT, created ? "created" : "opened");
+    fflush(stdout);
+
+    if (once) return 0;
+
+    // 常驻：本进程的存活句柄就是段的寿命。
+    // 不是"闲着没事"—— 关掉它，所有采集进程的镜像写入立刻全部失败。
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    printf("[ems_rt_db] 常驻中（Ctrl+C 退出）。本进程退出后共享内存段即销毁。\n");
+    fflush(stdout);
+    while (!g_stop) {
+#ifdef _WIN32
+        Sleep(200);
+#else
+        struct timespec ts = {0, 200 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+#endif
+    }
+    printf("[ems_rt_db] 退出。\n");
     return 0;
 }
 #endif

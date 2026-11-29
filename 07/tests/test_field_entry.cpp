@@ -453,10 +453,72 @@ static void test_f11_mirror_rtdb() {
     EXPECT(has(u, "--mirror-rtdb"));
 }
 
+// ---------------------------------------------------------------------
+// T-F12  站级汇聚：--aggregate-station 的三条组合约束
+//
+// 为什么单独测：它会**写** MEAS.P_LOAD，而那是闭环的负荷输入。开关配错
+// 有两种结局，两种都不报错：① 没开 → P_LOAD 恒 0，闭环拿 0 当负荷跑；
+// ② 开错（表里本来就有 P_LOAD）→ 两个进程写同一个点，谁后写谁赢。
+// 解析层能挡的是"明显配不通"的那些，运行期再由 main_field 查 is_mapped。
+// ---------------------------------------------------------------------
+static void test_f12_aggregate_station() {
+    std::cout << "\n[T-F12] --aggregate-station：默认关、必须与 --mirror-rtdb 同用\n";
+
+    // 默认关
+    P({});
+    EXPECT(g_ok);
+    EXPECT(!g_a.aggregate_station);
+    EXPECT(!g_a.agg_no_pv);
+
+    // 正规用法
+    P({"--device", "modbus", "--host", "10.0.0.7", "--mirror-rtdb",
+       "--aggregate-station"});
+    EXPECT(g_ok);
+    EXPECT(g_a.aggregate_station && g_a.mirror_rtdb);
+
+    // 只有汇聚没有镜像 → 没有写的地方（而且 07 也不许 rtdb 模式镜像）
+    P({"--device", "modbus", "--host", "10.0.0.7", "--aggregate-station"});
+    EXPECT(!g_ok);
+    EXPECT(has(g_err, "--mirror-rtdb"));
+
+    // --agg-no-pv 同理：它只影响汇聚，单独给就是没意义
+    P({"--device", "modbus", "--host", "10.0.0.7", "--agg-no-pv"});
+    EXPECT(!g_ok);
+
+    // --agg-stale 单独给 = 用户以为设了新鲜度，实际没开汇聚 —— 必须拒，
+    // 不能"收了参数但不用"（现场会以为生效了）
+    P({"--device", "modbus", "--host", "10.0.0.7", "--mirror-rtdb", "--agg-stale", "3"});
+    EXPECT(g_ok);            // 与镜像同用：允许（等价于先设阈值，之后再加汇聚）
+    EXPECT(g_a.agg_stale_s == 3.0);
+
+    P({"--device", "modbus", "--host", "10.0.0.7", "--agg-stale", "3"});
+    EXPECT(!g_ok);           // 没有镜像 → 拒
+
+    // 取值范围：0.1 .. 3600 s。0 会把任何抖动都判成陈旧
+    P({"--device", "modbus", "--host", "10.0.0.7", "--mirror-rtdb",
+       "--aggregate-station", "--agg-stale", "0"});
+    EXPECT(!g_ok);
+    P({"--device", "modbus", "--host", "10.0.0.7", "--mirror-rtdb",
+       "--aggregate-station", "--agg-stale", "7200"});
+    EXPECT(!g_ok);
+
+    // 无光伏站：P_LOAD = P_GRID + P_BAT
+    P({"--device", "modbus", "--host", "10.0.0.7", "--mirror-rtdb",
+       "--aggregate-station", "--agg-no-pv"});
+    EXPECT(g_ok);
+    EXPECT(g_a.agg_no_pv);
+
+    // 帮助文本要有
+    const std::string u = field::usage_text("main_field.exe");
+    EXPECT(has(u, "--aggregate-station"));
+    EXPECT(has(u, "--agg-stale"));
+    EXPECT(has(u, "--agg-no-pv"));
+}
+
 // =====================================================================
 int main() {
     std::cout << "=========================================================\n"
-              << " 07/ 现场进程入口单元测试（T-F1 ~ T-F11）\n"
+              << " 07/ 现场进程入口单元测试（T-F1 ~ T-F12）\n"
               << "=========================================================\n";
 
     test_f1_defaults();
@@ -470,6 +532,7 @@ int main() {
     test_f9_record();
     test_f10_dlt645();
     test_f11_mirror_rtdb();
+    test_f12_aggregate_station();
 
     std::cout << "\n=========================================\n"
               << " PASS=" << g_pass << "  FAIL=" << g_fail << "\n"

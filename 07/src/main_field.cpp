@@ -49,6 +49,7 @@
 
 #include "rtdb_device_io.h"      // 07/src/rtdb  共享内存实时库适配器
 #include "rtdb_mirror.h"         // 07/src/rtdb  采集值 → 实时库镜像（上端 104 的数据源）
+#include "station_aggregator.h"  // 07/src/rtdb  站级汇聚（P_LOAD = P_GRID+P_PV+P_BAT）
 
 #include <chrono>
 #include <cstdint>
@@ -111,7 +112,8 @@ void print_limits(const DeviceLimits& l) {
 //   ★ 本函数**不创建 EmsRuntime** —— 这是"不下发指令"的结构性保证，
 //     不是靠 if 判断拦住的。runtime 不存在，就没有任何写设备的调用点。
 // ---------------------------------------------------------------------
-int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr) {
+int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr,
+                  StationAggregator* agg = nullptr) {
     const int steps = a.steps_or(10);
     std::printf("\n---- 只读巡检：%d 拍 × %.3f s ----\n", steps, a.dt);
     std::printf("  适配器   : %s\n", io.name());
@@ -215,6 +217,12 @@ int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
             mir->publish(ms, nullptr, st, lim_cache);
         }
 
+        // ---- 站级汇聚（--aggregate-station）----
+        //   ★ 与上面那段**独立**：这里读的是 RT_DB 里别的进程写的 P_GRID / P_PV /
+        //     P_BAT，不是本进程刚采的这台设备。所以本进程自己读失败（r == false）
+        //     也照样走 —— 除非它确实是那三路之一，那就会因为时标停住而降级。
+        if (agg != nullptr) agg->step(unix_now());
+
         if (i == 0) {
             DeviceLimits lim;
             io.read_limits(lim);
@@ -239,6 +247,13 @@ int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
                     mir->is_open() ? "已写入 MEAS/STA/CFG（不写 CMD）" : "未接通",
                     ms.steps, ms.wrote, ms.failed);
     }
+    if (agg != nullptr) {
+        const StationAggregator::Stats& as = agg->stats();
+        std::printf("  站级汇聚  : %ld 拍 · 算出 %ld · 降级 %ld（其中未算出过 %ld）"
+                    " · 最近值 %.2f kW · %s\n",
+                    as.steps, as.published, as.degraded, as.skipped,
+                    agg->last_value(), agg->last_reason().c_str());
+    }
     if (a.verbose) {
         const DeviceActuals ac = io.read_actuals();
         std::printf("  实际值   : P_bat %.2f kW | P_grid %.2f kW | SOC %.4f | 温度 %.2f ℃\n",
@@ -256,7 +271,8 @@ int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
 // ---------------------------------------------------------------------
 // 闭环控制（会真的下发指令）
 // ---------------------------------------------------------------------
-int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr) {
+int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr,
+                  StationAggregator* agg = nullptr) {
     const int steps = a.steps_or(6000);
 
     // ---- 预读体检：读不到就不许下发 ----
@@ -352,6 +368,13 @@ int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
             mir->publish(ms, &mc, io.read_status(), rt.device_limits());
         }
 
+        // ---- 站级汇聚 ----
+        //   放在本拍镜像**之后**：本进程若正是三路中的某一路，先把本拍的真值
+        //   写进去，汇聚器紧接着读到的就是这一拍（而不是上一拍）。
+        //   ★ 顺序反过来会让 P_LOAD 恒定慢一拍，而慢一拍在负荷突变时就是
+        //     一个 P_BAT 指令的相位差 —— 这种偏差在曲线上看不出来。
+        if (agg != nullptr) agg->step(unix_now());
+
         if (i + 1 < steps) {
             std::this_thread::sleep_until(
                 t_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -366,6 +389,13 @@ int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
         std::printf("  实时库镜像: %s —— %ld 拍 · 写入 %ld 点 · 失败 %ld\n",
                     mir->is_open() ? "已写入 MEAS/STA/CFG + CMD" : "未接通",
                     ms.steps, ms.wrote, ms.failed);
+    }
+    if (agg != nullptr) {
+        const StationAggregator::Stats& as = agg->stats();
+        std::printf("  站级汇聚  : %ld 拍 · 算出 %ld · 降级 %ld（其中未算出过 %ld）"
+                    " · 最近值 %.2f kW · %s\n",
+                    as.steps, as.published, as.degraded, as.skipped,
+                    agg->last_value(), agg->last_reason().c_str());
     }
     return 0;
 }
@@ -445,7 +475,46 @@ int run_modbus(const field::Args& a) {
         }
     }
 
-    return a.control ? drive_control(io, a, m) : drive_inspect(io, a, m);
+    // ---- 站级汇聚（--aggregate-station）----
+    //   ★ 唯一写入者纪律：本表若已绑定 MEAS.P_LOAD，本进程自己就是 P_LOAD 的
+    //     来源，再开汇聚就是"两个进程写同一个点、谁后写谁赢"—— 拒绝启动。
+    //     这一条不是保险，是**结构性**的：设备级表（PCS/PV/电表）都不会绑 P_LOAD，
+    //     整站 32 点表一定会绑 —— 于是"该开的没开 / 不该开的开了"两种情况
+    //     都不会静默通过。
+    StationAggregator agg;
+    StationAggregator* aggp = nullptr;
+    if (a.aggregate_station) {
+        // ★ 先判"该不该开"（配置错误），再判"开不开得起来"（RT_DB 在不在）。
+        //   顺序反了的话，段没起时给出的提示是"先起初始化器"，而真正的问题
+        //   是这张表根本不该开汇聚 —— 人会照着提示去起初始化器，然后还是错。
+        if (modbus::is_mapped(EMS_P_LOAD)) {
+            std::printf("\n[FAIL] 本点表**已经绑定了 MEAS.P_LOAD**，不能再兼任站级汇聚。\n"
+                        "  为什么拒：一个值只该有一个写入者。本表带 P_LOAD 说明它就是"
+                        "这个点的来源，\n"
+                        "  再加汇聚会出现两个进程写同一个点 —— 谁后写谁赢，而两边都不报错。\n"
+                        "  处置：① 按台采集（每台一份设备表，都不含 P_LOAD），只让其中一台带\n"
+                        "           --aggregate-station；或 ② 去掉 --aggregate-station。\n");
+            return 3;
+        }
+        if (m == nullptr) {
+            std::printf("\n[FAIL] --aggregate-station 需要实时库镜像已接通，"
+                        "但 --mirror-rtdb 打不开 RT_DB。\n"
+                        "  处置：先起 rtdb_initializer（07\\build\\ems_rt_db_init.exe），"
+                        "再重启本进程。\n");
+            return 3;
+        }
+        StationAggregator::Config ac;
+        ac.stale_s = a.agg_stale_s;
+        ac.has_pv  = !a.agg_no_pv;
+        agg.set_config(ac);
+        agg.attach(mir.handle());
+        aggp = &agg;
+        std::printf("  站级汇聚 : %s\n", agg.describe().c_str());
+        std::printf("             ★ 本进程是 MEAS.P_LOAD 的**唯一写入者**"
+                    "（其余设备进程都不绑这个点）\n");
+    }
+
+    return a.control ? drive_control(io, a, m, aggp) : drive_inspect(io, a, m, aggp);
 }
 
 // ---------------------------------------------------------------------
