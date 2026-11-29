@@ -1651,11 +1651,70 @@ t.head('[N] renderPage 静默刷新');
        '★ 模板库弹层真调拼装，并画出「已接入 / 未接入 / 冲突」32 行对账');
   t.ok(pagesCode.includes('不建台、不改设备点表；未接入的点不补 0'),
        '★ 拼装视图标明"只读对账、不落盘"——不能让人以为点已真接上');
-  t.ok(pagesCode.includes("(t.role || 'station') === 'station'")
+  // v1.12 起采集侧能收子集表，建台下拉**不再按 station 过滤** ——
+  // 以前过滤是因为「C++ 硬锁 32 行、稀疏档选了必失败」，那个前提已不存在。
+  // （模板库列表那处 station 判定仍在，它是"打标"不是"过滤"，别一起抹掉。）
+  t.ok(pagesCode.includes('const buildable = (tr.templates || []);')
+       && pagesCode.includes('ROLE_TEXT')
        && pagesCode.includes('buildable.forEach'),
-       '★ 建台下拉按 station 过滤（断言打在过滤表达式上，注释写同样的话不算）');
-  t.ok(pagesCode.includes("'完整表 · 可建台' : '稀疏档 · 需拼装'"),
-       '★ 模板库列表给稀疏档打标，不让人拿 2~10 行去建 32 行台');
+       '★ 建台下拉列出全部角色（不再只列站级整表；子集表已可建台）');
+  // v1.12 起稀疏档可直接建台（采集侧已能收子集表），所以打标从
+  // 「完整表 · 可建台 / 稀疏档 · 需拼装」改成「站级整表 / 设备档」——
+  // "需拼装"这句话现在会误导人以为 19 行的 PCS 档还不能用。
+  t.ok(pagesCode.includes("'站级整表' : '设备档（子集表）'")
+       && !pagesCode.includes('稀疏档 · 需拼装'),
+       '★ 模板库打标不再说"稀疏档需拼装"（子集表已可直接建台）');
+
+  /* ---- v1.12：点表预检必须接受「少于 32 行」 ----
+     这是这次改动最容易做错的地方：把行数当事后校验、或继续拿 names[i]
+     比点名，都会让 19 行的华为 PCS 表在界面上被挡掉（而后端已经收）。
+     判据打在**真跑那个函数**上，不是扫文本。 */
+  {
+    const a = pagesCode.indexOf('const PM_TABLES = [');
+    // ★ 锚点用「函数声明」而不是注释头：pagesCode 是 stripComments 之后的，
+    //   拿 `/* 点表 CSV 解析` 当上界会 indexOf 到 -1，切片为空、测试假红。
+    const b = pagesCode.indexOf('function pmParseCsv');
+    let check = null;
+    if (a >= 0 && b > a) {
+      try {
+        check = new Function(pagesCode.slice(a, b) + '\nreturn pmRowCheck;')();
+      } catch (e) { check = null; }
+    }
+    t.ok(typeof check === 'function',
+         '★ pmRowCheck 能独立执行（切出来那段不依赖页面其它东西）');
+    if (typeof check === 'function') {
+      const vocab = ['MEAS.P_BAT', 'MEAS.SOC', 'CMD.P_BAT', 'CMD.P_UPPER', 'CMD.P_LOWER'];
+      const rows = [
+        { name: 'MEAS.P_BAT', table: 'IR', address: '32080', encoding: 'f32',
+          word_order: 'low', scale: '0', writable: 'ro' },
+        { name: 'MEAS.SOC', table: 'IR', address: '32463', encoding: 'u16',
+          word_order: 'high', scale: '10000', writable: 'ro' },
+      ];
+      t.eq(rows.map((r, i) => check(r, i, rows, vocab)).filter(Boolean).length, 0,
+           '★ 2 行子集表预检通过（行数不再是判据）');
+      const dup = rows.concat([Object.assign({}, rows[0])]);
+      t.ok(!!check(dup[2], 2, dup, vocab),
+           '★ 同一点名出现两次被拦（否则两行抢一个站级槽位）');
+      const alien = [{ name: 'MEAS.R_INS', table: 'IR', address: '1', encoding: 'f32',
+                       word_order: 'low', scale: '0', writable: 'ro' }];
+      t.ok(!!check(alien[0], 0, alien, vocab), '★ 自造点名被拦（索引无处可对）');
+      const rw = [{ name: 'MEAS.P_BAT', table: 'IR', address: '1', encoding: 'f32',
+                    word_order: 'low', scale: '0', writable: 'rw' }];
+      t.ok(!!check(rw[0], 0, rw, vocab),
+           '★ 只读段标 rw 仍被拦（这条不能跟着行数一起放松）');
+    }
+  }
+
+  /* ---- v1.12：批量套用（同型号多台实例化）----
+     后端有接口不算交付：用户点不到入口，功能等于不存在。
+     而且"逐台成功/失败"必须显示 —— 十台套九台显示成全部成功是最坏的假象。 */
+  t.ok(apiJs.includes('applyTemplateBatch:'),
+       '前端封装了批量套用接口（只后端有 = 用户只能手搓 curl）');
+  t.ok(pagesCode.includes("text: '批量套用'")
+       && pagesCode.includes('API.applyTemplateBatch('),
+       '★ 模板库每行有「批量套用」入口且真调接口');
+  t.ok(pagesCode.includes('成功 ${okN} 台 · 失败 ${badN} 台'),
+       '★ 结果逐台说清成功/失败（部分成功不许显示成全部成功）');
 
   // ---- v1.12：PDF → 点表向导。后端有接口不算交付，前端必须真有按钮和六步 ----
   ['p2mUpload:', 'p2mSession:', 'p2mExtract:', 'p2mQc:', 'p2mSkeleton:',
@@ -1671,9 +1730,9 @@ t.head('[N] renderPage 静默刷新');
   ['API.p2mUpload(', 'API.p2mExtract(', 'API.p2mQc(', 'API.p2mSkeleton(',
    'API.p2mTemplate(', 'API.createTemplate('].forEach(k =>
     t.ok(pagesCode.includes(k), '★ 向导真调：' + k));
-  t.ok(pagesCode.includes('固定 32 行，行序即索引，不能增删换序')
+  t.ok(pagesCode.includes('站级点名固定 32 个（索引由点名决定，不是行号）')
        && pagesCode.includes('未勾选的不进模板、不补 0'),
-       '★ 映射步骤把 32 行硬约束和"未接入不补 0"写在用户看得见的地方');
+       '★ 映射步骤写明「点名定索引、勾几行出几行」，且未接入不补 0');
   t.ok(pagesCode.includes('cand_addr') && pagesCode.includes('checked 仍需逐行人工确认'),
        '★ 候选地址只填不自动确认 —— 猜错的表现是数挂在错点上');
   t.ok(pagesCode.includes('wz.candidates = sk.candidates')

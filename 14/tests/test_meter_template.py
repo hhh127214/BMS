@@ -291,6 +291,60 @@ def main():
     except metertpl.MeterTplError as e:
         ok(e.status == 404, f"拼装缺模板 → 404（实得 {e.status}）")
 
+    # ---------------- T7 批量套模板（同型号多台实例化） ----------------
+    print("\n[T7] 批量套模板：一款型号一次落到多台")
+    for did in ("DEV-PCS-A", "DEV-PCS-B"):
+        api.h_device_create(conn, {}, {"device_id": did, "device_type": "METER"},
+                            {"username": "tester"}, {})
+    n_expect = len(metertpl.points_for_device(conn, "sfere_ps19_m"))
+    act = pointmap.active_path()
+    if os.path.isfile(act):
+        os.remove(act)
+
+    code_b, out_b = api.h_template_apply_batch(
+        conn, {}, {"device_ids": ["DEV-PCS-A", "DEV-PCS-B", "DEV-NO-SUCH"]},
+        {"username": "tester"}, {"template_id": "sfere_ps19_m"})
+    ok(code_b == 200 and len(out_b["applied"]) == 2 and len(out_b["failed"]) == 1,
+       f"2 台成功 + 1 台不存在被逐台记账（实得 "
+       f"{len(out_b['applied'])}/{len(out_b['failed'])}）")
+    ok(out_b["failed"][0]["status"] == 404,
+       "打错设备号 → 逐台 404，不把已成功的台一起回滚")
+    for did in ("DEV-PCS-A", "DEV-PCS-B"):
+        n = emsdb.query_value(conn, "SELECT COUNT(*) FROM device_point_map"
+                                    " WHERE device_id = ?", (did,), 0)
+        ok(n == n_expect, f"{did} 点表 {n_expect} 行（实得 {n}）")
+        ok(os.path.isfile(pointmap.device_path(did)),
+           f"{did} 的 <设备号>.csv 已落盘（端侧逐台读它）")
+    ok(not os.path.isfile(act),
+       "多台批量**不写** active.csv（写谁都会让它变成「最后一台」）")
+    ok(out_b["active_written"] is False, "响应里明说 active.csv 没写")
+
+    # 单台批量 → 仍写 active.csv（单设备部署的回落表靠它）
+    api.h_template_apply_batch(conn, {}, {"device_ids": ["DEV-PCS-A"]},
+                               {"username": "tester"},
+                               {"template_id": "sfere_ps19_m"})
+    ok(os.path.isfile(act), "单台批量写 active.csv")
+
+    # 重复设备号必须拒（同一台套两次 = 白写一遍库）
+    try:
+        api.h_template_apply_batch(conn, {}, {"device_ids": ["DEV-PCS-A", "DEV-PCS-A"]},
+                                   {"username": "tester"},
+                                   {"template_id": "sfere_ps19_m"})
+        ok(False, "重复设备号应被拒")
+    except api.ApiError as e:
+        ok(e.status == 400, f"重复设备号 → 400（实得 {e.status}）")
+
+    # 点表 GET 必须带回**基线词表**（前端拿它判点名合法性）。
+    # 判据用的是 3 行稀疏表：词表若跟着 rows 走，这里只有 3 个点，
+    # 导入 19 行 PCS 表时前端就会把合法点名判成"不在表里"。
+    code_pm, pm_out = api.h_point_map(conn, {}, {}, {"username": "tester"},
+                                      {"device_id": "DEV-SPARSE"})
+    vocab = pm_out.get("vocabulary") or []
+    ok(code_pm == 200 and len(vocab) == 32,
+       f"点表 GET 带回基线词表 32 个（实得 {len(vocab)}）")
+    ok("MEAS.P_BAT" in vocab,
+       "词表是基线全集，不是本表现有行（3 行表里也能判 19 行表点名合法）")
+
     shutil.rmtree(tmp, ignore_errors=True)
     print(f"\nPASS={_PASS}  FAIL={_FAIL}")
     return 0 if _FAIL == 0 else 1

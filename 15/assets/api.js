@@ -163,6 +163,12 @@ const API = (() => {
     pointsFromTemplate: (id, tid) =>
       post(`/api/devices/${encodeURIComponent(id)}/point-map/from-template`,
            { template_id: tid }),
+    // 同型号批量实例化（v1.12）：一款型号一次落到多台，逐台各自原子。
+    // 返回 {applied[], failed[], active_written} —— 前端必须把 failed 说出来，
+    // 否则"十台套了九台"会显示成全部成功。
+    applyTemplateBatch: (tid, ids) =>
+      post(`/api/meter-templates/${encodeURIComponent(tid)}/apply`,
+           { device_ids: ids }),
     pointMap:        (id)        => get(`/api/devices/${encodeURIComponent(id)}/point-map`),
     savePointMap:    (id, rows)  => put(`/api/devices/${encodeURIComponent(id)}/point-map`, { rows }),
     saveConn:        (id, body)  => put(`/api/devices/${encodeURIComponent(id)}/conn`, body),

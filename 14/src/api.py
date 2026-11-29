@@ -1161,6 +1161,18 @@ def _pm_summary(rows: list[dict]) -> dict:
     return pointmap.summary(rows)
 
 
+def _pm_vocabulary(rows: list[dict]) -> list[str]:
+    """基线词表（站级点名全集）。基线文件缺失时退回本表点名。
+
+    为什么不让它把 GET 打成 500：读点表是"看一眼这台配成什么样"的动作，
+    基线文件不在是**部署问题**，该在保存时由 validate() 报，而不是让整页读不出来。
+    """
+    try:
+        return [r["name"] for r in pointmap.read_baseline()]
+    except pointmap.PointMapError:
+        return [r["name"] for r in rows]
+
+
 # ---------------------------------------------------------------------
 # 接入参数落盘（配置通道②）—— 文件与库同生共死
 #
@@ -1262,6 +1274,11 @@ def h_point_map(conn, query, body, user, params) -> tuple[int, dict]:
         "source": source,
         "columns": pointmap.COLS,
         "rows": rows,
+        # ★ 基线词表（站级 32 个点名，按槽位顺序）。给前端判"这一行的点名
+        #   合不合法"用 —— 以前前端拿**现有行**当词表，等于把"32 行"这条
+        #   旧契约又抄了一遍：19 行的 PCS 表一导入就被判成"行数不对"。
+        #   校验的权威仍在服务端 validate()，这里只是让界面先说人话。
+        "vocabulary": _pm_vocabulary(rows),
         "summary": _pm_summary(rows),
         "conn": c,
         "path": target,
@@ -2858,6 +2875,42 @@ def h_meter_template_delete(conn, query, body, user, params) -> tuple[int, dict]
     return 200, {"ok": True, "deleted": info} 
 
 
+def _apply_tpl_rows(conn, did: str, tid: str, rows: list[dict], who: str,
+                    now: str, make_active: bool = True) -> dict:
+    """把一份模板点表落到**一台**设备（落盘 + 写库，两者同生共死）。
+
+    抽出来是因为"单台重建"和"批量套用"必须走同一条路：
+    两条实现一旦分叉，就会出现"批量套的能读、单台套的读不了"这种最难查的差。
+    """
+    target = pointmap.device_path(did)
+    prev = _file_snapshot((target, pointmap.active_path(),
+                           connconf.conn_path_for(did)))
+    c = _conn_row(conn, did) or {}
+    try:
+        saved = pointmap.save(did, rows, {
+            "device_id": did,
+            "host": c.get("host") or "-",
+            "port": c.get("port") or "-",
+            "unit_id": c.get("unit_id") or "-",
+            "saved_at": now, "username": who + f"（模板 {tid}）",
+        }, make_active=make_active)
+        conn.execute("DELETE FROM device_point_map WHERE device_id = ?", (did,))
+        emsdb.executemany(conn, pointmap.DB_INSERT_SQL,
+                          pointmap.to_db_rows(did, rows))
+        conn.execute(
+            "UPDATE device_conn SET point_map_path = ?, point_map_rows = ?,"
+            " point_map_saved_at = ?, updated_at = ? WHERE device_id = ?",
+            (saved["path"], len(rows), now, now, did))
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        _file_restore(prev)
+        if isinstance(e, ApiError):
+            raise
+        raise ApiError(f"按模板重建点表失败，已整体回滚：{e}", 500)
+    return saved
+
+
 def h_device_points_from_template(conn, query, body, user, params) -> tuple[int, dict]:
     """POST /api/devices/<id>/point-map/from-template —— 按模板重建这台设备的点表。
 
@@ -2878,36 +2931,74 @@ def h_device_points_from_template(conn, query, body, user, params) -> tuple[int,
 
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     who = user["username"] if user else "-"
-    target = pointmap.device_path(did)
-    prev = _file_snapshot((target, pointmap.active_path(),
-                           connconf.conn_path_for(did)))
-    try:
-        saved = pointmap.save(did, rows, {
-            "device_id": did,
-            "host": (_conn_row(conn, did) or {}).get("host") or "-",
-            "port": (_conn_row(conn, did) or {}).get("port") or "-",
-            "unit_id": (_conn_row(conn, did) or {}).get("unit_id") or "-",
-            "saved_at": now, "username": who + f"（模板 {tid}）",
-        })
-        conn.execute("DELETE FROM device_point_map WHERE device_id = ?", (did,))
-        emsdb.executemany(conn, pointmap.DB_INSERT_SQL,
-                          pointmap.to_db_rows(did, rows))
-        conn.execute(
-            "UPDATE device_conn SET point_map_path = ?, point_map_rows = ?,"
-            " point_map_saved_at = ?, updated_at = ? WHERE device_id = ?",
-            (saved["path"], len(rows), now, now, did))
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        _file_restore(prev)
-        if isinstance(e, ApiError):
-            raise
-        raise ApiError(f"按模板重建点表失败，已整体回滚：{e}", 500)
+    saved = _apply_tpl_rows(conn, did, tid, rows, who, now)
 
     auth.audit(conn, who, "point_map_from_template", did,
                f"template={tid} rows={len(rows)}")
     return 200, {"ok": True, "saved": saved, "template_id": tid,
                  "rows": len(rows), "summary": _pm_summary(rows)}
+
+
+def h_template_apply_batch(conn, query, body, user, params) -> tuple[int, dict]:
+    """POST /api/meter-templates/<id>/apply —— 同型号一次套到多台设备。
+
+    行业里的「同型号设备套模板批量实例化」就是这一步。两条纪律：
+
+      ① **每台各自原子**。某台失败不影响已成功的台（批量里"全有或全无"
+         会让一台的设备号写错就把另外九台一起回滚，现场更愿意逐台看结果）。
+         但**不允许部分成功却只说成功** —— 响应里 applied / failed 分开列。
+      ② **active.csv 只在单台时写**。它是"单设备部署"的回落表；
+         批量时写谁都会让 active.csv 变成"最后一台"，
+         而那个文件被 13/ 当成整站默认表读 —— 比不写危险。
+         多台场景端侧读的是各自的 `<设备号>.csv`（engine 逐台给 --conn/--point-map）。
+    """
+    import metertpl
+    tid = params["template_id"]
+    raw = body.get("device_ids")
+    if not isinstance(raw, list) or not raw:
+        raise ApiError("需要 device_ids（设备号数组，至少一台）", 400)
+    ids = [str(x).strip() for x in raw if str(x).strip()]
+    if not ids:
+        raise ApiError("device_ids 里没有有效设备号", 400)
+    if len(set(ids)) != len(ids):
+        raise ApiError("device_ids 里有重复设备号（同一台会被套两次）", 400)
+
+    try:
+        rows = metertpl.points_for_device(conn, tid)
+    except metertpl.MeterTplError as e:
+        raise ApiError(e.message, e.status)
+
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    who = user["username"] if user else "-"
+    single = len(ids) == 1
+
+    applied, failed = [], []
+    for did in ids:
+        try:
+            _device_or_404(conn, did)
+            saved = _apply_tpl_rows(conn, did, tid, rows, who, now,
+                                    make_active=single)
+            applied.append({"device_id": did, "rows": len(rows),
+                            "path": saved["path"]})
+        except ApiError as e:
+            # 逐台失败不中断：**设备号打错**是最常见的输入错误，
+            # 不能让它把另外九台的正确操作一起撤掉。
+            failed.append({"device_id": did, "status": e.status,
+                           "message": e.message})
+        except Exception as e:  # 落盘/写库的硬错误也要逐台记账，不能吞
+            failed.append({"device_id": did, "status": 500,
+                           "message": f"{type(e).__name__}: {e}"})
+
+    auth.audit(conn, who, "template_apply_batch", tid,
+               f"applied={len(applied)} failed={len(failed)} rows={len(rows)}")
+    return 200, {
+        "ok": not failed,
+        "template_id": tid,
+        "rows": len(rows),
+        "applied": applied,
+        "failed": failed,
+        "active_written": single,
+    }
 
 
 # ---------------------------------------------------------------------
@@ -3379,6 +3470,10 @@ ROUTES: list[Route] = [
      h_meter_templates_assemble, "viewer"),
     ("POST", re.compile(r"/api/meter-templates/import"),
      h_meter_template_import, "operator"),
+    # 批量套用：同型号一次落到多台（全站路由都是 fullmatch，位置无所谓，
+    # 放这里只是跟模板那几条挨着，方便对照）
+    ("POST", re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)/apply"),
+     h_template_apply_batch, "operator"),
     ("GET",  re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)"),
      h_meter_template, "viewer"),
     ("PUT",  re.compile(r"/api/meter-templates/(?P<template_id>[\w\-]+)"),

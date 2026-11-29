@@ -139,6 +139,23 @@ public:
     void   set_soh(double v) { soh_ = v; }
 
     // =================================================================
+    // v1.12 设备级点表：本表绑定了哪些站级点
+    // =================================================================
+    //   flags 下标 = EMS_* 枚举（0..EMS_EXT_BEGIN-1），true = 这张表有这个点。
+    //   不调用 = 全发 —— 整站 32 点表的老行为，一个字节不变。
+    //
+    //   ★ 为什么必须门控：一台 PCS 的设备表里没有 MEAS.P_PV / MEAS.P_GRID，
+    //     以前无条件写，就会把光伏进程刚写进去的真值覆盖成 0。
+    //     多进程各自写全 7 个站级量时，**谁后写谁赢**，而且看起来一切正常。
+    void set_mapped(const bool* flags, std::size_t n) {
+        masked_ = true;
+        for (std::size_t i = 0; i < kPublishPoints; ++i) {
+            pub_[i] = (i < n) ? flags[i] : false;
+        }
+    }
+    bool masked() const { return masked_; }
+
+    // =================================================================
     // 每拍发布
     // =================================================================
     // ★ 调用方必须保证「这一拍真的读到了」（read_snapshot 返回 true）。
@@ -152,18 +169,22 @@ public:
         // 用 NT 而不是 IV：值仍然是真的，只是"别据以决策"。
         const long q = st.data_valid ? rtdb_quality::kGood : rtdb_quality::kUncertain;
 
-        put(EMS_P_LOAD, s.p_load, q);
-        put(EMS_P_PV,   s.p_pv, q);
-        put(EMS_P_BAT,  s.p_bat, q);
-        put(EMS_P_GRID, s.p_grid, q);
-        put(EMS_SOC,    s.soc, q);
-        put(EMS_T_C,    s.t_c, q);
-        put(EMS_SOH,    s.soh, q);
+        // ★ v1.12：只写**本表绑定到的点**。
+        //   设备级点表下，一台 PCS 的表里没有 MEAS.P_PV / MEAS.P_GRID，
+        //   无条件写就会把它们写成 0 —— 而那是光子进程刚写进去的真值。
+        //   整站 32 点表（默认掩码全开）行为逐位不变。
+        if (publishes(EMS_P_LOAD))  put(EMS_P_LOAD, s.p_load, q);
+        if (publishes(EMS_P_PV))    put(EMS_P_PV,   s.p_pv, q);
+        if (publishes(EMS_P_BAT))   put(EMS_P_BAT,  s.p_bat, q);
+        if (publishes(EMS_P_GRID))  put(EMS_P_GRID, s.p_grid, q);
+        if (publishes(EMS_SOC))     put(EMS_SOC,    s.soc, q);
+        if (publishes(EMS_T_C))     put(EMS_T_C,    s.t_c, q);
+        if (publishes(EMS_SOH))     put(EMS_SOH,    s.soh, q);
 
         if (cmd != nullptr) {
-            put(EMS_CMD_P_BAT,   cmd->p_bat);
-            put(EMS_CMD_P_UPPER, cmd->p_upper);
-            put(EMS_CMD_P_LOWER, cmd->p_lower);
+            if (publishes(EMS_CMD_P_BAT))   put(EMS_CMD_P_BAT,   cmd->p_bat);
+            if (publishes(EMS_CMD_P_UPPER)) put(EMS_CMD_P_UPPER, cmd->p_upper);
+            if (publishes(EMS_CMD_P_LOWER)) put(EMS_CMD_P_LOWER, cmd->p_lower);
         }
 
         publish_sta(st, lim);
@@ -187,31 +208,38 @@ private:
     //   "通信断了"本身就是真实值，不能因为通信断了把它标成不可信。
     // =================================================================
     void publish_sta(const DeviceStatus& st, const DeviceLimits& lim) {
-        put(EMS_STA_BMS,   st.bms_comm_ok ? 1.0 : 0.0);
-        put(EMS_STA_PCS,   st.pcs_comm_ok ? 1.0 : 0.0);
-        put(EMS_STA_METER, st.meter_comm_ok ? 1.0 : 0.0);
-        put(EMS_STA_FAULT, st.pcs_fault ? 1.0 : 0.0);
-        put(EMS_STA_OFFLINE, st.device_offline ? 1.0 : 0.0);
-        put(EMS_STA_VALID,   st.data_valid ? 1.0 : 0.0);
+        if (publishes(EMS_STA_BMS))   put(EMS_STA_BMS,   st.bms_comm_ok ? 1.0 : 0.0);
+        if (publishes(EMS_STA_PCS))   put(EMS_STA_PCS,   st.pcs_comm_ok ? 1.0 : 0.0);
+        if (publishes(EMS_STA_METER)) put(EMS_STA_METER, st.meter_comm_ok ? 1.0 : 0.0);
+        if (publishes(EMS_STA_FAULT)) put(EMS_STA_FAULT, st.pcs_fault ? 1.0 : 0.0);
+        if (publishes(EMS_STA_OFFLINE)) put(EMS_STA_OFFLINE, st.device_offline ? 1.0 : 0.0);
+        if (publishes(EMS_STA_VALID))   put(EMS_STA_VALID,   st.data_valid ? 1.0 : 0.0);
 
         // BMS 安全位：每拍显式写（点表注释里的现场硬要求）。
         // "不支持就不写"在这里不成立 —— 不写与写 0 不可区分，而写 0 是"允许"。
-        put(EMS_STA_BMS_CHG_FORBID, lim.bms_chg_forbidden ? 1.0 : 0.0);
-        put(EMS_STA_BMS_DIS_FORBID, lim.bms_dis_forbidden ? 1.0 : 0.0);
+        // ★ 但前提是**这张表里有这两个点**：设备级表里没有它时，写 0 就是
+        //   假冒"BMS 允许充放"，比不写危险得多。所以照旧按掩码门控。
+        if (publishes(EMS_STA_BMS_CHG_FORBID)) put(EMS_STA_BMS_CHG_FORBID, lim.bms_chg_forbidden ? 1.0 : 0.0);
+        if (publishes(EMS_STA_BMS_DIS_FORBID)) put(EMS_STA_BMS_DIS_FORBID, lim.bms_dis_forbidden ? 1.0 : 0.0);
     }
 
     // =================================================================
     // 配置（CFG）—— 只写设备侧能给的那 6 点，其余保留初始化器初值
     // =================================================================
     void publish_cfg(const DeviceLimits& lim) {
-        put(EMS_CFG_MAX_CHG,     lim.pcs_rated_chg_kw);
-        put(EMS_CFG_MAX_DIS,     lim.pcs_rated_dis_kw);
-        put(EMS_CFG_BMS_CHG_LIM, lim.bms_chg_limit_kw);
-        put(EMS_CFG_BMS_DIS_LIM, lim.bms_dis_limit_kw);
-        put(EMS_CFG_TR_KVA,      lim.transformer_capacity_kw);
-        put(EMS_CFG_D_TARGET,    lim.d_target_kw);
+        if (publishes(EMS_CFG_MAX_CHG))     put(EMS_CFG_MAX_CHG,     lim.pcs_rated_chg_kw);
+        if (publishes(EMS_CFG_MAX_DIS))     put(EMS_CFG_MAX_DIS,     lim.pcs_rated_dis_kw);
+        if (publishes(EMS_CFG_BMS_CHG_LIM)) put(EMS_CFG_BMS_CHG_LIM, lim.bms_chg_limit_kw);
+        if (publishes(EMS_CFG_BMS_DIS_LIM)) put(EMS_CFG_BMS_DIS_LIM, lim.bms_dis_limit_kw);
+        if (publishes(EMS_CFG_TR_KVA))      put(EMS_CFG_TR_KVA,      lim.transformer_capacity_kw);
+        if (publishes(EMS_CFG_D_TARGET))    put(EMS_CFG_D_TARGET,    lim.d_target_kw);
         // 不写：CAP_KWH / TAU_S / RAMP / STANDBY / ETA_CHG / ETA_DIS / SOC_MIN / SOC_MAX
         // —— Modbus 点表里没有这些量，凭空写就是发明数据。
+    }
+
+    bool publishes(std::size_t index) const {
+        if (!masked_) return true;
+        return index < kPublishPoints && pub_[index];
     }
 
     void put(std::size_t index, double value,
@@ -223,10 +251,15 @@ private:
         }
     }
 
+    static constexpr std::size_t kPublishPoints =
+        static_cast<std::size_t>(EMS_EXT_BEGIN);
+
     RtDbDeviceIO    io_;   // 持有连接（一个进程一条连接）
     RtDbPointWriter w_;    // 只写 MEAS / STA / CFG
     Stats           st_;
     double          soh_ = 1.0;
+    bool            masked_ = false;             // false = 整站表，全发
+    bool            pub_[kPublishPoints] = {};   // 本表绑定到的站级点
 };
 
 }  // namespace ems

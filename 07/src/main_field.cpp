@@ -418,8 +418,23 @@ int run_modbus(const field::Args& a) {
         std::string why;
         if (mir.open(&why)) {
             m = &mir;
+            // ★ v1.12：告诉镜像器「本表管哪些站级点」。
+            //   设备级点表（华为 PCS 19 行、电表 2 行）里没有别的设备的量，
+            //   无条件写全 7 个站级量就会把光伏/电表进程刚写的真值覆盖成 0，
+            //   而且两边都不报错。整站 32 点表 → 掩码全 1，行为逐位不变。
+            bool mapped[modbus::kBindingCount] = {false};
+            std::size_t nMapped = 0;
+            for (std::size_t i = 0; i < modbus::kBindingCount; ++i) {
+                mapped[i] = modbus::is_mapped(i);
+                if (mapped[i]) ++nMapped;
+            }
+            mir.set_mapped(mapped, modbus::kBindingCount);
             std::printf("  实时库镜像: 已接通（写 MEAS/STA/CFG%s）\n",
                         a.control ? " + CMD" : "，不写 CMD");
+            std::printf("             本表绑定 %llu / %llu 个站级点（未绑定的不写，"
+                        "避免覆盖其它设备进程的值）\n",
+                        static_cast<unsigned long long>(nMapped),
+                        static_cast<unsigned long long>(modbus::kBindingCount));
         } else {
             // 不阻断采集：现场"先起采集、后起实时库初始化器"是常见顺序。
             // 但必须喊出来 —— 否则上端 104 一直发初值，而链路和点表都看着正常。

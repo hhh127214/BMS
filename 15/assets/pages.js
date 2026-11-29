@@ -1971,8 +1971,19 @@ const Pages = (() => {
      ★ 这不是安全边界、也不是最终判据 —— 前端可被绕过，真正的门在
        14/src/api.py（服务端校验）与 13/ 的 validate_map()。这里规则少写
        几条不丢安全性；但反过来，**绝不能**因为前端说"没问题"就跳过服务端。 */
-  function pmRowCheck(r, i, names) {
-    if (r.name !== names[i]) return `第 ${i + 1} 行点名应为 ${names[i]}`;
+  /* v1.12：行数不再是契约。一张表可以只含这台设备手册真有的点
+     （华为 PCS 19 行、电表 2 行），站级槽位由**点名**决定而不是行位置。
+     所以这里判的是「点名在不在基线词表里、有没有重复」，不是「第 i 行
+     的点名该等于 names[i]」—— 后者正是旧契约，会把 19 行表挡在门外。 */
+  function pmRowCheck(r, i, rows, vocab) {
+    const nm = String(r.name || '').trim();
+    if (!nm) return '点名不能为空';
+    if (vocab && vocab.length && !vocab.includes(nm)) {
+      return `点名 ${nm} 不在点表基线里（索引由点名决定，不能自造新点名）`;
+    }
+    if (rows && rows.findIndex(x => String(x.name || '').trim() === nm) !== i) {
+      return `点名 ${nm} 重复出现（同一台设备一份表里只能出现一次）`;
+    }
     if (!PM_TABLES.includes(r.table)) return '表类型应为 IR/HR/DI/CO';
     if (!PM_ENCODINGS.includes(r.encoding)) return '编码应为 f32/u16/i16/bit';
     if (!PM_WORD_ORDERS.includes(r.word_order)) return '字序应为 high/low';
@@ -1989,7 +2000,7 @@ const Pages = (() => {
     }
     const addr = Number(r.address);
     if (!Number.isInteger(addr) || addr < 0 || addr > 65535) return '地址应为 0..65535 的整数';
-    const isCmd = String(names[i] || '').startsWith('CMD.');
+    const isCmd = String(r.name || '').trim().startsWith('CMD.');
     if (isCmd && r.writable !== 'rw') return '指令点必须可写(rw)';
     if (isCmd && r.table !== 'HR') return '指令点必须在 HR 表';
     if (!isCmd && r.writable === 'rw') return '只读段不能标为可写(rw)';
@@ -2068,7 +2079,7 @@ const Pages = (() => {
         const tr = h('tr');
         const statTd = h('td');
         const refresh = () => {
-          const msg = pmRowCheck(st.rows[i], i, st.names);
+          const msg = pmRowCheck(st.rows[i], i, st.rows, st.vocab);
           tr.classList.toggle('pm-bad', !!msg);
           clear(statTd);
           statTd.appendChild(msg ? badge(msg, 'b-bad') : badge('ok', 'b-ok'));
@@ -2108,7 +2119,7 @@ const Pages = (() => {
 
     /* ---------------- 工具栏动作 ---------------- */
     async function savePointMap() {
-      const bad = st.rows.map((r, i) => pmRowCheck(r, i, st.names));
+      const bad = st.rows.map((r, i) => pmRowCheck(r, i, st.rows, st.vocab));
       const k = bad.findIndex(Boolean);
       if (k >= 0) {
         toast(`预检未通过（${bad.filter(Boolean).length} 处），第一处：${bad[k]}`, 'bad');
@@ -2176,29 +2187,26 @@ const Pages = (() => {
       const newType = h('select', { class: 'pm-in' }, ['PCS', 'BMS', 'METER', 'PV',
         'TRANSFORMER', 'LOAD', 'GATEWAY'].map(x => h('option', { value: x, text: x })));
 
-      /* 型号模板（v1.10）：选中它 = 建台时点表**一次性带出**，不用再手填 32 行。
-         为什么不把模板做成"必选"：现场有大量老设备是用内置表 + 现场调地址的，
-         强制选型号会让它们建不了台。默认「不选」= 改造前的老行为。
-         ★ v1.11 角色分档：这里**只列 station 完整表**。meter/pcs/bms/inverter
-           是稀疏档模板（只有 2~10 行），C++ 采集侧硬锁 32 行，选了必失败——
-           把它们放进来等于给用户一个"选了才报错"的陷阱，不如根本不出现。
-           稀疏档要先在模板库里按角色拼装成完整 32 行站级表，再用于建台。 */
+      /* 型号模板（v1.10，v1.12 起**不再只列站级表**）：
+         采集侧已经能收子集表（华为 PCS 19 行、电表 2 行），
+         所以 meter/pcs/bms/inverter 这些稀疏档也能直接建台了 ——
+         以前把它们藏起来是因为"C++ 硬锁 32 行，选了必失败"，
+         那个前提在 v1.12 已经不存在。 */
+      const ROLE_TEXT = { station: '站级整表', meter: '电表', pcs: 'PCS',
+                          bms: 'BMS', inverter: '逆变器' };
       const tplPick = h('select', { class: 'pm-in' },
         [h('option', { value: '', text: '（不选型号，沿用内置表）' })]);
       try {
         const tr = await API.meterTemplates();
-        const buildable = (tr.templates || []).filter(
-          t => (t.role || 'station') === 'station');
+        const buildable = (tr.templates || []);
         buildable.forEach(t => tplPick.appendChild(h('option', {
           value: t.template_id,
-          text: `${t.vendor} ${t.model}（${t.point_rows || 0} 点）`,
+          text: `${t.vendor} ${t.model}（${ROLE_TEXT[t.role || 'station'] || t.role}`
+                + ` · ${t.point_rows || 0} 点）`,
         })));
         if (!buildable.length) {
           tplPick.appendChild(h('option', {
-            value: '',
-            text: (tr.templates || []).length
-              ? '（只有角色稀疏档，需先拼装成完整表）'
-              : '（模板库还是空的）',
+            value: '', text: '（模板库还是空的，可建台后手填点表）',
             disabled: true }));
         }
       } catch (e) {
@@ -2248,7 +2256,10 @@ const Pages = (() => {
       st.rows = (pm.rows || []).map(r => Object.assign({}, r, {
         writable: (r.writable === true || r.writable === 1 || r.writable === 'rw') ? 'rw' : 'ro',
       }));
-      st.names = st.rows.map(r => r.name);
+      // 词表 = **站级基线点名**（服务端给的全集），不是"这台现在有几行"。
+      // 拿现有行数当词表会在导入 19 行设备表时立刻失效 —— 那正是旧契约。
+      st.vocab = (Array.isArray(pm.vocabulary) && pm.vocabulary.length)
+        ? pm.vocabulary : st.rows.map(r => r.name);
       const sm = pm.summary || {};
 
       /* --- 设备选择 + 新增 --- */
@@ -2362,10 +2373,31 @@ const Pages = (() => {
         const rd = new FileReader();
         rd.onload = () => {
           const parsed = pmParseCsv(rd.result);
-          if (parsed.length !== st.names.length) {
-            toast(`CSV 有 ${parsed.length} 行，应为 ${st.names.length} 行 —— `
-                  + '行序即索引，不能删行或插行', 'bad');
+          /* 行数不再是判据（v1.12）：19 行的华为 PCS 表、2 行的电表表都合法。
+             这里只挡三件会**静默读错**的事：
+               ① 空表；② 点名不在基线词表里（自造点名 = 索引无处可对）；
+               ③ 同一点名出现两次（同一槽位被两行抢，后者覆盖前者）。
+             行数上限仍按基线行数卡 —— 超过它必然是重复或自造，后端也会拒。 */
+          if (!parsed.length) { toast('CSV 里没有数据行（只有表头/注释？）', 'bad'); return; }
+          const vocab = st.vocab || [];
+          if (vocab.length && parsed.length > vocab.length) {
+            toast(`CSV 有 ${parsed.length} 行，超过基线 ${vocab.length} 行 —— `
+                  + '多出来的行必然是重复或自造点名', 'bad');
             return;
+          }
+          const seen = new Map();
+          for (let i = 0; i < parsed.length; i++) {
+            const nm = String(parsed[i].name || '').trim();
+            if (!nm) { toast(`第 ${i + 1} 行点名为空`, 'bad'); return; }
+            if (vocab.length && !vocab.includes(nm)) {
+              toast(`第 ${i + 1} 行点名 ${nm} 不在点表基线里（不能自造点名）`, 'bad');
+              return;
+            }
+            if (seen.has(nm)) {
+              toast(`点名 ${nm} 在第 ${seen.get(nm) + 1} 行和第 ${i + 1} 行重复`, 'bad');
+              return;
+            }
+            seen.set(nm, i);
           }
           st.rows = parsed;
           clear(editorHost);
@@ -2413,10 +2445,15 @@ const Pages = (() => {
         '② 点表', `共 ${st.rows.length} 行 · 每台一份`, h('div', null, [
           tool, fileInput, editorHost,
           h('p', { class: 'pm-note', html:
-            '行序即索引：<strong>不能删行、不能插行、不能换序</strong>，'
+            '<strong>行数不要求 32</strong>：这张表只放这台设备手册里真有的点 —— '
+            + '华为 PCS 19 行、阳光逆变器 1~3 行、电表 2 行都合法。'
+            + '站级槽位由 <span class="mono">name</span> 决定，'
+            + '<strong>少点、跳点、换序都不会让后面的点错位</strong>；'
+            + '但点名必须来自基线词表（不能自造），同一份表里不能重复。'
             + '<span class="mono">name</span> 列是系统点名，只能改它后面的五列。'
             + '指令点 <span class="mono">CMD.P_BAT / CMD.P_UPPER / CMD.P_LOWER</span> '
-            + '必须同表且地址连续 —— 它们靠一次 FC16 写 6 个寄存器原子下发，'
+            + '要么三点齐全、要么一个都不放；放了就必须同表且地址连续 —— '
+            + '它们靠一次 FC16 写 6 个寄存器原子下发，'
             + '拆开会短暂出现「新功率 + 旧权限区间」的中间态。' }),
           h('p', { class: 'pm-note', html:
             `保存路径 <span class="mono">${pm.path}</span>；`
@@ -4768,13 +4805,16 @@ const Pages = (() => {
               asmBtn.disabled = tplPicked.size === 0;
             } }),
           h('span', { text: `${t.vendor} ${t.model}` }),
-          badge(isStation ? '完整表 · 可建台' : '稀疏档 · 需拼装',
-                isStation ? 'b-ok' : 'b-warn'),
-          badge(`${t.point_rows || 0} 点`, (t.point_rows || 0) === 32 ? 'b-ok' : 'b-warn'),
+          badge(isStation ? '站级整表' : '设备档（子集表）',
+                isStation ? 'b-ok' : 'b-info'),
+          badge(`${t.point_rows || 0} 点`, isStation ? 'b-ok' : 'b-info'),
           h('span', { class: 'muted', text: t.meter_type || '—' }),
           h('span', { class: 'pm-grow' }),
           h('span', { class: 'muted', style: 'font-size:12px',
                       text: t.source || '来源未记录' }),
+          canWrite ? h('button', { class: 'btn-sm', text: '批量套用',
+            title: '把这一份点表一次套到同型号的多台设备',
+            onclick: () => openApply(t) }) : null,
           canWrite ? h('button', { class: 'btn-sm', text: '删除',
             onclick: async () => {
               // 二次确认：删模板虽然不影响已建设备，但会丢掉"以后新台照它建"的能力
@@ -4797,6 +4837,82 @@ const Pages = (() => {
     }
     drawTplList();
     ctx.onDispose(() => tplModal.close());
+
+    /* 批量套用（v1.12）—— 同型号设备套模板批量实例化。
+       以前只能一台台点「按模板重建」：十台点十次，漏一台也没人知道。
+       后端每台各自原子、逐台返回结果 —— 前端**必须把 failed 说出来**，
+       否则"十台套了九台"会显示成全部成功（这类假成功最难查）。 */
+    const applyModal = modal({ key: 'tpl-apply', title: '批量套用到设备',
+      sub: '勾选同型号的几台 · 逐台各自写 <设备号>.csv' });
+    const applyBody = h('div', { style: 'max-height:56vh;overflow:auto;padding:8px 0' });
+    const applyFoot = h('div', { class: 'pm-bar',
+      style: 'gap:8px;padding:10px 0;border-top:1px solid var(--chrome-3)' });
+    applyModal.body.appendChild(applyBody);
+    applyModal.body.appendChild(applyFoot);
+    ctx.onDispose(() => applyModal.close());
+
+    let applyTpl = null;
+    function openApply(t) {
+      applyTpl = t;
+      applyModal.setTitle(`批量套用 · ${t.vendor} ${t.model}（${t.point_rows || 0} 点）`);
+      clear(applyBody);
+      clear(applyFoot);
+      const picked = new Set();
+      const list = h('div');
+      (d.items || []).forEach(dev => {
+        const cb = h('input', { type: 'checkbox' });
+        cb.addEventListener('change', () => {
+          if (cb.checked) picked.add(dev.device_id);
+          else picked.delete(dev.device_id);
+          run.textContent = `套用到选中（${picked.size}）`;
+          run.disabled = picked.size === 0;
+        });
+        list.appendChild(h('label', { class: 'pm-bar',
+          style: 'gap:8px;padding:6px 0;border-bottom:1px solid var(--chrome-3)' }, [
+          cb,
+          h('span', { class: 'mono', text: dev.device_id }),
+          h('span', { class: 'muted', text: dev.device_type || '—' }),
+          h('span', { class: 'pm-grow' }),
+          h('span', { class: 'muted', style: 'font-size:12px',
+            text: (dev.point_rows || dev.point_map_rows)
+              ? `现有点表 ${dev.point_rows || dev.point_map_rows} 行` : '尚未配点表' }),
+        ]));
+      });
+      applyBody.appendChild(list);
+      const out = h('div', { style: 'margin-top:10px' });
+      applyBody.appendChild(out);
+
+      const run = h('button', { class: 'btn-sm primary', text: '套用到选中（0）',
+                                disabled: true });
+      run.addEventListener('click', async () => {
+        run.disabled = true; run.textContent = '套用中…';
+        try {
+          const r = await API.applyTemplateBatch(applyTpl.template_id, [...picked]);
+          const okN = (r.applied || []).length;
+          const badN = (r.failed || []).length;
+          clear(out);
+          out.appendChild(h('p', { class: 'muted',
+            style: 'margin:8px 0;font-size:12px;line-height:1.7',
+            text: `成功 ${okN} 台 · 失败 ${badN} 台 · 每台 ${r.rows} 行`
+                  + (r.active_written
+                      ? '；已同时更新 active.csv（单台，端侧回落表）'
+                      : '；多台不写 active.csv（避免它变成「最后一台」）') }));
+          (r.failed || []).forEach(f => out.appendChild(h('p', {
+            style: 'margin:4px 0;font-size:12px;color:var(--bad,#e06c75)',
+            text: `✗ ${f.device_id}：${f.message}` })));
+          toast(badN ? `套用完成，但有 ${badN} 台失败（见列表）`
+                     : `已套用到 ${okN} 台设备`, badN ? 'bad' : 'ok');
+          if (!badN) applyModal.close();
+        } catch (e) {
+          toast(e.message, 'bad');
+        } finally {
+          run.textContent = `套用到选中（${picked.size}）`;
+          run.disabled = picked.size === 0;
+        }
+      });
+      applyFoot.appendChild(run);
+      applyModal.open();
+    }
 
     /* ---------------- PDF → 点表向导（v1.12）----------------
        用户全程在界面上点：选文件 → 抽取 → 质检 → 32 行映射 → 出模板 → 入库。
@@ -5027,9 +5143,11 @@ const Pages = (() => {
                        : '厂家点名与系统点名对不上，32 行 addr 全空是正常的 —— 请对照手册逐行手填，工具不猜点名' }),
         ]));
         wzBody.appendChild(wzNote(
-          '固定 32 行，行序即索引，不能增删换序。填 addr / 表 / 编码 / 字序 / 倍率，'
-          + '逐行核对后勾 checked。cand_* 是工具猜的候选，只作提示。'
-          + '稀疏档只勾选手册里真有的点，未勾选的不进模板、不补 0。'));
+          '站级点名固定 32 个（索引由点名决定，不是行号）。'
+          + '填 addr / 表 / 编码 / 字序 / 倍率，逐行核对后勾 checked。'
+          + 'cand_* 是工具猜的候选，只作提示。'
+          + '稀疏档只勾选手册里真有的点 —— 勾几行就出几行，'
+          + '未勾选的不进模板、不补 0。'));
         const tb = h('table', { style: 'width:100%;border-collapse:collapse;font-size:11.5px' });
         tb.appendChild(h('thead', null, h('tr', null, ['#', '系统点名', 'addr', '表', '编码', '字序', '倍率', '确认'].map(
           t => h('th', { text: t })))));
@@ -5182,8 +5300,8 @@ const Pages = (() => {
             h('span', { text: `${p.vendor || '—'} / ${p.model || '—'}` })]),
           h('div', null, [h('span', { class: 'muted', text: '角色　' }),
             badge((p.role || 'station') === 'station'
-              ? '完整表 · 可建台' : '稀疏档 · 需拼装',
-              (p.role || 'station') === 'station' ? 'b-ok' : 'b-warn')]),
+              ? '站级整表' : '设备档（子集表）',
+              (p.role || 'station') === 'station' ? 'b-ok' : 'b-info')]),
           h('div', null, [h('span', { class: 'muted', text: '点表行数　' }),
             h('span', { text: String(pts) })]),
         ]));

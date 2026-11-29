@@ -202,9 +202,40 @@ int main() {
     EXPECT(near(get(EMS_CFG_SOC_MAX),    0.95));
 
     // -----------------------------------------------------------------
+    std::cout << "\n[T41] 设备级点表：只写本表绑定到的点（不覆盖别的设备进程）\n";
+    //   一台 PCS 的设备表里只有 P_BAT / SOC，没有 P_PV / P_GRID。
+    //   以前无条件写全 7 点，会把光伏进程刚写的 P_PV 覆盖成 0 —— 两边都不报错，
+    //   现场表现是"光伏明明是 150 kW，EMS 上显示 0"。
+    set(EMS_P_LOAD, 380.0);
+    set(EMS_P_PV,   150.0);   // 假装光伏进程刚写的
+    set(EMS_P_GRID, 199.3);   // 假装关口表进程刚写的
+    {
+        bool mapped[EMS_EXT_BEGIN] = {false};
+        mapped[EMS_P_BAT] = true;
+        mapped[EMS_SOC]   = true;
+        m.set_mapped(mapped, EMS_EXT_BEGIN);
+        EXPECT(m.masked());
+
+        RtdbMirror::Sample s2;            // 其余量对这台设备没有来源（默认 0）
+        s2.p_bat = -40.0;
+        s2.soc   = 0.61;
+        DeviceLimits lim2 = lim;          // 换了额定值：没绑的 CFG 点必须**不写**
+        lim2.pcs_rated_chg_kw = 999.0;
+        m.publish(s2, nullptr, st, lim2);
+
+        EXPECT(near(get(EMS_P_BAT),  -40.0));   // 本表的点：写了
+        EXPECT(near(get(EMS_SOC),     0.61));
+        EXPECT(near(get(EMS_P_PV),   150.0));   // 别人的点：**没被清零**
+        EXPECT(near(get(EMS_P_GRID), 199.3));
+        EXPECT(near(get(EMS_P_LOAD), 380.0));
+        // 掩码关掉的 CFG 也不许写 —— 否则"这台没说过的额定值"会变成 999
+        EXPECT(near(get(EMS_CFG_MAX_CHG), 200.0));
+    }
+
+    // -----------------------------------------------------------------
     std::cout << "\n[T40] 统计计数\n";
-    // 上面一共 publish 三次
-    EXPECT(m.stats().steps  == 3);
+    // 上面一共 publish 四次
+    EXPECT(m.stats().steps  == 4);
     EXPECT(m.stats().failed == 0);
     EXPECT(m.stats().wrote  >  0);
 
