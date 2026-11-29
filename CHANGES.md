@@ -12624,3 +12624,69 @@ UDEF 默认值是 **`NAN` 而不是 0**：绝缘电阻 0 MΩ = 绝缘击穿，�
 | `P3/` 协议 + 落点 | **556** / 121，全绿（新增 T79） |
 | `14/` 自检 + 七套 | **1386 / 0 FAIL**（+268 相对 1118 基线）、80 / 18 / 29 / 20 / 39 / 16，<br>`test_multi_device_engine` 需 pymodbus（未装 → 现在会直接报出原因） |
 | `15/` 静态自检 | **867 / 0**（+9 条 UDEF 判据），`node --check` 通过 |
+
+---
+
+# 117. 全仓批处理行尾统一为 CRLF，并用 `.gitattributes` 钉死（2026-11-30）
+
+> 触发：上一节收尾时记了一条"仓库里还有 60+ 个 LF-only `.bat`"。那不是风格洁癖 ——
+> **74 / 81 个批处理含中文**，每一个都处在"cmd 吞行"的风险里。
+
+## 117.1 实测：LF 版会把脚本切成碎片，而且退出码还是 0
+
+拿 `04/scripts/build_test.bat`（28 行、94 断言、含中文注释）另存一份纯 LF 版本跑：
+
+```
+'��' 不是内部或外部命令…            ← 被吞掉半行后的残片
+'p0\.."' 不是内部或外部命令…        ← setlocal 之前的 pushd "%~dp0.." 只剩尾巴
+'���?04' 不是内部或外部命令…
+'td' 不是内部或外部命令…            ← setlocal → td
+'orlevel' 不是内部或外部命令…       ← if errorlevel → orlevel
+'ho' 不是内部或外部命令…            ← echo → ho
+RC=0                                ← ★ 全崩了，退出码还是 0
+```
+
+cmd.exe 按当前代码页（中文 Windows = GBK/936）逐行解码。行尾只有 LF 时，
+LF 被吞进前一个多字节字符的尾字节 → **整行截断**，只剩后半截当命令执行。
+CRLF 里那个 CR 先终止行，LF 才不会被吞。
+
+★ **`RC=0` 这条比报错本身更严重**：和 §116.6 的 `if errorlevel 1` 是同一类 ——
+脚本已经碎成七八条"命令不存在"，父进程却拿到成功。凡是以退出码判成败的地方，
+都会把这个状态记成绿。
+
+## 117.2 只改工作区不够：`core.autocrlf=false` + 无 `.gitattributes`
+
+本仓 `core.autocrlf` 本地与全局都是 `false`，且没有 `.gitattributes` ——
+**git 按字节存取，仓库里是 LF 就永远是 LF**。谁下次 `git checkout` 又拿回 LF。
+
+所以加了 `.gitattributes`：
+
+```
+*.bat text eol=crlf
+*.cmd text eol=crlf
+```
+
+- `clean` 时统一成 LF 入库（跨平台一致，Linux 上编辑不会带坏）；
+- `checkout` 时写回 CRLF（Windows 上 cmd 能解析）。
+
+**刻意不写 `* text=auto`**：那会把全仓当文本重新规范化，二进制资源、测试夹具
+（`14/data`、`13/docs/*.csv` 里的 CRLF、GLB）都可能被误转，代价远大于收益。
+只钉这两类扩展名。
+
+## 117.3 这一轮实际改了什么
+
+| 项 | 数量 | 说明 |
+| :--- | :--- | :--- |
+| 工作区由 LF 转 CRLF | **65** | 入库字节不变（`clean` 后与 object 一致，`git diff` 为空） |
+| 原本以 CRLF 入库、被 `--renormalize` 改成 LF 存 object | **16** | 纯行尾差异：1077 插入 / 1077 删除，`--ignore-cr-at-eol` 后**无差异** |
+| 复验 | 全仓 | `有 LF 但零 CRLF` 的脚本 = **0** |
+
+抽验（含中文、转换前从未跑过的新模块）：
+`04/scripts/build_test.bat` → **PASS=94 FAIL=0**；
+`06/scripts/build_test.bat` → **PASS=34 FAIL=0**。
+
+## 117.4 留下的判据
+
+以后新增批处理，只要 `.gitattributes` 在，`git add` 时就会自动规范化，
+不需要谁记得去转。**但 `git add` 之前就已经在工作区里写成 LF 的文件，
+在 `git add` 之后检出仍是 CRLF** —— 也就是说这条规则对人无感，不需要额外纪律。

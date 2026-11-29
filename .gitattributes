@@ -1,0 +1,17 @@
+# 行尾：批处理必须是 CRLF。
+#
+# 为什么这是硬性要求（不是风格问题）：
+#   cmd.exe 解析 .bat 时按当前代码页（中文 Windows 上是 GBK/936）逐行解码。
+#   文件含非 ASCII 字节（中文注释、中文 echo）且行尾只有 LF 时，解码器会把
+#   行尾 LF 吞进多字节序列里 → **整行被截断**，症状是 `[FAIL] ar failed`、
+#   `找不到 build 目录`、命令只执行了前半句。行尾是 CRLF 时 CR 先终止行，
+#   LF 才不会被吞。
+#
+# 只钉 *.bat / *.cmd，**不写 `* text=auto`**：那会把全仓当文本重新规范化
+# （二进制资源、测试夹具都可能被误转），代价远大于收益。
+#
+# 注意 core.autocrlf=false：没有这两行时 git 按字节存取，仓库里是 LF 就
+# 永远是 LF。eol=crlf 让 clean 时统一成 LF 入库、检出时写回 CRLF，
+# 这样在 Linux/macOS 上编辑也不会把行尾带坏。
+*.bat text eol=crlf
+*.cmd text eol=crlf
