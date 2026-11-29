@@ -29,6 +29,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import emsdb  # noqa: E402
 
+
+def _rel(path: str) -> str:
+    """展示用路径（记进库给界面看）：优先相对当前目录，跨盘符退绝对路径。
+
+    ★ Windows 上 `os.path.relpath` 跨盘符（项目在 D:、临时目录在 C:）
+      会直接抛 `ValueError: path is on mount 'C:', start on mount 'D:'`。
+      这个值**只是台账里的一句话**，绝不能因为它让整次导入失败 ——
+      `engine._rel_source()` 已经踩过同一个坑（那次发生在尾随线程里，
+      整条实时链路被判 failed，而数据其实是好的）。
+
+      测试用系统临时目录跑、项目在 D: 时必然踩到：`14/tests/selftest.py`
+      的 SOE 用例就是这么把整个自检打断在 [F] 段的。
+    """
+    try:
+        return os.path.relpath(path).replace("\\", "/")
+    except ValueError:
+        return os.path.abspath(path).replace("\\", "/")
+
 # 辅助点表（17/ 选配模块）—— 只进点表定义层，运行值待 RT_DB 桥接
 import auxpoints  # noqa: E402
 
@@ -303,7 +321,7 @@ def import_scenario(conn, sim_dir: str, scenario_id: str, name: str,
         "   alarms_total=excluded.alarms_total, alarms_fault=excluded.alarms_fault,"
         "   fault_ticks=excluded.fault_ticks,"
         "   invariants_all_ok=excluded.invariants_all_ok, imported_at=excluded.imported_at",
-        (scenario_id, name, os.path.relpath(sim_dir).replace("\\", "/"),
+        (scenario_id, name, _rel(sim_dir),
          int(summary.get("steps", 0)), int(summary.get("log_rows", 0)),
          _f(summary.get("wall_s")), 1 if summary.get("ok") else 0,
          int(summary.get("alarms", {}).get("total", 0)),
@@ -804,11 +822,7 @@ def import_live_record(conn, csv_path: str, scenario_id: str,
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"实录文件不存在: {csv_path}")
 
-    try:
-        src = os.path.relpath(csv_path).replace("\\", "/")
-    except ValueError:
-        # 跨盘符（如 CSV 在 C:、cwd 在 D:）时 relpath 抛错，退化为绝对路径。
-        src = os.path.abspath(csv_path).replace("\\", "/")
+    src = _rel(csv_path)
 
     with open(csv_path, "r", encoding="utf-8", newline="") as f:
         recs = [csv_row_to_rec(raw) for raw in csv.DictReader(f)]
@@ -892,7 +906,7 @@ def import_soe(conn, soe_path: str, scenario_id: str = "live") -> dict:
     )
     conn.commit()
     return {
-        "path": os.path.relpath(soe_path).replace("\\", "/"),
+        "path": _rel(soe_path),
         "rows": len(rows),
         "cumulative": emsdb.query_value(
             conn, "SELECT COUNT(*) FROM soe_event", (), 0),

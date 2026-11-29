@@ -431,7 +431,10 @@ inline int self_check(std::string* report = nullptr) {
 //   · scale=0 报错（from_protocol 除零）。
 //   · name/src/unit 不含逗号；note 可含逗号（取为最后一段）。
 //   · 加载后**按 is_control 分表**：量测进上送、控制进下行（与内置默认表同构）。
-//   · 全表过 self_check_tables 同一套规则，任一不过 → 回退内置默认表、返回 false。
+//   · 全表过 self_check_tables 同一套规则，任一不过 → **不动在用的表**、返回 false。
+//     ★ 是"不动"而不是"退回内置默认表"：这个函数会被"跑着跑着换表"的路径调用，
+//       把已在用的表悄悄换成默认，等于换掉调度正在读的 IOA —— 比拒绝更危险。
+//       （内置默认表是**启动时**没找到 CSV 时的兜底，不是解析失败时的兜底。）
 //
 // ★ 时序：必须在 open_owned()/attach()/Iec104Server 构造**之前**调用 ——
 //   这些入口都会 capture upload_table() 的指针，晚于本函数加载会让旧指针悬空。

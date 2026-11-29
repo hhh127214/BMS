@@ -92,15 +92,38 @@ def main():
             })
         conn.commit()
 
+        # ★ 替身的输出**必须留下来**。以前是 DEVNULL，于是"替身没起来"这句话
+        #   完全没有下文 —— 而它起不来的头号原因是缺 pymodbus（干净环境常见），
+        #   第二条才是端口被占。把 stderr 收进临时文件，判据红的时候能直接说原因，
+        #   否则人只能自己去手敲一遍才知道差什么。
+        slave_logs = []
         for did, port, load in devs:
+            lg = os.path.join(tmp, f"slave_{port}.log")
+            fh = open(lg, "wb")
             p = subprocess.Popen([sys.executable, slave_py, "--port", str(port),
                                   "--load", load, "--pv", "0.0"],
-                                 cwd=ROOT, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.STDOUT)
+                                 cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT)
             slaves.append(p)
+            slave_logs.append((port, lg, fh))
         for did, port, load in devs:
             if not wait_port(port):
-                ok(False, f"替身 {port} 没起来")
+                why = ""
+                for pt, lg, fh in slave_logs:
+                    if pt != port:
+                        continue
+                    try:
+                        fh.flush()
+                        with open(lg, "r", encoding="utf-8", errors="replace") as f:
+                            why = f.read().strip().splitlines()[:4]
+                    except OSError:
+                        why = []
+                ok(False, f"替身 {port} 没起来"
+                          + (("；它的输出：" + " / ".join(why)) if why else ""))
+                for _, _, fh in slave_logs:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
                 return 1
 
         # ---------------- E1/E2：启动 ----------------

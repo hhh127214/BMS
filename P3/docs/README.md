@@ -58,7 +58,7 @@
 
 | 形态 | 命令 | 用途 | 需要 RT_DB |
 | --- | --- | --- | --- |
-| 单元测试（协议） | `scripts\build_test.bat` | 自环（T61~T72，380 断言） | 否 |
+| 单元测试（协议） | `scripts\build_test.bat` | 自环（T61~T72 + T77~T79，556 断言） | 否 |
 | 单元测试（落点） | 同上（第 [3/3] 步） | T73~T76，121 断言，**会 reset 整个段** | 是 |
 | 上电自检 | `build\iec104_gateway.exe --self-check-only` | 点表映射 + 段内点名可解析性 | 是 |
 | 演示 | `scripts\run_gateway.bat` | 自检 + 监听 + 回环测试一条龙 | 是 |
@@ -203,6 +203,31 @@ enabled=1
 >
 > **随包底本 `data/point_map_default.csv` 仍然保留**：它是 ③ 级的默认值，也是
 > 「恢复默认」与「下载模板」的参照。平台**不回写**它（`15/` 的自检里有反向守卫）。
+
+### UDEF 开放槽位怎么上送（**不需要**改本模块）
+
+转发表的 `src` 列可以直接写 `UDEF.01` … `UDEF.32` —— 这 32 个点名在
+`07/src/rtdb/ems_point_table.h` 里**编译期就存在**，`self_check_tables()` 第 1 条
+（"src 点名必须能在点表里找到"）对它们天然成立。现场要上一个"直流侧绝缘电阻"，
+只在 CSV 里加一行就够：
+
+```
+4020,MEAS_FLOAT,2,直流侧绝缘电阻,UDEF.01,1.0,0.0,MΩ,
+```
+
+这条路径**不改 P3、不重编译、不动内置默认表**（`T79` 钉住了这四条：32 个点名逐字
+存在 / 能当上送源且 IOA 取 CSV 自己的 / `UDEF.33` 被拒 / 默认表一个 UDEF 都不含）。
+
+两层必须分清，混起来就会得出"加了诊断量却没上送"或"改了 IOA 调度却不知道"：
+
+| 谁 | 管什么 | 谁读 |
+| :--- | :--- | :--- |
+| `config/point-map/udef.csv` | 槽位**语义**（中文名 / 单位 / 备注）+ 建议 IOA | 07/ 启动打日志、14/15 显示中文名 |
+| 本模块的转发表 | 哪些点上送、用哪个 IOA、什么类型、什么系数 | **只有它算数** |
+
+`udef.csv` 的 `ioa` 列只是**建议值**（给 14/15 的编辑器预填），网关**不读它**。
+"加了诊断量就自动上送"是错的方向：上送点一变，调度侧的转发表就得跟着改，
+那是跨单位的协调动作，不该由我们单方面决定。
 
 ---
 
@@ -658,6 +683,38 @@ T71 第 ⑩ 组有断言钉住。
 
 > 教训：**凡是打印"当前生效配置"的地方，都必须排在"解析完所有配置来源"之后**。
 > 这一条与 §7.9（`.o` 缓存只判存在）属于同一类：**读到的不是你以为的那一份**。
+
+### 7.13 ★★ 在 Git Bash 里跑测试会"假崩溃"—— PATH 里混进了另一套 MinGW
+
+**症状**：`build\test_iec104.exe` 在 T77（`load_point_map_csv`）里 `0xC0000005`，
+**`-O0` 能过、`-O1/-O2` 必崩**；同一台机器上 `13/` 的同类测试也崩在
+`modbus::load_point_map_csv` 的 `std::ifstream` 上。`-fstack-protector-all`
+不报栈溢出，`-fstack-usage` 显示该函数栈只用了 1520 字节。
+
+**根因**：不是代码。故障地址落在 `0x7ffd…`（DLL 里），不是 exe 的 `0x400000`。
+本机 PATH 里 Git/MSYS2 的 `mingw64\bin`、`ucrt64\bin` **排在**
+`C:\Program Files\X64\mingw64\bin`（GCC 8.1.0）**之前**，于是 exe 加载的是
+**另一套 `libstdc++-6.dll`**（GCC 12+/UCRT）—— 头文件与运行库不是同一代，
+`std::getline` 这种走到 facet/sentry 的调用就炸。`-O0` 侥幸不崩只是因为
+代码路径不同，不是"低优化就安全"。
+
+**验证**：`objdump -p build\test_iec104.exe | grep "DLL Name"` 能看到
+`libstdc++-6.dll` / `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` 三条动态依赖。
+
+**处置**：
+```bash
+PATH="/c/Windows/system32:/c/Windows:/c/Program Files/X64/mingw64/bin" cmd //c "scripts\\build_test.bat"
+```
+换干净 PATH 后同一份二进制 `ok=1`，全套 556 + 121 全绿。
+
+**顺带修掉一个更危险的判据**：`scripts\build_test.bat` 原来写
+`if errorlevel 1` —— 崩溃时 `%ERRORLEVEL%` 是 **-1073741819**（0xC0000005），
+`if errorlevel 1` 做的是**有符号**比较，负数 < 1 → **判成"通过"**，
+于是打印 `[OK] P3 tests all passed`。已改成 `if %ERRORLEVEL% NEQ 0`，
+并且在负退出码时额外打一行"多半是 PATH 里混进了别的 MinGW"。
+
+> 教训：`if errorlevel 1` 只对"进程正常返回正整数"成立。**测试脚本里判成败必须用
+> `%ERRORLEVEL% NEQ 0`** —— 否则"崩了"会被记成"绿了"，这比红更贵。
 
 ---
 

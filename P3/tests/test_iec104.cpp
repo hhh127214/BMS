@@ -20,7 +20,7 @@
 //                            NaN / 上下界倒挂 / 点读不到 / SEQ 读不到
 //   T72 区间收窄语义      —— 方向感知单侧收紧；usable=false 时逐位不动
 //   ---- 转发表外置（design §6）----
-//   T77 转发表 CSV 加载   —— 样例 CSV 与默认表逐位一致；各种非法行回退默认
+//   T77 转发表 CSV 加载   —— 样例 CSV 与默认表逐位一致；非法行一律拒绝且不改动在用的表
 //
 //   落点**跨共享内存边界**的那一半在 tests/test_ext_rtdb.cpp（T73~T76）——
 //   本文件的数据源是内存实现，验证不了"值有没有真的落到段里那个点上"。
@@ -1027,10 +1027,14 @@ int main() {
     // ------------------------------------------------------------------
     std::printf("-- T69 EXT point zone contract --\n");
     {
-        EXPECT(EMS_EXT_END == EMS_POINT_COUNT);                 // 哨兵落在末尾
+        // ★ 2026-11 起 EXT_END 不再是"表末尾哨兵"，而是**区内哨兵**：
+        //   EXT 后面还挂着 UDEF 开放区 32 槽。所以"落在末尾"这条判据要
+        //   改问 UDEF_END —— 拿 EXT_END 去对 EMS_POINT_COUNT 会当场红。
+        EXPECT(EMS_EXT_END == EMS_UDEF_BEGIN);                  // EXT 区后面紧接 UDEF
+        EXPECT(EMS_UDEF_END == EMS_POINT_COUNT);                // 哨兵落在末尾
         EXPECT(EMS_EXT_BEGIN == EMS_STA_BMS_DIS_FORBID + 1);     // 紧接 STA 区、不重叠
-        // 7 量测 + 3 指令 + 14 配置 + 6 状态 + 2 BMS 禁充放 + 8 EXT = 40
-        EXPECT(EMS_POINT_COUNT == 40);
+        // 7 量测 + 3 指令 + 14 配置 + 6 状态 + 2 BMS 禁充放 + 8 EXT + 32 UDEF = 72
+        EXPECT(EMS_POINT_COUNT == 72);
 
         // ① 逐点分区：EXT 区里每个点的 zone 都必须是 EXT，一个不落
         for (int i = EMS_EXT_BEGIN; i < EMS_EXT_END; ++i)
@@ -1066,6 +1070,7 @@ int main() {
         EXPECT(std::strcmp(ems_zone_name(EMS_ZONE_CMD), "CMD") == 0);
         EXPECT(std::strcmp(ems_zone_name(EMS_ZONE_CFG), "CFG") == 0);
         EXPECT(std::strcmp(ems_zone_name(EMS_ZONE_STA), "STA") == 0);
+        EXPECT(std::strcmp(ems_zone_name(EMS_ZONE_UDEF), "UDEF") == 0);
         EXPECT(std::strcmp(ems_zone_name(EMS_ZONE_INVALID), "INVALID") == 0);
         // 未定义的枚举值也必须回 INVALID（不是 UB、不是越界读）
         EXPECT(std::strcmp(ems_zone_name(static_cast<ems_point_zone_t>(99)), "INVALID") == 0);
@@ -1474,7 +1479,8 @@ int main() {
     //
     // 核心判据：样例 CSV（data/point_map_default.csv）加载后必须与**内置默认表
     // 逐字段一致** —— 这样「样例文件」和「编译进去的兜底」就互为镜像，
-    // 谁改了一边都会在另一边露馅。加载失败必须回退默认（绝不"加载了一半"）。
+    // 谁改了一边都会在另一边露馅。加载失败必须**整体拒绝**：绝不"加载了一半"，
+    // 也绝不把正在用的表悄悄换掉。
     // ------------------------------------------------------------------
     std::printf("-- T77 point map CSV (load_point_map_csv) --\n");
     {
@@ -1543,7 +1549,7 @@ int main() {
             std::string rep;
             EXPECT(!load_point_map_csv(p, &rep));
             std::size_t un = 0; upload_table(&un);
-            EXPECT(un == 24);                          // 回退默认
+            EXPECT(un == 24);                          // 仍是默认表（失败不改动在用的表）
             std::remove(p);
         }
 
@@ -1734,6 +1740,98 @@ int main() {
 
         // 收尾：别把文件留在 build 里
         std::remove(p.c_str());
+    }
+
+    // ------------------------------------------------------------------
+    // T79 UDEF 开放槽位可以当上送源（不做代码改动，只钉住契约）
+    //
+    // 守的是什么：UDEF.01..32 是**编译期就存在**的点名（07 的
+    // `EMS_POINT_NAMES` 里逐字有），所以 P3 的 self_check_tables 第 1 条
+    // 「src 点名必须在 ems_point_table.h 中」对它们天然成立 —— 现场要在
+    // 转发表里上送一个绝缘电阻，**只需改 CSV，不必改本模块一行代码**。
+    //
+    // 这条契约很容易在下一次点表扩容时被无声破坏（比如有人把规则 1 的
+    // 循环上界写成 `EMS_EXT_BEGIN`，UDEF 就全被拒了），所以必须钉住。
+    // ------------------------------------------------------------------
+    std::printf("-- T79 UDEF slots as upload source --\n");
+    {
+        // ① 32 个槽位点名逐字存在（对着点表真相源断言，不抄注释里的数字）
+        EXPECT(EMS_UDEF_END - EMS_UDEF_BEGIN == 32);
+        for (int k = EMS_UDEF_BEGIN; k < EMS_UDEF_END; ++k) {
+            const int slot = k - EMS_UDEF_BEGIN + 1;
+            const std::string want = std::string("UDEF.") + (slot < 10 ? "0" : "")
+                                   + std::to_string(slot);
+            EXPECT(std::string(EMS_POINT_NAMES[k]) == want);
+            EXPECT(ems_is_udef_point(k));
+            EXPECT(ems_is_device_bindable(k));
+        }
+
+        auto write_csv = [](const char* path, const std::string& content) -> bool {
+            std::ofstream f(path);
+            if (!f.is_open()) return false;
+            f << content;
+            return true;
+        };
+
+        // ② 上送表里写 UDEF.07（簇电压极差）与 UDEF.01（绝缘电阻）
+        {
+            const char* p = "build/_t79_udef.csv";
+            EXPECT(write_csv(p, "ioa,kind,group,name,src,scale,offset,unit,note\n"
+                               "4020,MEAS_FLOAT,2,直流侧绝缘电阻,UDEF.01,1.0,0.0,MΩ,\n"
+                               "4023,MEAS_FLOAT,2,簇电压极差,UDEF.07,1.0,0.0,V,\n"));
+            std::string rep;
+            const bool ok = load_point_map_csv(p, &rep);
+            if (!ok) std::cerr << rep;
+            EXPECT(ok);
+            std::size_t un = 0;
+            const PointDef* up = upload_table(&un);
+            EXPECT(un == 2);
+            EXPECT(find_upload_by_src("UDEF.01") != nullptr);
+            EXPECT(find_upload_by_src("UDEF.07") != nullptr);
+            // IOA 是 CSV 自己的（4001..4999 遥测区间），与槽位号无关
+            const PointDef* d = find_upload_by_src("UDEF.07");
+            if (d != nullptr) {
+                EXPECT(d->ioa == 4023);
+                EXPECT(std::strcmp(d->unit, "V") == 0);
+            }
+            // 加载表同样过一遍自检（规则 1 就是在这里生效的）
+            std::string rep2;
+            EXPECT(self_check(&rep2) == 0);
+            std::remove(p);
+        }
+
+        // ③ UDEF.33 不存在 → 必须拒（不能靠"多打几个字"造点名）。
+        //    ★ 拒绝的语义是「表不变」，不是「退回内置默认表」：
+        //      11 个调用点里有一半是"跑着跑着换表"，把已在用的表悄悄换成默认
+        //      等于**换掉调度正在读的 IOA**。所以这里断言"还是 ② 那份 2 点表"。
+        {
+            const char* p = "build/_t79_udef33.csv";
+            EXPECT(write_csv(p, "ioa,kind,group,name,src,scale,offset,unit,note\n"
+                               "4024,MEAS_FLOAT,2,x,UDEF.33,1.0,0.0,kW,\n"));
+            std::string rep;
+            EXPECT(!load_point_map_csv(p, &rep));
+            EXPECT(!rep.empty());                   // 必须给出原因，不能静默
+            std::size_t un = 0;
+            upload_table(&un);
+            EXPECT(un == 2);                        // ② 那份仍在用
+            EXPECT(find_upload_by_src("UDEF.33") == nullptr);
+            std::remove(p);
+        }
+
+        // ④ 默认表一个 UDEF 都不含（"不改变对外契约"这条底线的守卫）
+        {
+            reset_point_map();
+            std::size_t un = 0;
+            const PointDef* up = upload_table(&un);
+            EXPECT(un == 24);                       // 默认表仍是 24 上送
+            bool any = false;
+            for (std::size_t i = 0; i < un; ++i) {
+                const char* nm = up[i].src;
+                if (nm != nullptr && std::strncmp(nm, "UDEF.", 5) == 0) any = true;
+            }
+            EXPECT(!any);
+        }
+        reset_point_map();
     }
 
     std::printf("\n=== P3 IEC104: PASS=%d FAIL=%d ===\n", g_pass, g_fail);
