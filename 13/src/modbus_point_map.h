@@ -232,15 +232,21 @@ static_assert(kBindingCount == static_cast<std::size_t>(EMS_EXT_BEGIN),
               "modbus 映射表必须覆盖 EXT 区之前的全部点："
               "新增了设备点却忘了在 kBindings 里绑定（未绑定的点会静默读不到）。");
 
-// ⓪' EXT 区必须是点表的**尾巴**
-//   上面那条断言依赖"EXT 在末尾"这个前提。前提本身也要钉住 ——
-//   否则有人把新点插到 EXT 之后，未绑定集合就不再"恰好是 EXT 区"了，
-//   而上面那条断言照样通过（数字还是对的，含义已经错了）。
+// ⓪' 点表的**尾巴**必须是 UDEF 区（v1.13 起）
+//   上面那条断言依赖"EXT 之前 = 设备侧全部点"这个前提。前提本身也要钉住 ——
+//   否则有人把新点插到 EXT 之后，`EMS_EXT_BEGIN` 会跟着变大，而 kBindings
+//   没变，上面那条会红（这是好的）；但若有人把 EXT 挪到中间，数字仍然对得上，
+//   含义已经错了。
+//   ★ v1.13：EXT 之后又追加了 UDEF 开放扩展区（32 槽），所以"点表末尾"从
+//     EMS_EXT_END 变成了 EMS_UDEF_END。EXT 仍然是"设备侧之后的第一段"，
+//     这一点由 `EMS_UDEF_BEGIN == EMS_EXT_END` 守着。
 //   ★ 同一事实在 C 侧（ems_point_table.c）也有一份等价守卫：
 //     那里守的是"数组长度别落队"，这里守的是"点区边界别错位"。
-static_assert(EMS_EXT_END == EMS_POINT_COUNT,
-              "EXT 点区必须是点表末尾：把点插到 EXT 之后会让"
-              "「未绑定集合 == EXT 区」这个前提失效。");
+static_assert(EMS_UDEF_END == EMS_POINT_COUNT,
+              "UDEF 点区必须是点表末尾：把点插到 UDEF 之后会让"
+              "「未绑定集合 == EXT + UDEF」这个前提失效。");
+static_assert(EMS_UDEF_BEGIN == EMS_EXT_END,
+              "UDEF 区必须紧接在 EXT 区之后（中间留空洞会让索引无法解释）。");
 
 // ① 逐点覆盖、位置 == 索引、点名非空
 constexpr bool bindings_well_formed() {
@@ -432,9 +438,15 @@ constexpr std::size_t kMaxReadBlocks = 16;
 //   items 的容量仍是 EMS_EXT_BEGIN（任何单台设备的手册点数都不会超过一个站的
 //   点位总数），所以数组长度不变，只是 count 变成可变的。
 //   多台设备并存时各持一份 PointMap，用 ModbusDeviceIO::set_point_map() 绑定。
+// 一张设备表的容量上限 = 点表总数（v1.13 起 72：设备侧 32 + EXT 8 + UDEF 32）。
+// 为什么不再用 EMS_EXT_BEGIN 定长：设备表现在可以绑 UDEF 槽位（开放词表），
+// 32 装不下。EXT 段仍然进不来 —— 由 `ems_is_device_bindable()` 在加载时拒。
+// 默认表（kBindings）长度仍是 EMS_EXT_BEGIN，两者是不同的事实，别合并。
+constexpr std::size_t kMaxMapPoints = static_cast<std::size_t>(EMS_POINT_COUNT);
+
 struct PointMap {
-    PointBinding items[EMS_EXT_BEGIN]{};
-    std::size_t  count = EMS_EXT_BEGIN;   // 恒等于 EMS_EXT_BEGIN（加载时校验行数）
+    PointBinding items[kMaxMapPoints]{};
+    std::size_t  count = EMS_EXT_BEGIN;   // 行数；默认表 = EMS_EXT_BEGIN，CSV 表 = 实际行数
     ReadBlock    blocks[kMaxReadBlocks]{};
     std::size_t  block_count = 0;
     bool         from_csv    = false;   // false = 内置默认表
@@ -461,7 +473,7 @@ inline bool derive_read_blocks(PointMap& m, std::string* why) {
 
         // 本表的点索引，按 address 升序。点数很小（≤ 40）且顺序基本已排好，
         // 用插入排序：不做无谓的 <algorithm> 依赖，也不会成为热点。
-        std::size_t idx[EMS_EXT_BEGIN];
+        std::size_t idx[kMaxMapPoints];
         std::size_t n = 0;
         for (std::size_t i = 0; i < m.count; ++i) {
             if (m.items[i].table == t) idx[n++] = i;
@@ -558,27 +570,33 @@ inline void reset_point_map() { active_map() = make_default_map(); }
 inline bool validate_map(const PointMap& m, std::string* why) {
     auto fail = [&](const std::string& s) { if (why) *why = s; return false; };
 
-    // ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过设备侧点数。
+    // ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过点表总槽位。
     //   v1.12 起"恰好 32 行"不再是契约 —— 一台 PCS 的手册只有 19 个点，
     //   硬凑 32 行只能靠编造地址，那比"少行"危险得多。
+    //   v1.13 起上限从 32 抬到 kMaxMapPoints（72）：设备表可以绑 UDEF 槽位。
     if (m.count == 0) {
         return fail("点表为空：至少要有 1 行（空表会让所有点恒为 0 地址）");
     }
-    if (m.count > static_cast<std::size_t>(EMS_EXT_BEGIN)) {
-        return fail("点表 " + std::to_string(m.count) + " 行，超过设备侧点数上限 " +
-                    std::to_string(EMS_EXT_BEGIN) + " 行");
+    if (m.count > kMaxMapPoints) {
+        return fail("点表 " + std::to_string(m.count) + " 行，超过槽位上限 " +
+                    std::to_string(kMaxMapPoints) + " 行");
     }
 
-    // ① 逐行：索引落在设备侧区、点名是该索引的真相源名字、索引不重复。
+    // ① 逐行：索引落在**设备可绑定区**、点名是该索引的真相源名字、索引不重复。
     //    ★ 不再要求"位置 == 索引"：设备表的行位置是它自己的排布，
     //      索引是站级槽位，两者靠 b.index 关联 —— 这一列就是设备→站级的映射。
-    bool seen_index[EMS_EXT_BEGIN] = {};
+    bool seen_index[kMaxMapPoints] = {};
     for (std::size_t i = 0; i < m.count; ++i) {
         const PointBinding& b = m.items[i];
 
-        if (b.index >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
+        if (b.index >= kMaxMapPoints) {
             return fail("第 " + std::to_string(i + 1) + " 行：索引 " +
-                        std::to_string(b.index) + " 落在 EXT 区，设备总线不承载 EXT 点");
+                        std::to_string(b.index) + " 越出点表范围");
+        }
+        if (!ems_is_device_bindable(static_cast<int>(b.index))) {
+            return fail("第 " + std::to_string(i + 1) + " 行：索引 " +
+                        std::to_string(b.index) + " 落在 EXT 区，设备总线不承载 EXT 点"
+                        "（EXT 由 104 网关写，现场设定不经过 Modbus）");
         }
         const char* truth = EMS_POINT_NAMES[b.index];
         if (truth == nullptr || b.name == nullptr || std::strcmp(b.name, truth) != 0) {
@@ -873,11 +891,16 @@ inline std::string export_point_map_csv(const PointMap& m) {
 //   落进站级槽位必须靠点名查。以前"行序即索引"把两件事混成一件，
 //   代价是任何一台设备都必须凑满 32 行。
 inline std::size_t index_of_name(const std::string& nm) {
-    for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_EXT_BEGIN); ++i) {
+    // 遍历**全表**，但跳过 EXT 区：EXT 是调度侧设定，设备总线上没有它的位置
+    // （这条边界由 `ems_is_device_bindable()` 表达，别在这里再抄一遍区间）。
+    // v1.13 起 UDEF.01..UDEF.32 可以被设备表绑定 —— 这是"开放词表"的入口：
+    // 现场把某个诊断量接到设备表第 N 行、点名写 UDEF.07，代码不用动。
+    for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_POINT_COUNT); ++i) {
+        if (!ems_is_device_bindable(static_cast<int>(i))) continue;
         const char* t = EMS_POINT_NAMES[i];
         if (t != nullptr && nm == t) return i;
     }
-    return static_cast<std::size_t>(EMS_EXT_BEGIN);
+    return static_cast<std::size_t>(EMS_POINT_COUNT);
 }
 
 // 从 CSV 加载点表。
@@ -933,10 +956,12 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
             if (c0 == "NAME" || c0 == "POINT" || r.col[0] == "点名") continue;
         }
 
-        if (row >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
+        // ★ v1.13：上限从设备侧点数（32）抬到点表总槽位（72）——
+        //   设备表现在可以绑 UDEF.01..32，32 行装不下。
+        if (row >= kMaxMapPoints) {
             std::snprintf(msg, sizeof(msg),
                           "第 %d 行：点表最多 %d 行，多出来的行会被静默丢弃 → 拒绝",
-                          lineNo, EMS_EXT_BEGIN);
+                          lineNo, static_cast<int>(kMaxMapPoints));
             std::fclose(f);
             return fail(msg);
         }
@@ -953,9 +978,11 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
         // 只含部分点的前提（PCS 表 19 行，行号 0..18 和站级索引根本不是一回事）。
         const std::string nm = trim_copy(r.col[0]);
         const std::size_t idx = index_of_name(nm);
-        if (idx >= static_cast<std::size_t>(EMS_EXT_BEGIN)) {
+        if (idx >= static_cast<std::size_t>(EMS_POINT_COUNT)) {
             std::snprintf(msg, sizeof(msg),
-                          "第 %d 行：点名 %s 不在点表真相源里（点名必须逐字相同）",
+                          "第 %d 行：点名 %s 不在点表真相源里（点名必须逐字相同；"
+                          "EXT.* 是调度侧设定，不能绑到设备总线；"
+                          "自定义量请用 UDEF.01..UDEF.32）",
                           lineNo, nm.c_str());
             std::fclose(f);
             return fail(msg);
@@ -1424,8 +1451,10 @@ inline int self_check(const PointMap& m) {
     int bad = 0;
     for (std::size_t i = 0; i < m.count; ++i) {
         const PointBinding& b = m.items[i];
+        // ★ v1.13：判据从"索引 < EMS_EXT_BEGIN"改成"设备可绑定区"——
+        //   UDEF.01..32 是设备侧槽位（走总线），EXT 只有 EXT 不该出现在设备表里。
         if (b.name == nullptr ||
-            b.index >= static_cast<std::size_t>(EMS_EXT_BEGIN)) { ++bad; continue; }
+            !ems_is_device_bindable(static_cast<int>(b.index))) { ++bad; continue; }
         // ★ v1.12：按 **b.index** 对真相源，不再要求"位置 == 索引"。
         //   设备表的第 0 行可能是 P_BAT（index 2），位置和索引本来就不该相等。
         const char* truth = EMS_POINT_NAMES[b.index];

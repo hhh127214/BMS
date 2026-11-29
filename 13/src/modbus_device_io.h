@@ -300,6 +300,19 @@ public:
     // 在脚下变"，不是"实现类是谁"。
     bool limits_are_live() const override { return true; }
 
+    // ⑩ 开放词表：按站级索引给出本设备最近一次读到的值。
+    //   判据复用 point_valid()：**本表绑了它** 且 **所在分块本拍成功** 且
+    //   **该点解码成功**，三者缺一不给 —— 少了任何一条，镜像器就会把一个
+    //   旧值/坏值当成"设备说过"，而 UDEF 槽位的量纲（绝缘电阻、簇压差）
+    //   恰恰是那种"错一个数量级就是事故"的量。
+    bool read_cached_point(std::size_t index, double* out) const override {
+        if (out == nullptr) return false;
+        if (index >= static_cast<std::size_t>(EMS_POINT_COUNT)) return false;
+        if (!point_valid(index)) return false;
+        *out = cache_[index];
+        return true;
+    }
+
     // =================================================================
     // 诊断（现场排障 + 测试判据）
     // =================================================================
@@ -340,8 +353,10 @@ public:
     }
 
     double cached(std::size_t index) const {
-        // 上界用设备侧点数（= cache_ 的长度），不是 binding_count（行数）。
-        return (index < static_cast<std::size_t>(EMS_EXT_BEGIN)) ? cache_[index] : 0.0;
+        // 上界用**点表总数**（= cache_ 的长度），不是 binding_count（行数）。
+        // v1.13 起点表总数是 72（32 设备侧 + 8 EXT + 32 UDEF），缓存必须同样宽 ——
+        // 否则一台设备表绑了 UDEF.07（站级索引 46）时，apply_block 会写越界。
+        return (index < static_cast<std::size_t>(EMS_POINT_COUNT)) ? cache_[index] : 0.0;
     }
 
     // ★ 本点的值当前是否可信 = **所在分块本拍成功** 且 **该点解码成功**。
@@ -554,11 +569,13 @@ private:
 
     // 值缓存：初值 = 0。未采集前不瞎猜（点表默认值在设备侧，
     // 主站没读到时"没有值"比"凭空给一个默认值"更诚实）。
-    // ★ 长度是**设备侧点数上限**（EMS_EXT_BEGIN），下标是**站级槽位**。
-    //   v1.12 起本表可以只覆盖其中一部分（PCS 表 19 点），但缓存仍按满 32 格开：
+    // ★ 长度是**点表总数**（kMaxMapPoints = EMS_POINT_COUNT = 72），下标是**站级槽位**。
+    //   v1.12 起本表可以只覆盖其中一部分（PCS 表 19 点），但缓存仍按满格开：
     //   下标必须始终是站级槽位，否则 value(EMS_P_LOAD) 会读到别的点。
-    double cache_[modbus::kBindingCount]    = {0.0};
-    bool   point_ok_[modbus::kBindingCount] = {false};
+    //   ★ v1.13：原来是 kBindingCount（=32），设备表一旦绑 UDEF 槽（索引 40..71）
+    //     就会写穿缓存 —— 那种越界不报错，只会踩到相邻成员。
+    double cache_[modbus::kMaxMapPoints]    = {0.0};
+    bool   point_ok_[modbus::kMaxMapPoints] = {false};
     // ★ 分块数必须按**上限**开：现场点表推导出的块可以比默认的 3 块多，
     //   写死 kReadBlockCount(3) 的话，加载一张散表就会越界写。
     bool   block_ok_[modbus::kMaxReadBlocks] = {false};

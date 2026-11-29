@@ -19,7 +19,11 @@
 
 #include <stddef.h>
 
-#define EMS_POINT_COUNT 40
+// 点表总数。分段：
+//   0..31   设备侧 32 点（MEAS 7 / CMD 3 / CFG 14 / STA 8）—— 13/ 的 kBindings 逐位对应
+//   32..39  EXT 外部设定 8 点（调度 → EMS，只走 IEC104，不过设备总线）
+//   40..71  UDEF 开放扩展区 32 槽（v1.13，语义由 config/point-map/udef.csv 声明）
+#define EMS_POINT_COUNT 72
 
 // ---------------------------------------------------------------------
 // 索引常量：用枚举固定顺序，运行时不做字符串比较
@@ -126,7 +130,42 @@ enum {
     EMS_EXT_EMS_ENABLE,                  // 0/1   EMS 投入退出（IOA 5002）
     EMS_EXT_SEQ,                         // -     本区写入序号（发布信号，0 = 从未收到）
     EMS_EXT_TS,                          // s     最后一次写入的时标（陈旧判定）
-    EMS_EXT_END                          // 哨兵：== EMS_POINT_COUNT
+    EMS_EXT_END,                         // 哨兵：EXT 区结束（v1.13 起**不再**是点表末尾）
+
+    // ---- UDEF 开放扩展区（v1.13）----
+    //
+    // 解决什么问题：
+    //   真实现场每换一个站型就要加点 —— 绝缘电阻、簇电压极差、风扇故障数、
+    //   告警字、消防、水浸、门禁…… 而点名是**编译期枚举**，每加一个量都要
+    //   同时改 07(枚举+名字表+区归属) / 13(kBindings) / P3(IOA 表) /
+    //   14(词表) / 15(前端) 五处，重编译四个 exe。行业里的做法不是"每来一个
+    //   量就发一版固件"，而是**预留一段通用槽位**：现场用一张配置表
+    //   （config/point-map/udef.csv）把槽位声明成具体物理量，代码一个字不动。
+    //
+    // 为什么是 32 个：
+    //   一个储能单元真实会上送的诊断量极少超过 30 个；32 个槽位在 Modbus 侧
+    //   正好 64 个寄存器 = 一次 FC04 读得完（协议上限 125）。
+    //
+    // ★ 为什么追加在 EXT_END 之后，而不是插在 CFG 后面：
+    //   索引是运行时坐标。中间插入会让其后所有点整体偏移，而共享内存里已有的
+    //   段不会跟着变 —— 现场表现为"点名对得上、值全是隔壁点的"。追加在末尾则
+    //   0..39 逐位不变，老段（40 点）与新段（72 点）在前 40 点上继续兼容。
+    //
+    // ★ 为什么默认值是 NaN 而不是 0：
+    //   绝缘电阻 0 MΩ 是"绝缘击穿"，簇压差 0 V 是"一切正常" —— 同一个 0 在不同
+    //   量纲下含义完全相反。**没配置过的槽位必须能被认出来**，而 double 里只有
+    //   NaN 是无歧义的"未知"。建段时写 NaN + 品质 GOOD；下游见到 NaN 就知道
+    //   "这个槽没人声明"，不会当真实值用。
+    EMS_UDEF_BEGIN = EMS_EXT_END,
+    EMS_UDEF_01 = EMS_UDEF_BEGIN,        // 用户自定义槽位 1
+    EMS_UDEF_02, EMS_UDEF_03, EMS_UDEF_04, EMS_UDEF_05, EMS_UDEF_06,
+    EMS_UDEF_07, EMS_UDEF_08, EMS_UDEF_09, EMS_UDEF_10, EMS_UDEF_11,
+    EMS_UDEF_12, EMS_UDEF_13, EMS_UDEF_14, EMS_UDEF_15, EMS_UDEF_16,
+    EMS_UDEF_17, EMS_UDEF_18, EMS_UDEF_19, EMS_UDEF_20, EMS_UDEF_21,
+    EMS_UDEF_22, EMS_UDEF_23, EMS_UDEF_24, EMS_UDEF_25, EMS_UDEF_26,
+    EMS_UDEF_27, EMS_UDEF_28, EMS_UDEF_29, EMS_UDEF_30, EMS_UDEF_31,
+    EMS_UDEF_32,
+    EMS_UDEF_END                         // 哨兵：== EMS_POINT_COUNT
 };
 
 // ---------------------------------------------------------------------
@@ -141,7 +180,8 @@ typedef enum {
     EMS_ZONE_CMD     = 1,   // EMS → 设备
     EMS_ZONE_CFG     = 2,   // 静态配置
     EMS_ZONE_STA     = 3,   // 设备 → EMS（状态/安全输入）
-    EMS_ZONE_EXT     = 4    // 调度 → EMS（外部设定）
+    EMS_ZONE_EXT     = 4,   // 调度 → EMS（外部设定）
+    EMS_ZONE_UDEF    = 5    // 设备 → EMS（开放扩展槽，语义由 udef.csv 声明）
 } ems_point_zone_t;
 
 // 便捷判据：读侧用它区分"这个点是设备量的"还是"外部设定的"
@@ -150,6 +190,15 @@ static inline int ems_is_ext_point(int index) {
 }
 static inline int ems_is_cmd_point(int index) {
     return index >= EMS_CMD_P_BAT && index <= EMS_CMD_P_LOWER;
+}
+// 开放扩展槽。**设备侧**（走总线、可被设备点表绑定），不是 EXT 那种外部设定。
+static inline int ems_is_udef_point(int index) {
+    return index >= EMS_UDEF_BEGIN && index < EMS_UDEF_END;
+}
+// 可被 Modbus 设备点表绑定的点区：MEAS/CMD/CFG/STA + UDEF。
+// 13/ 加载设备 CSV 时的唯一判据 —— EXT 是调度侧设定，设备总线上没有它的位置。
+static inline int ems_is_device_bindable(int index) {
+    return (index >= 0 && index < EMS_EXT_BEGIN) || ems_is_udef_point(index);
 }
 
 #ifdef __cplusplus

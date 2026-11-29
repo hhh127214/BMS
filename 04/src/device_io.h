@@ -58,6 +58,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include "data_models.h"
 
 namespace ems {
@@ -146,6 +148,26 @@ public:
     //       "没人通知就变了"的情况，刷新只会覆盖调用方的注入。
     //   EmsRuntime::attach_device() 据此自动打开运行期刷新，现场装配不会忘。
     virtual bool limits_are_live() const { return false; }
+
+    // ⑩ 按**站级索引**读取本设备最近一次的缓存值（v1.13 开放词表用）。
+    //
+    // 为什么需要它：MEAS/CMD/CFG/STA 那 32 个量有固定的
+    //   RealtimeSnapshot / DeviceLimits / DeviceStatus 结构承载，而 UDEF 区
+    //   （UDEF.01..UDEF.32）是**运行时才知道语义**的槽位 —— 不可能给每个槽
+    //   建一个 C++ 字段，否则"加一个量就改一次代码"这个病根本没治。
+    //   所以镜像是这样走的：适配器把设备读到的值按站级索引缓存，镜像器遍历
+    //   "本表绑定了哪些 UDEF 槽"，逐个 `read_cached_point(idx, &v)` 抄进 RT_DB。
+    //
+    // 默认实现返回 false，含义是"我这个适配器没有这种缓存"：
+    //   仿真 / 共享内存 / dlt645 都没有 UDEF 槽，加了本方法对它们**零影响**；
+    //   只有 ModbusDeviceIO（现场设备）覆写它。
+    //
+    // ★ index 越界、没有该点、该点本拍解码失败 → 一律 false。
+    //   调用方据此**不写**那个点：写 0 会被下游当成真实读数。
+    virtual bool read_cached_point(std::size_t index, double* out) const {
+        (void)index; (void)out;
+        return false;
+    }
 };
 
 } // namespace ems

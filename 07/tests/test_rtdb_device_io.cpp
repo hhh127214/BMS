@@ -109,8 +109,12 @@ static void reset_segment() {
 // 设备侧 → 共享内存：只写**设备侧拥有的点**（MEAS / STA / CFG）。
 // CMD.* 是 EMS 侧的下行区，设备侧只读不写 —— 现场就是靠「谁拥有这个点」
 // 划清两个进程的边界；写错会让事后追溯变成一团乱麻。
+//
+// ★ v1.13：只发**设备侧 32 点**（i < EMS_EXT_BEGIN）。EXT 是网关写的调度侧设定、
+//   UDEF 是开放槽（没声明时必须保持 NaN），设备侧进程对这两段都没有话语权 ——
+//   遍历全 72 点会把 EXT.EMS_ENABLE 之类写成 0，把 UDEF 槽写成 0（伪造读数）。
 static void publish_device_points(const MemoryDeviceIO& dev, RtDbPointWriter& w) {
-    for (std::size_t i = 0; i < EMS_POINT_COUNT; ++i) {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_EXT_BEGIN); ++i) {
         if (i >= static_cast<std::size_t>(EMS_CMD_P_BAT) &&
             i <= static_cast<std::size_t>(EMS_CMD_P_LOWER)) {
             continue;
@@ -175,13 +179,19 @@ static void test_25_point_table_contract(RtdbEnv& env) {
         EXPECT(rt_db_find_index_by_id(&env.handle, EMS_POINT_NAMES[i]) == i);
     }
 
-    // ---- 设备侧点表（MemoryDeviceIO）与 EMS 点表**逐字相同**
+    // ---- 设备侧点表（MemoryDeviceIO）与 EMS 的**设备侧 32 点**逐字相同
+    //
+    // ★ 不是"全 72 点"：EXT（调度侧设定，网关写）与 UDEF（开放槽，语义由
+    //   config/point-map/udef.csv 运行时声明）都不经过设备总线，
+    //   MemoryDeviceIO 这个进程内点表适配器没有它们的语义位置。
+    //   这条断言要钉的是"两个设备侧适配器对同一批点用同一批名字"，
+    //   不是"点表总数相等" —— 后者是 EMS_POINT_COUNT 自己的事。
     MemoryDeviceIO dev;
     std::size_t alias = 0;
-    for (std::size_t i = 0; i < EMS_POINT_COUNT; ++i) {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_EXT_BEGIN); ++i) {
         if (dev.has_point(EMS_POINT_NAMES[i])) ++alias;
     }
-    EXPECT(alias == static_cast<std::size_t>(EMS_POINT_COUNT));
+    EXPECT(alias == static_cast<std::size_t>(EMS_EXT_BEGIN));
 
     // ---- 设备侧写点（MEAS / STA / CFG）→ EMS 侧读量测（跨内存边界，设备→EMS）
     w.write(EMS_P_LOAD, 321.0);

@@ -95,6 +95,23 @@ import upmapconf  # noqa: E402
 PROJECT_ROOT = os.path.dirname(MODULE)
 BUILD_DIR = os.path.join(PROJECT_ROOT, "10", "build")
 
+# 实录素材目录。**是运行期数据**（.gitignore 第 84 行排除了 14/data/live/），
+# 所以干净的工作区/新克隆里没有它。凡是"要有实录才能验"的判据都必须先问这里，
+# 否则会出现最难查的一种红：**代码是对的，红是因为素材不在**。
+LIVE_DIR = os.path.join(PROJECT_ROOT, "14", "data", "live")
+
+
+def pick_live_csv():
+    """挑一段真实实录当素材（>200 字节的 live_*.csv，取最新）。没有返回 None。"""
+    if not os.path.isdir(LIVE_DIR):
+        return None
+    for fn in sorted(os.listdir(LIVE_DIR), reverse=True):
+        if fn.startswith("live_") and fn.endswith(".csv"):
+            p = os.path.join(LIVE_DIR, fn)
+            if os.path.getsize(p) > 200:
+                return p
+    return None
+
 
 class T:
     def __init__(self) -> None:
@@ -1061,6 +1078,62 @@ def main() -> int:
     t.eq(sm["requests"], 3, "基线全表扫描 3 次请求（IR / HR / DI 各一块）")
     t.ok(sm["ok"], "基线自身通过校验")
 
+    # ---- G1b. UDEF 开放槽（v1.13）----
+    #
+    # 守的是什么：设备点表可以绑 `UDEF.01..32`（13/ 早就允许，因为
+    # `index_of_name` 用的是 `ems_is_device_bindable`）。平台这边如果只认
+    # 基线 32 点，现场就会撞上"能存进库、界面上却判非法"这种两侧分叉 ——
+    # 而它恰恰是最难解释的一种：文件在、13/ 读得进去、界面说不行。
+    #
+    # 判据都对着"行为"或"数量"，不抄 40/71 这些属于 C 端布局的数字。
+    t.eq(len(pointmap.udef_names()), 32, "UDEF 32 个槽位（与 ems_point_table.h 一致）")
+    t.eq(pointmap.udef_name(7), "UDEF.07", "槽号补零两位（点名必须逐字相同）")
+    t.eq(len(pointmap.vocabulary()), 64, "词表 = 基线 32 + UDEF 32")
+    t.ok(all(n in pointmap.vocabulary() for n in ("UDEF.01", "UDEF.32")), "词表含 UDEF 两端")
+    t.ok("EXT.P_SETPOINT" not in pointmap.vocabulary(),
+         "词表不含 EXT（外部设定没有厂家寄存器可绑）")
+    t.ok(pointmap.is_udef_name("UDEF.07") and not pointmap.is_udef_name("UDEF.33")
+         and not pointmap.is_udef_name("UDEF.7"), "UDEF 点名严格判（33 / 不补零都拒）")
+
+    _udef_rows = pointmap.normalize([
+        {"name": "UDEF.01", "table": "IR", "address": 0, "encoding": "f32",
+         "word_order": "high", "scale": 0, "writable": "ro", "unit": "MΩ", "note": ""},
+        {"name": "UDEF.07", "table": "IR", "address": 2, "encoding": "u16",
+         "word_order": "high", "scale": 100, "writable": "ro", "unit": "V", "note": ""},
+        {"name": "MEAS.SOC", "table": "IR", "address": 3, "encoding": "u16",
+         "word_order": "high", "scale": 10000, "writable": "ro", "unit": "%", "note": ""},
+    ])
+    t.ok(pointmap.validate(_udef_rows) is not None, "绑 UDEF 槽的设备表能过校验")
+    _sm2 = _E(lambda: pointmap.summary(_udef_rows))
+    t.ok(_sm2 and _sm2["ok"] and _sm2["rows"] == 3, "UDEF 与站级点混排：预检通过（3 行）")
+    t.eq(_sm2["requests"] if _sm2 else None, 1,
+         "UDEF 与站级点同表混排仍按地址合并成 1 次请求（不因换点名而多扫）")
+
+    # 反向守卫：UDEF 是诊断量，标成可写必须被拒（它不属于指令段）
+    #   用显式 try 而不是 _E()：_E 会打一行 [EXC]，在"期望它抛"的用例里
+    #   看起来像失败，读日志的人要多想一步才知道那是预期的。
+    def _rejected(fn) -> bool:
+        try:
+            fn()
+            return False
+        except pointmap.PointMapError:
+            return True
+    _bad = [dict(r) for r in _udef_rows]
+    _bad[0]["writable"] = True
+    t.ok(_rejected(lambda: pointmap.validate(pointmap.normalize(_bad))),
+         "UDEF 槽标成可写(rw) → 拒绝（诊断量不参与控制）")
+
+    # udef.csv 缺失是正常状态：返回空表，不抛（与 07/ 的 kMissing 同语义）
+    t.eq(_E(lambda: pointmap.read_udef_table(
+        os.path.join(tmpdir, "_no_such_udef.csv"))), [], "udef.csv 缺失 → []，不报错")
+    # 而"文件在但写错"必须报：按"没配"跑过去会让一串 UDEF.xx 有值却没人知道是什么
+    _bad_udef = os.path.join(tmpdir, "_bad_udef.csv")
+    with open(_bad_udef, "w", encoding="utf-8") as f:
+        f.write("slot,label,unit,ioa,scale,note\n33,越界,,0,1,\n")
+    t.ok(_rejected(lambda: pointmap.read_udef_table(_bad_udef)),
+         "udef.csv 槽位越界 → 抛错（不静默按没配跑）")
+    os.unlink(_bad_udef)
+
     # ---- G2. normalize 幂等（这一条曾经是真 bug） ----
     #
     # 同一个 normalize() 要同时吃三种来源，它们的字段类型不同：
@@ -1096,7 +1169,11 @@ def main() -> int:
         ("指令点标成只读", _patched(7, writable=False)),
         ("指令点地址不连续", _patched(9, address=6)),
         ("点位地址重叠", _patched(4, address=7)),
-        ("行数少一行", base_rows[:-1]),
+        # ★ 这里原来有一条 `("行数少一行", base_rows[:-1])`，自 v1.12 起**必须删**：
+        #   子集是合法契约（一台 PCS 只有 19 个点）。留着它等于拿旧契约当判据，
+        #   而它失败的方式很隐蔽 —— 红的是"非法表没被拒"，读日志的人第一反应
+        #   会是"校验漏了"，实际是判据本身过期。子集合法性由下面 G2b 正控来守。
+        ("空表", []),
     ]
     for label, rows_bad in bad_cases:
         try:
@@ -1106,6 +1183,14 @@ def main() -> int:
             t.ok(True, f"非法表被拒：{label}")
         except Exception as e:          # noqa: BLE001
             t.ok(False, f"非法表被拒：{label}（异常类型不对：{type(e).__name__}）")
+
+    # 正控（v1.12）：少一行是**合法**子集，不是错。
+    # 与上面被删掉的 ("行数少一行", …) 是一对：那条过期了，但"少行没事"
+    # 这件事必须有另一条判据守着，否则下次有人把下限加回来也没人发现。
+    t.ok(_E(lambda: pointmap.validate(pointmap.normalize(base_rows[:-1]))) is not None,
+         "正控：31 行子集合法（行数不是判据）")
+    t.ok(_E(lambda: pointmap.validate(pointmap.normalize([]))) is None,
+         "空表仍被拒（子集不等于可以一张不填）")
 
     # ---- G4. 落盘文件判据（13/ 真正读的就是这个文件） ----
     target = pointmap.device_path("DEV-PCS-01")
@@ -1461,7 +1546,10 @@ def main() -> int:
         pointmap._atomic_write(act, b"\xef\xbb\xbf" + bad_text.encode("utf-8"))
         rb = _run_probe("--dump-map")
         t.ok(rb.returncode != 0, "反证：非法 active.csv 使 probe 退出码非 0")
-        t.ok("MEAS.P_PV" in (rb.stdout + rb.stderr),
+        # ★ 报错要点名的是**写错的那个**（MEAS.WRONG），不是被顶掉的原点名。
+        #   v1.12 改成"按名寻址"之前，校验按行位置比，报的是"第 2 行应为 MEAS.P_PV"；
+        #   现在索引由点名决定，能指出错在哪个名字才有用。
+        t.ok("MEAS.WRONG" in (rb.stdout + rb.stderr),
              "反证：失败信息指向被判为非法的点名")
         pointmap._atomic_write(act, keep_bytes)          # 复原
         t.eq(_run_probe("--dump-map").returncode, 0, "复原 active.csv 后 probe 恢复正常")
@@ -2685,9 +2773,17 @@ def main() -> int:
 
     # 审计里应留痕（引擎模式切换 / 引擎启停 / 仿真发起）
     acts = {r["action"] for r in auth.list_audit(conn, 200)}
-    for a in ("engine_mode", "sim_run_start", "sim_run_delete",
-              "engine_live_start", "engine_live_stop", "engine_live_reset"):
+    for a in ("engine_mode", "sim_run_start", "sim_run_delete"):
         t.ok(a in acts, f"审计记录动作 {a}")
+    # engine_live_* 这三条**只在有实录素材时才会发生**（起/停/复位实时引擎）。
+    # 素材目录 14/data/live/ 是运行期数据、不入库，干净工作区里没有 →
+    # 对应的那一整段（G12）本来就 skip 了，这时断言它们"必须留痕"是无解的：
+    # 红的是素材缺失，不是审计漏写。判据跟着数据走。
+    if pick_live_csv():
+        for a in ("engine_live_start", "engine_live_stop", "engine_live_reset"):
+            t.ok(a in acts, f"审计记录动作 {a}")
+    else:
+        print("  [SKIP] engine_live_* 审计断言 —— 没有 14/data/live/ 实录素材")
 
     # =================================================================
     # L. 跨域(CORS) 守卫 —— 静态层 + 端到端层
@@ -2870,15 +2966,7 @@ def main() -> int:
     conn12 = emsdb.init_db(g12_db)
     try:
         # 拿一段真实实录做素材：格式由 07/ 与 importer 共同约定，手造容易偏。
-        live_dir = os.path.join(_m14, "data", "live")
-        pick = None
-        if os.path.isdir(live_dir):
-            for fn in sorted(os.listdir(live_dir), reverse=True):
-                if fn.startswith("live_") and fn.endswith(".csv"):
-                    p_ = os.path.join(live_dir, fn)
-                    if os.path.getsize(p_) > 200:
-                        pick = p_
-                        break
+        pick = pick_live_csv()
         if not pick:
             t.skip("没有可用的实录 CSV 做素材（14/data/live/live_*.csv）")
         else:

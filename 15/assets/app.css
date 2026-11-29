@@ -570,6 +570,13 @@ input:focus, select:focus {
    看起来像"有一条告警没显示出来"，比不显示更让人分心。 */
 .pm-err:empty { display: none; }
 .pm-in { font-size: 12.5px; }
+/* UDEF 开放槽的中文名（v1.13）：挂在点名右侧的小字。
+   为什么不做成下拉选中文名：点名才是索引，中文名只是**注释**——做成可选项
+   会让人以为"改中文名就能换个点"，而实际换的是语义表里的另一行。
+   未声明时用告警色，因为那正是排障时要看的一条（值有、没人知道它是什么量）。 */
+.pm-udef { display: block; margin-top: 2px; font-size: 10.5px; line-height: 1.4;
+           color: var(--text-3); font-family: inherit; white-space: normal; }
+.pm-udef.bad { color: var(--warn); }
 
 /* ★ 「进行中」条（2026-10-19）：拉起整条链路要 5~10 s，这段时间按钮只是变灰，
    用户的原话是"点了没反应" —— 灰按钮不构成反馈。这里给出**正在做什么 + 已等

@@ -1719,8 +1719,37 @@ t.head('[N] renderPage 静默刷新');
                         word_order: 'high', scale: '100', writable: 'ro' }];
       t.ok(/整数编码/.test(check(u32bad[0], 0, u32bad, vocab) || ''),
            '★ u32 落在 DI 表被拦（寄存器编码不能进位表）');
+
+      /* ---- v1.13：UDEF 开放槽 ----
+         设备表可以绑 UDEF.01~32（13/ 早就允许，`ems_is_device_bindable`）。
+         前端词表若只认基线 32 点，现场就会撞上"后端能存、界面判非法"。 */
+      const uv = vocab.concat(['UDEF.01', 'UDEF.07']);
+      const urow = [{ name: 'UDEF.01', table: 'IR', address: '0', encoding: 'f32',
+                      word_order: 'high', scale: '0', writable: 'ro' }];
+      t.eq(check(urow[0], 0, urow, uv), '', '★ 绑 UDEF 槽的行预检通过');
+      const urw = [{ name: 'UDEF.01', table: 'IR', address: '0', encoding: 'f32',
+                     word_order: 'high', scale: '0', writable: 'rw' }];
+      t.ok(/只读/.test(check(urw[0], 0, urw, uv) || ''),
+           '★ UDEF 槽标 rw 被拦（诊断量不参与控制）');
+      t.ok(!!check(urow[0], 0, urow, vocab), '★ UDEF 点名不在词表时被拦（词表决定合法性）');
     }
   }
+
+  /* ---- v1.13：UDEF 语义表在界面上的出口 ----
+     槽位号本身没有信息量（UDEF.07 是绝缘电阻还是簇压差，只有 udef.csv 知道）。
+     三个出口都要真接上，否则用户面对的是一列数字。 */
+  t.ok(pagesCode.includes('st.udef = pm.udef'),
+       '★ 点表页收服务端给的 udef 语义表');
+  t.ok(pagesCode.includes('function udefSlot('),
+       '★ 有 udefSlot() 把点名翻成中文名');
+  t.ok(pagesCode.includes('/^UDEF\\.(\\d{2})$/'),
+       '★ 槽号解析用严格正则（UDEF.7 / UDEF.33 都当"不认识"）');
+  t.ok(pagesCode.includes('pm-udef') && css.includes('.pm-udef'),
+       '★ 中文名样式存在（只在页面里加 class、CSS 没定义就是隐形字）');
+  t.ok(pagesCode.includes('未在 udef.csv 声明'),
+       '★ "绑了但没声明"在表格里说得出来（值有、没人知道是什么量）');
+  t.ok(pagesCode.includes('个 UDEF 槽未声明'),
+       '★ 未声明槽在页头就有提示徽标（不用滚到表格里逐行找）');
 
   /* ---- v1.12：批量套用（同型号多台实例化）----
      后端有接口不算交付：用户点不到入口，功能等于不存在。

@@ -49,6 +49,7 @@
 
 #include "rtdb_device_io.h"      // 07/src/rtdb  共享内存实时库适配器
 #include "rtdb_mirror.h"         // 07/src/rtdb  采集值 → 实时库镜像（上端 104 的数据源）
+#include "udef_table.h"          // 07/src/rtdb  UDEF 开放槽位的语义表（config/point-map/udef.csv）
 #include "station_aggregator.h"  // 07/src/rtdb  站级汇聚（P_LOAD = P_GRID+P_PV+P_BAT）
 
 #include <chrono>
@@ -113,7 +114,8 @@ void print_limits(const DeviceLimits& l) {
 //     不是靠 if 判断拦住的。runtime 不存在，就没有任何写设备的调用点。
 // ---------------------------------------------------------------------
 int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr,
-                  StationAggregator* agg = nullptr) {
+                  StationAggregator* agg = nullptr,
+                  const modbus::PointMap* pmap = nullptr) {
     const int steps = a.steps_or(10);
     std::printf("\n---- 只读巡检：%d 拍 × %.3f s ----\n", steps, a.dt);
     std::printf("  适配器   : %s\n", io.name());
@@ -215,6 +217,13 @@ int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
             ms.t_c    = snap.temperature_c;
             ms.soh    = snap.soh;
             mir->publish(ms, nullptr, st, lim_cache);
+            // 开放词表：设备表若绑了 UDEF 槽，一并抄进去（没有就一行都不写）。
+            // 三条判据在 RtdbMirror::publish_udef 里（绑没绑 / 可不可信 / 整拍有效）。
+            if (pmap != nullptr) {
+                mir->publish_udef(io, *pmap,
+                                  st.data_valid ? rtdb_quality::kGood
+                                                : rtdb_quality::kUncertain);
+            }
         }
 
         // ---- 站级汇聚（--aggregate-station）----
@@ -272,7 +281,8 @@ int drive_inspect(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
 // 闭环控制（会真的下发指令）
 // ---------------------------------------------------------------------
 int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr,
-                  StationAggregator* agg = nullptr) {
+                  StationAggregator* agg = nullptr,
+                  const modbus::PointMap* pmap = nullptr) {
     const int steps = a.steps_or(6000);
 
     // ---- 预读体检：读不到就不许下发 ----
@@ -365,7 +375,14 @@ int drive_control(IDeviceIO& io, const field::Args& a, RtdbMirror* mir = nullptr
             mc.p_upper = r.p_upper;
             mc.p_lower = r.p_lower;
 
-            mir->publish(ms, &mc, io.read_status(), rt.device_limits());
+            const DeviceStatus st_now = io.read_status();
+            mir->publish(ms, &mc, st_now, rt.device_limits());
+            // 开放词表：与只读路径同一套判据（见 RtdbMirror::publish_udef）
+            if (pmap != nullptr) {
+                mir->publish_udef(io, *pmap,
+                                  st_now.data_valid ? rtdb_quality::kGood
+                                                    : rtdb_quality::kUncertain);
+            }
         }
 
         // ---- 站级汇聚 ----
@@ -431,6 +448,74 @@ int run_modbus(const field::Args& a) {
                 static_cast<unsigned long long>(modbus::active_map().count));
     std::printf("  设备地址 : %s:%d  从站号 %d\n", a.host.c_str(), a.port, a.unit);
 
+    // ---- UDEF 开放槽位的语义表（config/point-map/udef.csv）----
+    //
+    // 它**不参与数据通路**：值照抄、槽位照写，语义只是给人看的。
+    // 但没有它，界面上一列 `UDEF.07` 谁也不知道是什么量 —— 所以这里做两件事：
+    //   ① 打印已声明的槽位（现场核对"这张表到底加了什么"）；
+    //   ② 把"设备表绑了、语义表没声明"的槽位喊出来 —— 那才是排障时要命的
+    //      情况，而它不会以任何形式表现为错误（值是好的、名字是对的）。
+    //
+    // 文件不存在 = 正常（没有自定义点的站是绝大多数）→ 不报错。
+    // 文件存在但写错 = 拒绝启动：让"配置写错了"与"还没配"在行为上分开。
+    {
+        const std::string udir  = modbus::default_point_map_dir();
+        const std::string upath = udir + "/udef.csv";
+        ems::udef::Table udefs;
+        std::string urep;
+        const ems::udef::LoadResult lr = ems::udef::load(upath.c_str(), &udefs, &urep);
+        if (lr == ems::udef::LoadResult::kBad) {
+            std::printf("\n[FAIL] UDEF 语义表 %s 格式错误，拒绝启动。\n", upath.c_str());
+            std::printf("  原因：%s\n", urep.c_str());
+            std::printf("  为什么拦在这里：坏表若被当成「没有自定义点」跑，现场会看到\n");
+            std::printf("  一串 UDEF.xx 却有值 —— 谁也不知道那些数是什么，而系统不报错。\n");
+            return 3;
+        }
+        if (lr == ems::udef::LoadResult::kOk && !udefs.empty()) {
+            std::printf("  UDEF 声明 : %llu 个槽位（%s）\n",
+                        static_cast<unsigned long long>(udefs.n), upath.c_str());
+            const std::size_t kMaxShow = 8;
+            for (std::size_t i = 0; i < udefs.n && i < kMaxShow; ++i) {
+                const ems::udef::Entry& e = udefs.e[i];
+                std::printf("              UDEF.%02d = %s%s%s%s\n", e.slot,
+                            e.label.c_str(),
+                            e.unit.empty() ? "" : " / ",
+                            e.unit.c_str(),
+                            e.ioa > 0 ? "" : "（不上送 104）");
+            }
+            if (udefs.n > kMaxShow) {
+                std::printf("              …… 其余 %llu 个见文件\n",
+                            static_cast<unsigned long long>(udefs.n - kMaxShow));
+            }
+        }
+
+        // 一致性：本表绑了哪些 UDEF 槽？有没有没声明的？
+        std::string undeclared;
+        std::size_t n_udef = 0;
+        const modbus::PointMap& pm0 = modbus::active_map();
+        for (std::size_t r = 0; r < pm0.count; ++r) {
+            const std::size_t idx = pm0.items[r].index;
+            if (!ems_is_udef_point(static_cast<int>(idx))) continue;
+            ++n_udef;
+            const int slot = static_cast<int>(idx) - EMS_UDEF_BEGIN + 1;
+            if (udefs.find(slot) == nullptr) {
+                if (!undeclared.empty()) undeclared += "、";
+                undeclared += "UDEF." + (slot < 10 ? std::string("0") : std::string()) +
+                              std::to_string(slot);
+            }
+        }
+        if (n_udef > 0) {
+            std::printf("             本表绑定 UDEF 槽 %llu 个\n",
+                        static_cast<unsigned long long>(n_udef));
+        }
+        if (!undeclared.empty()) {
+            std::printf("\n  [WARN] 本表绑定了 %s，但 %s 里没有声明它们是什么量。\n",
+                        undeclared.c_str(), upath.c_str());
+            std::printf("         值照常采集与镜像，但界面 / 报表只会显示槽位号。\n");
+            std::printf("         处置：在 udef.csv 里加一行  slot,label,unit,ioa,scale,note\n");
+        }
+    }
+
     ModbusDeviceIO::Config cfg;
     cfg.host       = a.host;
     cfg.port       = static_cast<std::uint16_t>(a.port);
@@ -452,19 +537,31 @@ int run_modbus(const field::Args& a) {
             //   设备级点表（华为 PCS 19 行、电表 2 行）里没有别的设备的量，
             //   无条件写全 7 个站级量就会把光伏/电表进程刚写的真值覆盖成 0，
             //   而且两边都不报错。整站 32 点表 → 掩码全 1，行为逐位不变。
-            bool mapped[modbus::kBindingCount] = {false};
-            std::size_t nMapped = 0;
-            for (std::size_t i = 0; i < modbus::kBindingCount; ++i) {
+            // ★ v1.13：掩码宽度 = 点表总数（72），不再按 kBindingCount（32）。
+            //   多出来的两段是 EXT（32..39，本类永不写）与 UDEF（40..71，
+            //   由 put_udef 单独走）。掩码必须能表达"本表绑没绑 UDEF.07" —
+            //   否则"没绑"与"绑了但没读到"在写入侧不可区分，会被顺手写成 0。
+            bool mapped[EMS_POINT_COUNT] = {false};
+            std::size_t nMapped = 0, nUdef = 0;
+            for (std::size_t i = 0; i < static_cast<std::size_t>(EMS_POINT_COUNT); ++i) {
                 mapped[i] = modbus::is_mapped(i);
-                if (mapped[i]) ++nMapped;
+                if (mapped[i]) {
+                    ++nMapped;
+                    if (ems_is_udef_point(static_cast<int>(i))) ++nUdef;
+                }
             }
-            mir.set_mapped(mapped, modbus::kBindingCount);
+            mir.set_mapped(mapped, static_cast<std::size_t>(EMS_POINT_COUNT));
             std::printf("  实时库镜像: 已接通（写 MEAS/STA/CFG%s）\n",
                         a.control ? " + CMD" : "，不写 CMD");
             std::printf("             本表绑定 %llu / %llu 个站级点（未绑定的不写，"
                         "避免覆盖其它设备进程的值）\n",
                         static_cast<unsigned long long>(nMapped),
                         static_cast<unsigned long long>(modbus::kBindingCount));
+            if (nUdef > 0) {
+                std::printf("             其中 UDEF 开放槽 %llu 个"
+                            "（语义见 config/point-map/udef.csv）\n",
+                            static_cast<unsigned long long>(nUdef));
+            }
         } else {
             // 不阻断采集：现场"先起采集、后起实时库初始化器"是常见顺序。
             // 但必须喊出来 —— 否则上端 104 一直发初值，而链路和点表都看着正常。
@@ -514,7 +611,12 @@ int run_modbus(const field::Args& a) {
                     "（其余设备进程都不绑这个点）\n");
     }
 
-    return a.control ? drive_control(io, a, m, aggp) : drive_inspect(io, a, m, aggp);
+    // 传本进程的点表：开放词表要按它遍历"本表绑了哪些 UDEF 槽"。
+    // 不用全局 active_map() —— 一个进程可以装多张表（多设备复用一个 exe），
+    // 拿全局表会把别台设备的槽位也抄进来。
+    const modbus::PointMap& pm = io.point_map();
+    return a.control ? drive_control(io, a, m, aggp, &pm)
+                     : drive_inspect(io, a, m, aggp, &pm);
 }
 
 // ---------------------------------------------------------------------

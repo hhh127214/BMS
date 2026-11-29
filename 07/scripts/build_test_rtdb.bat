@@ -71,6 +71,22 @@ if errorlevel 1 (
 )
 build\test_station_aggregator.exe
 set RC=%errorlevel%
+if not "%RC%"=="0" (
+    echo.
+    echo === TESTS FAILED ===
+    endlocal & exit /b %RC%
+)
+
+echo === build and run UDEF (open vocabulary) tests (T61~T67) ===
+g++ -std=c++17 -Wall -O2 -I src -I src\rtdb -I vendor\rt_db -I ..\04\src -I ..\13\src ^
+    tests\test_udef_slots.cpp build\rt_db_api.o build\ems_point_table.o build\ems_rt_db_setup.o ^
+    -o build\test_udef_slots.exe
+if errorlevel 1 (
+    echo [FAIL] test_udef_slots compile failed
+    endlocal & exit /b 1
+)
+build\test_udef_slots.exe
+set RC=%errorlevel%
 
 if %RC% == 0 (
     echo.

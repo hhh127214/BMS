@@ -7,13 +7,23 @@
 
 #include "ems_point_table.h"
 
+#include <math.h>   // NAN —— UDEF 槽位的"未配置"哨兵值
+
 // 编译期守卫（C99 没有 static_assert，用"负长度数组"等价表达）：
-//   EMS_EXT_END 必须等于 EMS_POINT_COUNT。
+//   EMS_UDEF_END 必须等于 EMS_POINT_COUNT。
 // 为什么要它：这两个数一处是"点区边界"、一处是"数组长度"，
 //   加点时只改一处 → 数组少一个元素（C 会把缺的元素补 0，**不报错**）→
 //   某个点名字变成 NULL，现场表现为"点名对得上、值全是隔壁点的"。
-typedef char ems_ext_end_must_equal_point_count
-    [(EMS_EXT_END == EMS_POINT_COUNT) ? 1 : -1];
+// v1.13 起哨兵从 EMS_EXT_END 移到 EMS_UDEF_END（EXT 之后还有 UDEF 区），
+// 两条都必须成立：EXT 区仍在 32..39、UDEF 区紧接其后。
+typedef char ems_udef_end_must_equal_point_count
+    [(EMS_UDEF_END == EMS_POINT_COUNT) ? 1 : -1];
+typedef char ems_udef_begin_must_follow_ext
+    [(EMS_UDEF_BEGIN == EMS_EXT_END) ? 1 : -1];
+typedef char ems_ext_must_have_8_slots
+    [(EMS_EXT_END - EMS_EXT_BEGIN == 8) ? 1 : -1];
+typedef char ems_udef_must_have_32_slots
+    [(EMS_UDEF_END - EMS_UDEF_BEGIN == 32) ? 1 : -1];
 
 const char* const EMS_POINT_NAMES[EMS_POINT_COUNT] = {
     "MEAS.P_LOAD", "MEAS.P_PV", "MEAS.P_BAT", "MEAS.P_GRID",
@@ -28,7 +38,17 @@ const char* const EMS_POINT_NAMES[EMS_POINT_COUNT] = {
     "STA.BMS_CHG_FORBID", "STA.BMS_DIS_FORBID",
     // ---- EXT：外部设定（调度 → EMS）----
     "EXT.P_SETPOINT", "EXT.P_UPPER_SET", "EXT.P_LOWER_SET", "EXT.D_TARGET",
-    "EXT.PCS_ONOFF", "EXT.EMS_ENABLE", "EXT.SEQ", "EXT.TS"
+    "EXT.PCS_ONOFF", "EXT.EMS_ENABLE", "EXT.SEQ", "EXT.TS",
+    // ---- UDEF：开放扩展区（v1.13）----
+    // 名字刻意是**通用槽位号**，不是物理量名：物理量由 config/point-map/udef.csv
+    // 声明（"第 7 槽 = 直流侧绝缘电阻 / MΩ / IOA 4020"）。这样现场加点只改配置，
+    // 不动代码、不重编译 —— 这是"开放词表"的全部意义。
+    "UDEF.01", "UDEF.02", "UDEF.03", "UDEF.04", "UDEF.05", "UDEF.06",
+    "UDEF.07", "UDEF.08", "UDEF.09", "UDEF.10", "UDEF.11", "UDEF.12",
+    "UDEF.13", "UDEF.14", "UDEF.15", "UDEF.16", "UDEF.17", "UDEF.18",
+    "UDEF.19", "UDEF.20", "UDEF.21", "UDEF.22", "UDEF.23", "UDEF.24",
+    "UDEF.25", "UDEF.26", "UDEF.27", "UDEF.28", "UDEF.29", "UDEF.30",
+    "UDEF.31", "UDEF.32"
 };
 
 const char* const EMS_POINT_UNITS[EMS_POINT_COUNT] = {
@@ -38,7 +58,15 @@ const char* const EMS_POINT_UNITS[EMS_POINT_COUNT] = {
     "kW", "s", "kW/s", "kW", "-", "-", "-", "-",
     "bool", "bool", "bool", "bool", "bool", "bool",
     "bool", "bool",
-    "kW", "kW", "kW", "kW", "bool", "bool", "-", "s"
+    "kW", "kW", "kW", "kW", "bool", "bool", "-", "s",
+    // UDEF 的单位由 udef.csv 声明，点表里**留空**。
+    // 为什么不在这里写 "-" 或 "": 单位是"这个量是什么"的一部分，槽位在没被
+    // 声明之前没有单位可言。留空串让 self_check 的逐字比对保持确定性
+    // （共享内存里就是这个空串），而 udef.csv 里的单位只作人眼展示与 104 上送。
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", ""
 };
 
 const double EMS_POINT_DEFAULTS[EMS_POINT_COUNT] = {
@@ -72,7 +100,22 @@ const double EMS_POINT_DEFAULTS[EMS_POINT_COUNT] = {
              //   → 一上线 EMS 只监视不调节，冷启动不可用。
              //   这与 A1 把禁充放位默认成 0 是同一类坑，处置也相同。
     0.0,     // EXT.SEQ          0 = 从未收到过任何外部设定 → 整区视为无效
-    0.0      // EXT.TS           0 = 从未
+    0.0,     // EXT.TS           0 = 从未
+    // ---- UDEF：开放扩展区（v1.13）----
+    // ★ 默认值是 **NaN**，不是 0。这条不是风格问题，是安全口径：
+    //     · 绝缘电阻 0 MΩ = 绝缘击穿（最严重的故障之一）
+    //     · 簇电压极差 0 V = 一致性完美（最健康的状态）
+    //   同一个 0 在不同量纲下含义完全相反。而"槽位没人声明"这件事**必须
+    //   能被下游认出来** —— double 里只有 NaN 是无歧义的"未知/未配置"。
+    //   所以未在 udef.csv 里声明的槽位，全段保持 NaN；下游见到 NaN 就知道
+    //   "这不是数据"，而不是"读到 0"。
+    //   ★ 与站级汇聚那条判据是同一个哲学：`ems_rt_db_setup()` 建段时会给
+    //     每个点写"默认值 + 品质 GOOD + 时标现在"，所以"没配"和"值是 0"
+    //     在 值/品质/时标 三维上不可区分 —— 只有哨兵值 / sequence 能做到。
+    NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+    NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+    NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN,
+    NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN
 };
 
 // ---------------------------------------------------------------------
@@ -85,16 +128,20 @@ const char* ems_zone_name(ems_point_zone_t z) {
         case EMS_ZONE_CFG:  return "CFG";
         case EMS_ZONE_STA:  return "STA";
         case EMS_ZONE_EXT:  return "EXT";
+        case EMS_ZONE_UDEF: return "UDEF";
         default:            return "INVALID";
     }
 }
 
 ems_point_zone_t ems_point_zone_of(int index) {
     // ★ 全部用**枚举值**写边界，不抄数字 —— 点表一动，这里跟着动。
+    // ★ v1.13 起最后一档不能再写 `return EMS_ZONE_EXT`：EXT 之后还有 UDEF 区，
+    //   把它一起归成 EXT 会让"设备点表能不能绑这个点"的判据全错。
     if (index < 0 || index >= EMS_POINT_COUNT) return EMS_ZONE_INVALID;
     if (index < EMS_CMD_P_BAT)                 return EMS_ZONE_MEAS;
     if (index < EMS_CFG_CAP_KWH)               return EMS_ZONE_CMD;
     if (index < EMS_STA_BMS)                   return EMS_ZONE_CFG;
     if (index < EMS_EXT_BEGIN)                 return EMS_ZONE_STA;
-    return EMS_ZONE_EXT;
+    if (index < EMS_UDEF_BEGIN)                return EMS_ZONE_EXT;
+    return EMS_ZONE_UDEF;
 }

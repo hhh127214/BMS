@@ -1162,15 +1162,50 @@ def _pm_summary(rows: list[dict]) -> dict:
 
 
 def _pm_vocabulary(rows: list[dict]) -> list[str]:
-    """基线词表（站级点名全集）。基线文件缺失时退回本表点名。
+    """可绑定点名全集（基线 32 点 + UDEF 32 槽）。基线缺失时退回本表点名。
 
     为什么不让它把 GET 打成 500：读点表是"看一眼这台配成什么样"的动作，
     基线文件不在是**部署问题**，该在保存时由 validate() 报，而不是让整页读不出来。
+
+    ★ v1.13 起不再只给基线：设备表可以绑 UDEF 开放槽（`UDEF.01..32`），
+      13/ 早就能读，界面不给词表等于"能存进去但界面判非法"。
     """
     try:
-        return [r["name"] for r in pointmap.read_baseline()]
+        return pointmap.vocabulary()
     except pointmap.PointMapError:
         return [r["name"] for r in rows]
+
+
+def _pm_udef(rows: list[dict]) -> dict:
+    """UDEF 槽位的语义表 + 本表用到了哪些（供界面显示中文名 / 提示未声明）。
+
+    三种状态必须分开（与 07/ 启动日志同一口径）：
+      declared=false            udef.csv 不存在或没写这个槽 → 只显示槽位号
+      declared=true,label 空   写了一半
+      bound 里有它但没声明      ★ 这才是要报警的那种不一致
+    """
+    try:
+        table = pointmap.read_udef_table()
+    except pointmap.PointMapError as e:
+        # 表坏了照样让页面读得出来，但把原因带上去（保存时 validate 也会挡）
+        return {"slots": [], "bound": [], "undeclared": [], "error": e.message}
+    by_slot = {r["slot"]: r for r in table}
+    bound = []
+    for r in rows:
+        nm = str(r.get("name") or "").strip()
+        if pointmap.is_udef_name(nm):
+            bound.append(int(nm.split(".")[1]))
+    return {
+        "slots": [{"slot": k, "name": pointmap.udef_name(k),
+                   "label": by_slot[k]["label"] if k in by_slot else "",
+                   "unit": by_slot[k]["unit"] if k in by_slot else "",
+                   "ioa": by_slot[k]["ioa"] if k in by_slot else 0,
+                   "declared": k in by_slot}
+                  for k in range(1, pointmap.UDEF_COUNT + 1)],
+        "bound": bound,
+        "undeclared": sorted(k for k in bound if k not in by_slot),
+        "table_path": pointmap.UDEF_TABLE_PATH,
+    }
 
 
 # ---------------------------------------------------------------------
@@ -1279,6 +1314,10 @@ def h_point_map(conn, query, body, user, params) -> tuple[int, dict]:
         #   旧契约又抄了一遍：19 行的 PCS 表一导入就被判成"行数不对"。
         #   校验的权威仍在服务端 validate()，这里只是让界面先说人话。
         "vocabulary": _pm_vocabulary(rows),
+        # UDEF 槽位语义（v1.13）：界面据此把 UDEF.07 显示成"簇电压极差 / V"，
+        # 并在"绑了但没声明"时给出提示。**只用于显示与预填** ——
+        # 上送哪些点、用什么 IOA 只由 P3 转发表决定，这里不参与。
+        "udef": _pm_udef(rows),
         "summary": _pm_summary(rows),
         "conn": c,
         "path": target,

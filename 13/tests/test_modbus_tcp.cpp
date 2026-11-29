@@ -33,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -523,16 +524,21 @@ static void test_14_point_map() {
     // 与 ems_point_table.h 的点名逐字一致
     EXPECT_EQ(self_check(), 0);
     EXPECT_EQ(mapped_point_count(), (std::size_t)kBindingCount);
-    // ★ A3.1 起点表是 40 点：前 32 点是设备/EMS 侧（Modbus 绑定它们），
-    //   后 8 点是 EXT 外部设定（调度侧概念，**不经设备总线**）。
-    //   这里同时钉住两个数 —— 只钉一个的话，"EXT 区被误当设备点"或
-    //   "EXT 区被误当已绑定"都不会红。
+    // ★ 点表三段：32 设备侧（Modbus 绑定）+ 8 EXT（调度侧，**不经总线**）
+    //   + 32 UDEF（v1.13 开放扩展槽，默认表也不绑，语义由 udef.csv 声明）。
+    //   这里把四件事同时钉住 —— 只钉一个的话，"EXT 被误当设备点"、
+    //   "UDEF 被误当已绑定"、"UDEF 没接在 EXT 后面"都不会红。
     EXPECT_EQ(EMS_EXT_BEGIN, 32);      // 设备侧点数（= Modbus 绑定数）
-    EXPECT_EQ(EMS_POINT_COUNT, 40);    // 点表总点数
-    EXPECT_EQ(EMS_EXT_END, EMS_POINT_COUNT);
+    EXPECT_EQ(EMS_EXT_END, 40);        // EXT 区结束
+    EXPECT_EQ(EMS_UDEF_BEGIN, 40);     // UDEF 紧接 EXT
+    EXPECT_EQ(EMS_UDEF_END, 72);       // UDEF 区结束
+    EXPECT_EQ(EMS_POINT_COUNT, 72);    // 点表总点数
+    EXPECT_EQ(EMS_UDEF_END, EMS_POINT_COUNT);
 
     // ★ 分块规划：读全 32 点只需 3 次请求。
     //   这个数字是**契约**：谁把实现改回"一点一次请求"，它变成 32。
+    //   ★ v1.13 把点表扩到 72 点后它**仍是 3** —— 默认表不绑 UDEF，
+    //     扩容不该让现场多花一次请求。这条断言就是那件事的证据。
     EXPECT_EQ(full_scan_request_count(), 3);
     EXPECT_EQ(kReadBlocks[0].count, 40);   // 输入寄存器 0..39
     EXPECT_EQ(kReadBlocks[1].count, 6);    // 保持寄存器 0..5（指令）
@@ -567,6 +573,98 @@ static void test_14_point_map() {
     // 免得后人"统一字序"时把这条区分度抹掉而毫无察觉
     EXPECT(kBindings[EMS_P_BAT].word_order == WordOrder::kLowWordFirst);
     EXPECT(kBindings[EMS_P_GRID].word_order == WordOrder::kHighWordFirst);
+}
+
+// 前向声明：write_text_file 定义在 CSV 一组测试那里（本文件后半段），
+// 而 T14b 要用它 —— 与其把整个用例搬来搬去，不如声明一行。
+static bool write_text_file(const char* path, const std::string& s);
+
+// =====================================================================
+// T14b 开放词表（UDEF）：设备表可以绑自定义槽位
+//
+// 这一条测的是**加载器**这一侧：CSV 里写 UDEF.07 能不能过校验、
+// 索引是不是按名字落、u32 的宽度是不是算对。
+// 站级槽位那侧（写入 / 掩码 / NaN）由 07/tests/test_udef_slots.cpp 覆盖。
+//
+// ★ EXT 必须被拒：EXT 是"调度 → EMS"的外部设定，只走 IEC104。
+//   如果它能被绑到设备总线，现场就会出现"网关写的设定点被采集进程每拍覆盖"，
+//   而两边都不报错 —— 所以这一条是边界，不是风格。
+// =====================================================================
+static void test_14b_udef_bindable() {
+    std::printf("T14b 设备表可绑 UDEF 槽位（EXT 必须被拒）\n");
+    reset_point_map();
+
+    // ---- ① 合法：在整站表末尾追加两个 UDEF 行 ----
+    std::string csv = export_point_map_csv(active_point_map());
+    if (!csv.empty() && csv.back() != '\n') csv += "\n";
+    csv += "UDEF.07,IR,320,f32,high,0,ro,Mohm,insulation\n";
+    csv += "UDEF.02,IR,324,u32,high,1,ro,,alarm_word1\n";
+    const char* path = "build/_t14b_udef.csv";
+    EXPECT(write_text_file(path, csv));
+
+    std::string rep;
+    EXPECT(load_point_map_csv(path, &rep));
+    if (!rep.empty()) std::printf("        加载报告：%s\n", rep.c_str());
+
+    // 行数 = 32 + 2；索引按**名字**落，不按行号
+    EXPECT_EQ(active_point_map().count, static_cast<std::size_t>(34));
+    EXPECT_EQ(binding_for_index(EMS_UDEF_07).address, 320);
+    EXPECT_EQ(binding_for_index(EMS_UDEF_02).address, 324);
+    // u32 是宽编码：占两个字
+    EXPECT(binding_for_index(EMS_UDEF_02).encoding == Encoding::kU32);
+    EXPECT_EQ(binding_for_index(EMS_UDEF_02).reg_count(), 2);
+    EXPECT(binding_for_index(EMS_UDEF_07).encoding == Encoding::kF32);
+
+    // 名字 → 索引（现场填表就靠这一条，写错一个字就绑不上）
+    EXPECT_EQ(index_of_name("UDEF.07"), static_cast<std::size_t>(EMS_UDEF_07));
+    EXPECT_EQ(index_of_name("UDEF.02"), static_cast<std::size_t>(EMS_UDEF_02));
+    EXPECT_EQ(index_of_name("EXT.P_SETPOINT"),
+              static_cast<std::size_t>(EMS_POINT_COUNT));
+
+    // 分块：320/324 距原 IR 段（0..39）很远 → 多一块；点表校验仍要过
+    EXPECT_EQ(self_check(), 0);
+    EXPECT(active_block_count() >= static_cast<std::size_t>(4));
+
+    // 解码走的是 UDEF 槽自己的地址（不是"接在最后一行后面"）
+    std::uint16_t blk[400] = {0};
+    double v = 0.0;
+    // 在 IR[320] 写一个 f32（高字在前）：12.5
+    {
+        float f = 12.5f;
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4);
+        blk[320] = static_cast<std::uint16_t>(bits >> 16);
+        blk[321] = static_cast<std::uint16_t>(bits & 0xFFFF);
+    }
+    EXPECT(decode_point(binding_for_index(EMS_UDEF_07), blk, 400, nullptr, 320, &v) ==
+           DecodeError::kNone);
+    EXPECT_NEAR(v, 12.5, 1e-6);
+
+    // ---- ② 拒绝：EXT 行 ----
+    std::string bad = export_point_map_csv(active_point_map());
+    if (!bad.empty() && bad.back() != '\n') bad += "\n";
+    bad += "EXT.P_SETPOINT,HR,0,f32,high,0,rw,kW,setpoint\n";
+    const char* bpath = "build/_t14b_ext.csv";
+    EXPECT(write_text_file(bpath, bad));
+    rep.clear();
+    EXPECT(!load_point_map_csv(bpath, &rep));
+    EXPECT(rep.find("EXT") != std::string::npos);
+    // 失败不碰活动表
+    EXPECT_EQ(active_point_map().count, static_cast<std::size_t>(34));
+
+    // ---- ③ 拒绝：不存在的槽位号 ----
+    std::string bad2 = export_point_map_csv(active_point_map());
+    if (!bad2.empty() && bad2.back() != '\n') bad2 += "\n";
+    bad2 += "UDEF.33,IR,330,f32,high,0,ro,,out of range\n";
+    const char* bpath2 = "build/_t14b_udef33.csv";
+    EXPECT(write_text_file(bpath2, bad2));
+    rep.clear();
+    EXPECT(!load_point_map_csv(bpath2, &rep));
+
+    std::remove(path);
+    std::remove(bpath);
+    std::remove(bpath2);
+    reset_point_map();
 }
 
 // =====================================================================
@@ -1333,6 +1431,7 @@ int main() {
     test_12_exceptions();
     test_13_timeout();
     test_14_point_map();
+    test_14b_udef_bindable();
     test_15_codec_roundtrip();
     test_15b_int32_codec();
     test_16_default_map_blocks_match();

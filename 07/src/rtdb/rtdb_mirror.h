@@ -145,8 +145,11 @@ public:
     // =================================================================
     // v1.12 设备级点表：本表绑定了哪些站级点
     // =================================================================
-    //   flags 下标 = EMS_* 枚举（0..EMS_EXT_BEGIN-1），true = 这张表有这个点。
+    //   flags 下标 = EMS_* 枚举（0..EMS_POINT_COUNT-1），true = 这张表有这个点。
     //   不调用 = 全发 —— 整站 32 点表的老行为，一个字节不变。
+    //   ★ v1.13：数组从 32 格扩到 72 格。多出来的是 EXT（32..39，本类不写）
+    //     与 UDEF（40..71，由 put_udef 单独走）—— 掩码必须能表达它们，
+    //     否则"本表没绑 UDEF.07"与"本表绑了但值为 NaN"在写入侧不可区分。
     //
     //   ★ 为什么必须门控：一台 PCS 的设备表里没有 MEAS.P_PV / MEAS.P_GRID，
     //     以前无条件写，就会把光伏进程刚写进去的真值覆盖成 0。
@@ -246,6 +249,63 @@ private:
         return index < kPublishPoints && pub_[index];
     }
 
+public:
+    // =================================================================
+    // v1.13 开放词表：写一个 UDEF 槽位
+    // =================================================================
+    // 为什么单独开一个口子，而不是把 UDEF 塞进 publish(Sample)：
+    //   Sample 是固定字段（7 个量），而 UDEF 有 32 个槽、语义由
+    //   config/point-map/udef.csv 运行时声明 —— 不可能给每个槽建一个 C++ 字段，
+    //   否则"加一个诊断量就重编译一次"这个病根本没治，也正是引入 UDEF 的原因。
+    //
+    // ★ 只接受 UDEF 区索引：
+    //   MEAS/STA/CFG 走 publish()、CMD 走 cmd 分支、EXT 归网关 —— 这里开一个
+    //   通用后门就等于把那套"三个写入者互不重叠"的边界作废。
+    // ★ 掩码里没开就不写：本表没绑这个槽时，它必须保持建段时的 NaN，
+    //   而不是被本进程顺手写成 0（0 Ω 是绝缘击穿、0 V 是压差完美）。
+    bool put_udef(std::size_t index, double value,
+                  long quality = rtdb_quality::kGood) {
+        if (!is_open()) return false;
+        if (!ems_is_udef_point(static_cast<int>(index))) return false;
+        if (!publishes(index)) return false;
+        if (w_.write(index, value, quality)) { ++st_.wrote; return true; }
+        ++st_.failed;
+        return false;
+    }
+
+    // =================================================================
+    // v1.13 开放词表：按点表把本表绑定的 UDEF 槽逐个抄进 RT_DB
+    // =================================================================
+    // 为什么是模板：本头文件在 07/，点表（modbus::PointMap）在 13/ ——
+    //   加 include 会把"实时库适配层"与"Modbus 点表层"绑死，而这两层本来
+    //   可以各自编译、各自测试。模板只在实例化点要求 `pm.count` /
+    //   `pm.items[r].index`，调用方那侧有点表类型就够了。
+    //
+    // 三条判据，缺一不写（与 main_field 的注释同一份口径）：
+    //   ① 本表绑了它  → publishes(idx)。没绑的槽保持建段时的 NaN，
+    //                    下游见 NaN 就知道"没人声明"，不会拿 0 当读数
+    //                    （0 Ω 是绝缘击穿，0 V 是压差完美 —— 同一个 0 反义）。
+    //   ② 设备说可信  → io.read_cached_point()。它内部已查"本表有它 +
+    //                    所在分块本拍成功 + 该点解码成功"。
+    //   ③ 整拍有效    → quality 由调用方按 data_valid 传 GOOD/UNCERTAIN。
+    //
+    // 返回实际写入的槽数（0 是常态：绝大多数设备表没有 UDEF 行）。
+    template <class IO, class PM>
+    std::size_t publish_udef(const IO& io, const PM& pm,
+                             long quality = rtdb_quality::kGood) {
+        std::size_t n = 0;
+        for (std::size_t r = 0; r < pm.count; ++r) {
+            const std::size_t idx = static_cast<std::size_t>(pm.items[r].index);
+            if (!ems_is_udef_point(static_cast<int>(idx))) continue;
+            if (!publishes(idx)) continue;
+            double v = 0.0;
+            if (!io.read_cached_point(idx, &v)) continue;
+            if (put_udef(idx, v, quality)) ++n;
+        }
+        return n;
+    }
+
+private:
     void put(std::size_t index, double value,
              long quality = rtdb_quality::kGood) {
         if (w_.write(index, value, quality)) {
@@ -255,8 +315,10 @@ private:
         }
     }
 
+    // 掩码宽度 = 点表总数（v1.13 起 72）。EXT 段永远为 false（本类不写 EXT），
+    // UDEF 段由 set_mapped 与 put_udef 共同约束。
     static constexpr std::size_t kPublishPoints =
-        static_cast<std::size_t>(EMS_EXT_BEGIN);
+        static_cast<std::size_t>(EMS_POINT_COUNT);
 
     RtDbDeviceIO    io_;   // 持有连接（一个进程一条连接）
     RtDbPointWriter w_;    // 只写 MEAS / STA / CFG

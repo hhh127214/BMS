@@ -197,6 +197,130 @@ def baseline_names() -> list[str]:
     return [r["name"] for r in read_baseline()]
 
 
+# =====================================================================
+# 1b. UDEF 开放扩展槽（v1.13）
+#
+# 为什么平台侧也要认这 32 个点名
+# -----------------------------
+# 点位名的真相源是 `07/src/rtdb/ems_point_table.h`：设备侧 32 点之后是
+# EXT（8 个外部设定）与 UDEF（32 个开放槽，索引 40..71）。设备点表可以
+# 把某个槽绑到厂家寄存器上 —— 现场要读"直流侧绝缘电阻"，就是给
+# `UDEF.01` 填一行地址。**13/ 早就允许了**（`index_of_name` 用
+# `ems_is_device_bindable` 判），平台不给词表就等于"能存进去但界面判非法"。
+#
+# 只抄一个数（32），不抄索引、不抄点名清单：
+#   · 点名 `UDEF.01..UDEF.32` 由槽号拼出来，不存在第二份清单；
+#   · 站级索引在 validate() 里只是**去重用的键**（指令段的判据只看
+#     baseline 的位置，见 command_span），所以给 32..63 这种"远离指令段"
+#     的值就够 —— 抄一份 40 进 Python 反而是个会漂的常数；
+#   · 32 这个数由 selftest 对着 ems_point_table.h 断言（不靠注释）。
+# =====================================================================
+UDEF_COUNT = 32
+UDEF_PREFIX = "UDEF."
+
+# 槽位语义表：与 active.csv 同目录。07/ 启动时也读同一份（打印日志）。
+UDEF_TABLE_PATH = os.path.join(PROJECT_ROOT, "config", "point-map", "udef.csv")
+
+
+def udef_name(slot: int) -> str:
+    return f"{UDEF_PREFIX}{slot:02d}"
+
+
+def udef_names() -> list[str]:
+    return [udef_name(k) for k in range(1, UDEF_COUNT + 1)]
+
+
+def is_udef_name(name: Any) -> bool:
+    """严格判：只认 UDEF.01..UDEF.32。
+
+    不做 `startswith("UDEF.")` 就完事 —— `UDEF.33`、`UDEF.7`、`UDEF.07x`
+    都是现场真会敲出来的写法，前两个必须被拒（没有那个槽），
+    最后一个必须被拒（点名要逐字相同，否则 13/ 按名字找不到）。
+    """
+    s = str(name or "")
+    return s in _UDEF_SET
+
+
+_UDEF_SET = frozenset(udef_names())
+
+
+def vocabulary() -> list[str]:
+    """设备点表可用的点名全集 = 基线 32 点 + UDEF 32 槽。
+
+    ★ 不含 EXT：EXT 是"外部设定"（调度 → EMS），没有厂家寄存器可绑，
+      它由 P3 写、由 07 读，不进任何设备的 Modbus 点表。
+    """
+    return baseline_names() + udef_names()
+
+
+def read_udef_table(path: Optional[str] = None) -> list[dict]:
+    """读 UDEF 语义表（config/point-map/udef.csv）。**缺失是正常状态**。
+
+    与 07/src/rtdb/udef_table.h 的 load() 逐条镜像，返回同样的三类语义：
+      · 文件不存在      → []        （"这个站没有自定义点"，不报错）
+      · 存在但格式错    → 抛        （"配置写错了却按没配跑"最危险）
+      · 正常            → 行列表
+
+    行结构：{slot, name, label, unit, ioa, scale, note}
+      ioa = 0 表示不上送 104（默认落在"不改变对外契约"那一侧）。
+      ★ 平台只用它显示中文名与预填 IOA，**上送与否只由 P3 转发表决定**。
+    """
+    p = path or UDEF_TABLE_PATH
+    if not os.path.isfile(p):
+        return []
+    with open(p, "r", encoding="utf-8-sig") as f:
+        text = f.read()
+
+    out: list[dict] = []
+    seen: set[int] = set()
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        t = raw.strip()
+        if not t or t.startswith("#"):
+            continue
+        if not out and t.split(",")[0].strip().lower() == "slot":
+            continue                      # 表头
+        # 前 5 个逗号切字段，第 6 段（note）可含逗号 —— 与 07/ 同构
+        cols = t.split(",", 5)
+        cols = [c.strip() for c in cols]
+        while len(cols) < 6:
+            cols.append("")
+        slot_s, label, unit, ioa_s, scale_s, note = cols
+
+        if not re.match(r"^\d+$", slot_s):
+            raise PointMapError(
+                f"udef.csv 第 {lineno} 行：slot 应为 1..{UDEF_COUNT}，"
+                f"实际是「{slot_s}」", 500)
+        slot = int(slot_s)
+        if not (1 <= slot <= UDEF_COUNT):
+            raise PointMapError(
+                f"udef.csv 第 {lineno} 行：slot {slot} 越界（只有 1..{UDEF_COUNT}）", 500)
+        if slot in seen:
+            raise PointMapError(f"udef.csv 第 {lineno} 行：槽位 {slot} 重复声明", 500)
+        seen.add(slot)
+
+        ioa = 0
+        if ioa_s:
+            if not re.match(r"^\d+$", ioa_s):
+                raise PointMapError(
+                    f"udef.csv 第 {lineno} 行：ioa 应为非负整数或留空，"
+                    f"实际是「{ioa_s}」", 500)
+            ioa = int(ioa_s)
+
+        scale = 1.0
+        if scale_s:
+            if not _RE_NUM.match(scale_s):
+                raise PointMapError(
+                    f"udef.csv 第 {lineno} 行：scale 应为数值或留空，"
+                    f"实际是「{scale_s}」", 500)
+            scale = float(scale_s)
+            if scale == 0.0:
+                raise PointMapError(f"udef.csv 第 {lineno} 行：scale 不能为 0", 500)
+
+        out.append({"slot": slot, "name": udef_name(slot), "label": label,
+                    "unit": unit, "ioa": ioa, "scale": scale, "note": note})
+    return out
+
+
 def command_span() -> tuple[int, int]:
     """指令段的索引区间 (首, 末)。
 
@@ -373,15 +497,25 @@ def validate(rows: list[dict]) -> list[dict]:
     baseline = read_baseline()
     want = len(baseline)
     idx_of = {r["name"]: i for i, r in enumerate(baseline)}
+    # ★ UDEF 槽也是合法点名（v1.13）：给它们 32..63 这些**唯一且远离指令段**的
+    #   键。这些值只用于去重与"可写性由哪一段决定"的判断 —— 不是站级索引，
+    #   所以不需要等于 ems_point_table.h 里的 40..71（13/ 按名字定位，
+    #   平台这边按行序存库，两者都不依赖这个数）。
+    for _k, _nm in enumerate(udef_names()):
+        idx_of[_nm] = want + _k
 
-    # ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过设备侧点数。
+    # ⓪ 行数：允许**子集**（设备级点表），但不许空表、不许超过可绑点数。
     #   v1.12 起"恰好 32 行"不是契约 —— 一台 PCS 的手册只有 19 个点、
     #   电表 2 个点，硬凑 32 行只能靠编造地址，那比"少行"危险得多。
+    #   v1.13 起上限再放开 32 个 UDEF 槽：一台设备既可以绑站级点，
+    #   也可以绑诊断量槽，两者不重叠。
+    cap = want + UDEF_COUNT
     if not rows:
         raise PointMapError("点表为空：至少要有 1 行", 400)
-    if len(rows) > want:
+    if len(rows) > cap:
         raise PointMapError(
-            f"点表 {len(rows)} 行，超过设备侧点数上限 {want} 行", 400)
+            f"点表 {len(rows)} 行，超过可绑点数上限 {cap} 行"
+            f"（站点位 {want} + UDEF 开放槽 {UDEF_COUNT}）", 400)
 
     cmd_a, cmd_b = command_span()
     if cmd_a < 0:

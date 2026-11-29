@@ -340,10 +340,14 @@ def main():
     code_pm, pm_out = api.h_point_map(conn, {}, {}, {"username": "tester"},
                                       {"device_id": "DEV-SPARSE"})
     vocab = pm_out.get("vocabulary") or []
-    ok(code_pm == 200 and len(vocab) == 32,
-       f"点表 GET 带回基线词表 32 个（实得 {len(vocab)}）")
+    ok(code_pm == 200 and len(vocab) == 64,
+       f"点表 GET 带回词表 64 个（基线 32 + UDEF 32，实得 {len(vocab)}）")
     ok("MEAS.P_BAT" in vocab,
        "词表是基线全集，不是本表现有行（3 行表里也能判 19 行表点名合法）")
+    ok("UDEF.01" in vocab and "UDEF.32" in vocab,
+       "词表含 UDEF 开放槽（设备表可以绑诊断量）")
+    ok("UDEF.33" not in vocab and "EXT.P_SETPOINT" not in vocab,
+       "词表不含 UDEF.33（没有那个槽）也不含 EXT（外部设定没有寄存器可绑）")
 
     # ---------------- T8 32 位整型（i32 / u32） ----------------
     # 华为 PCS 32080 有功功率是 I32、阳光电量累计是 U32。以前只认

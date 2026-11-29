@@ -2071,6 +2071,15 @@ const Pages = (() => {
     const editorHost = h('div');
 
     /* ---------------- 编辑器 ---------------- */
+    /* UDEF 槽位语义查询：`UDEF.07` → {slot,label,unit,ioa,declared}；不是 UDEF 返回 null。
+       严格按 `/^UDEF\.(\d{2})$/` 取槽号 —— 不做 startsWith 就完事，因为
+       `UDEF.7`、`UDEF.33` 这类写法现场真会敲出来，它们都该当"不认识的点名"。 */
+    function udefSlot(name) {
+      const m = /^UDEF\.(\d{2})$/.exec(String(name || '').trim());
+      if (!m || !st.udef || !Array.isArray(st.udef.slots)) return null;
+      return st.udef.slots.find(x => x.slot === Number(m[1])) || null;
+    }
+
     function editor() {
       const thead = h('thead', null, h('tr', null, ['#', '点名（不可改）', '表', '地址',
         '编码', '字序', '缩放', '可写', '预检']
@@ -2103,7 +2112,21 @@ const Pages = (() => {
         };
 
         tr.appendChild(h('td', { class: 'num', text: String(i + 1) }));
-        tr.appendChild(h('td', { class: 'mono', text: r.name }));
+        /* 点名列：UDEF 槽右侧挂一行中文名（语义来自 config/point-map/udef.csv）。
+           未声明时用告警色写"未在 udef.csv 声明" —— 这一行是真会出事的：
+           值照常采集，但界面/报表只能显示 UDEF.07，没人知道它是绝缘电阻还是别的。
+           与 07/ 启动时的 WARN 是同一条判据的两个出口。 */
+        const nmTd = h('td', { class: 'mono' }, [r.name]);
+        const ui = udefSlot(r.name);
+        if (ui) {
+          nmTd.appendChild(h('span', {
+            class: ui.declared ? 'pm-udef' : 'pm-udef bad',
+            text: ui.declared
+              ? ((ui.label || '（udef.csv 里没写中文名）') + (ui.unit ? ' / ' + ui.unit : ''))
+              : '未在 udef.csv 声明（只显示槽位号）',
+          }));
+        }
+        tr.appendChild(nmTd);
         tr.appendChild(cell(sel(PM_TABLES, r.table, 'table')));
         tr.appendChild(cell(num(r.address, 'address', 1)));
         tr.appendChild(cell(sel(PM_ENCODINGS, r.encoding, 'encoding')));
@@ -2258,11 +2281,16 @@ const Pages = (() => {
       st.rows = (pm.rows || []).map(r => Object.assign({}, r, {
         writable: (r.writable === true || r.writable === 1 || r.writable === 'rw') ? 'rw' : 'ro',
       }));
-      // 词表 = **站级基线点名**（服务端给的全集），不是"这台现在有几行"。
+      // 词表 = **站级基线点名 + UDEF 开放槽**（服务端给的全集），不是"这台现在有几行"。
       // 拿现有行数当词表会在导入 19 行设备表时立刻失效 —— 那正是旧契约。
       st.vocab = (Array.isArray(pm.vocabulary) && pm.vocabulary.length)
         ? pm.vocabulary : st.rows.map(r => r.name);
+      // UDEF 槽位语义（v1.13）：`UDEF.07` → "簇电压极差 / V"。
+      // 服务端给的是 32 个槽的全表 + bound/undeclared 两个列表，
+      // 界面只做两件事：显示中文名、把"绑了但没声明"标出来。
+      st.udef = pm.udef || null;
       const sm = pm.summary || {};
+      const undef = (st.udef && st.udef.undeclared) || [];
 
       /* --- 设备选择 + 新增 --- */
       const picker = h('select', { class: 'pm-in' });
@@ -2278,6 +2306,14 @@ const Pages = (() => {
         pm.configured ? badge(pm.synced ? '盘上文件与库内一致' : '盘上文件与库内不一致',
                               pm.synced ? 'b-ok' : 'b-bad') : null,
         h('span', { class: 'muted', text: `${sm.rows || 0} 点 · 全表扫描 ${sm.requests || 0} 次请求` }),
+        // 绑了 UDEF 槽却没在 udef.csv 里声明 —— 这条要在**顶上**就能看见，
+        // 而不是等人滚到表格里逐行找那行橙色小字。
+        undef.length ? (() => {
+          const b = badge(`${undef.length} 个 UDEF 槽未声明`, 'b-warn');
+          b.title = `缺 ${undef.map(k => 'UDEF.' + String(k).padStart(2, '0')).join('、')}`
+                  + ` ｜ 在 ${(st.udef && st.udef.table_path) || 'config/point-map/udef.csv'} 里补一行`;
+          return b;
+        })() : null,
         h('span', { class: 'pm-grow' }),
         ...newCtl(),
       ]);
@@ -2383,7 +2419,7 @@ const Pages = (() => {
           if (!parsed.length) { toast('CSV 里没有数据行（只有表头/注释？）', 'bad'); return; }
           const vocab = st.vocab || [];
           if (vocab.length && parsed.length > vocab.length) {
-            toast(`CSV 有 ${parsed.length} 行，超过基线 ${vocab.length} 行 —— `
+            toast(`CSV 有 ${parsed.length} 行，超过可绑定点位 ${vocab.length} 个 —— `
                   + '多出来的行必然是重复或自造点名', 'bad');
             return;
           }
@@ -2451,8 +2487,12 @@ const Pages = (() => {
             + '华为 PCS 19 行、阳光逆变器 1~3 行、电表 2 行都合法。'
             + '站级槽位由 <span class="mono">name</span> 决定，'
             + '<strong>少点、跳点、换序都不会让后面的点错位</strong>；'
-            + '但点名必须来自基线词表（不能自造），同一份表里不能重复。'
+            + '但点名必须来自词表（不能自造），同一份表里不能重复。'
             + '<span class="mono">name</span> 列是系统点名，只能改它后面的五列。'
+            + '<strong>诊断量用 <span class="mono">UDEF.01~UDEF.32</span> 这 32 个开放槽</strong>：'
+            + '槽位是固定的，它到底是什么量写在 '
+            + '<span class="mono">config/point-map/udef.csv</span> 里'
+            + '（改那一行即可，不用重编译）—— 表里绑了却没声明的槽会标成橙色。'
             + '指令点 <span class="mono">CMD.P_BAT / CMD.P_UPPER / CMD.P_LOWER</span> '
             + '要么三点齐全、要么一个都不放；放了就必须同表且地址连续 —— '
             + '它们靠一次 FC16 写 6 个寄存器原子下发，'
