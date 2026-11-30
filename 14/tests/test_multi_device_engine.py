@@ -160,12 +160,24 @@ def main():
         slaves[1] = None
         rows_a0 = [t for t in engine.LIVE.snapshot(conn)["targets"]
                    if t["device_id"] == "DEV-A"][0]["rows"]
-        # 07 需要连续 3 拍读不到才退出；dt=0.2 → 至少 1 s，多等几轮
-        time.sleep(8.0)
-        s2 = engine.LIVE.snapshot(conn)
-        ta = [t for t in s2["targets"] if t["device_id"] == "DEV-A"][0]
-        tb = [t for t in s2["targets"] if t["device_id"] == "DEV-B"][0]
-        ra = engine.LIVE._restarts.get("DEV-B", {})
+        # ★ 这一段原来写的是 `time.sleep(8.0)` 再取一次样 —— 那是在**猜时序**。
+        #   07 要连续 3 拍读不到才退出（dt=0.2 → 至少 1 s），引擎再按退避重启，
+        #   重启窗口里 online=False 且 error 还是空的（"重启中"），取样正好落在
+        #   那一段就会红。2026-11-30 装好 pymodbus 第一次全量跑它就露出来了：
+        #   **单跑绿、连跑红**，典型的取样点问题，不是功能缺陷。
+        #   改成轮询到三个条件同时成立为止（最多 25 s），三条断言用同一份快照。
+        deadline = time.time() + 25.0
+        ta = tb = {}
+        ra = {}
+        while time.time() < deadline:
+            s2 = engine.LIVE.snapshot(conn)
+            ta = [t for t in s2["targets"] if t["device_id"] == "DEV-A"][0]
+            tb = [t for t in s2["targets"] if t["device_id"] == "DEV-B"][0]
+            ra = engine.LIVE._restarts.get("DEV-B", {})
+            if (ta["rows"] > rows_a0 and ra.get("n", 0) >= 1
+                    and (tb.get("error") or tb["online"])):
+                break
+            time.sleep(0.5)
         ok(ta["rows"] > rows_a0,
            f"停掉 B 之后 A 仍在采（{rows_a0} → {ta['rows']}）")
         ok(ra.get("n", 0) >= 1,
