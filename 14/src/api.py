@@ -1314,6 +1314,10 @@ def h_point_map(conn, query, body, user, params) -> tuple[int, dict]:
         #   旧契约又抄了一遍：19 行的 PCS 表一导入就被判成"行数不对"。
         #   校验的权威仍在服务端 validate()，这里只是让界面先说人话。
         "vocabulary": _pm_vocabulary(rows),
+        # 落盘文件的版本号（v1.14）。**从磁盘读，不是从 rows 现算** ——
+        # 它要回答的是"端侧加载的是不是这一份"，手改过文件而没重新保存
+        # 恰恰是最该被发现的情况。
+        "version": pointmap.read_csv_version(target),
         # UDEF 槽位语义（v1.13）：界面据此把 UDEF.07 显示成"簇电压极差 / V"，
         # 并在"绑了但没声明"时给出提示。**只用于显示与预填** ——
         # 上送哪些点、用什么 IOA 只由 P3 转发表决定，这里不参与。

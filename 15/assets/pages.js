@@ -2306,6 +2306,14 @@ const Pages = (() => {
         pm.configured ? badge(pm.synced ? '盘上文件与库内一致' : '盘上文件与库内不一致',
                               pm.synced ? 'b-ok' : 'b-bad') : null,
         h('span', { class: 'muted', text: `${sm.rows || 0} 点 · 全表扫描 ${sm.requests || 0} 次请求` }),
+        // 落盘文件的版本号（v1.14）。点名的用途是"跟 07 启动日志里那行对一下" ——
+        // 换表不换版本是现场最难查的故障（地址整体挪了，每个值都看着正常）。
+        // 没有版本头就说"未声明"，不留空：那是**这份文件没写**，不是"页面没读到"。
+        h('span', { class: 'mono muted',
+                    text: pm.version ? `v ${pm.version}` : 'v —（该文件未声明版本）',
+                    title: pm.version
+                      ? '与 07 启动日志的「点表版本」逐字相同即可确认两端加载的是同一份'
+                      : '保存一次点表就会写上 # version:（内容指纹）' }),
         // 绑了 UDEF 槽却没在 udef.csv 里声明 —— 这条要在**顶上**就能看见，
         // 而不是等人滚到表格里逐行找那行橙色小字。
         undef.length ? (() => {

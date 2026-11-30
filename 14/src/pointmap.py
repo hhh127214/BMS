@@ -689,6 +689,36 @@ def data_csv_text(rows: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
+def read_csv_version(path: str) -> str:
+    """读落盘点表的 `# version:`（没有则返回空串）。
+
+    ★ 为什么不从内存 rows 现算：版本号的用途就是回答"端侧加载的是不是这一份
+      文件"，所以必须在**磁盘上**读。从内存算会把"文件被手改过但没重新保存"
+      这件事掩盖掉 —— 而那正是要发现的情况。
+
+    头里可能有中文说明（`# version: platform-v1-ab12cd34   （内容指纹…）`），
+    取值按空白截断，只留第一个 token。
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(60):
+                ln = fh.readline()
+                if not ln:
+                    break
+                t = ln.strip()
+                if not t.startswith("#"):
+                    break                     # 注释区结束，后面不会有版本了
+                if t.lower().startswith("#version:"):
+                    t = "# version:" + t.split(":", 1)[1]
+                if not t.lower().startswith("# version:"):
+                    continue
+                v = t.split(":", 1)[1].strip()
+                return v.split()[0] if v.split() else ""
+    except OSError:
+        return ""
+    return ""
+
+
 def content_fingerprint(rows: list[dict]) -> str:
     """点表内容指纹（8 位十六进制），随落盘内容变化。
 
