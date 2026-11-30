@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import os
 import re
@@ -688,6 +689,23 @@ def data_csv_text(rows: list[dict]) -> str:
     return "\n".join(out) + "\n"
 
 
+def content_fingerprint(rows: list[dict]) -> str:
+    """点表内容指纹（8 位十六进制），随落盘内容变化。
+
+    用途只有一个：给 `# version:` 头一个**跟内容绑定**的尾巴。
+    现场最难查的故障是"换了表但没人换版本"——地址整体挪了，读回来的每个值
+    都看着正常。有了它，两次落盘的版本号不同就意味着表变过，不必逐行比。
+
+    ★ 与 13/ 的 `PointMap::fingerprint`（FNV-1a / 按索引升序）**不是同一个
+      算法，也不必相等**。13 那个算的是"加载后的语义结果"，这个算的是
+      "落盘字节的摘要"，各自回答各自的问题。
+
+    ★ 行序参与：平台落盘的顺序就是界面上的顺序，顺序变了也值得知道
+      （13/ 的指纹刻意忽略行序，因为寻址按名字，这两条不矛盾）。
+    """
+    return hashlib.sha256(data_csv_text(rows).encode("utf-8")).hexdigest()[:8]
+
+
 def _qs(s: str) -> str:
     """必要时给字段加引号。13/ 的 split_csv_line 支持引号与 "" 转义，
     所以备注里带逗号也不会破坏往返。"""
@@ -713,6 +731,8 @@ def to_csv_text(rows: list[dict], meta: Optional[dict] = None) -> str:
         f"#  保存时刻  {m.get('saved_at', '-')}",
         f"#  保存人    {m.get('username', '-')}",
         f"#  数据行数  {len(rows)}",
+        f"#  version: platform-v1-{content_fingerprint(rows)}"
+        "   （内容指纹；表一改它必变，07/ 启动时会打印并核对）",
         "#",
         "#  13/ 默认从这里读：config/point-map/active.csv",
         "#  保存前预检（不发报文，只看表合不合法、要发几次请求）：",

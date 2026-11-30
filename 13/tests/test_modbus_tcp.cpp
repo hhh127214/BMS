@@ -668,6 +668,115 @@ static void test_14b_udef_bindable() {
 }
 
 // =====================================================================
+// T14c 点表版本头与内容指纹（v1.14）
+//
+// 三条判据：
+//   ① `# version:` / `# crc:` 要被读出来。以前是 `if (line[0]=='#') continue;`
+//      —— 表里明明写着版本号，程序一无所知，于是"换表不换版本"这件事
+//      永远只能靠人记得核。
+//   ② 桥接层导出的**站级**表（多一列 ems_index）要被认出来并说清它是什么。
+//      以前会报"表类型应为 IR/HR/DI/CO，实际是 3" —— 读的人第一反应是
+//      "我列填错了"，于是去改一份本来正确的表。
+//   ③ 内容指纹：调行序**不变**（行序不参与寻址是 v1.12 起的契约），
+//      改一个地址**必变**。
+// =====================================================================
+static void test_14c_map_version_header() {
+    std::printf("T14c 点表版本头 / 桥站级表识别 / 内容指纹\n");
+    reset_point_map();
+
+    // 默认表也要有指纹，否则"默认表 vs 平台下发的表"没法对着比
+    const std::uint32_t fp_default = active_point_map().fingerprint;
+    EXPECT(fp_default != 0);
+    EXPECT(std::string(active_point_map().version).empty());   // 默认表没声明版本
+
+    // ---- ① 版本头被解析 ----
+    std::string csv =
+        "# 储能 EMS 点表（模拟桥接层导出）\n"
+        "# version: guangchu-real-v1-1a2b3c4d\n"
+        "# crc: 1a2b3c4d\n"
+        "# 档位: real —— 厂家真实地址，可配给 EMS\n";
+    csv += export_point_map_csv(active_point_map());
+
+    const char* p1 = "build/_t14c_ver.csv";
+    EXPECT(write_text_file(p1, csv));
+    std::string rep;
+    EXPECT(load_point_map_csv(p1, &rep));
+    EXPECT(std::string(active_point_map().version) == "guangchu-real-v1-1a2b3c4d");
+    EXPECT(std::string(active_point_map().crc_claim) == "1a2b3c4d");
+    EXPECT(active_point_map().fingerprint != 0);
+    if (active_point_map().crc_claim[0] == '\0') {
+        std::printf("        ★ # crc: 本该被读到\n");
+    }
+
+    // 没有版本头的表：字段留空，不是留着上一次的 —— "这张表没声明版本"
+    // 与"这张表声明的是别的版本"必须区分开。
+    const char* p2 = "build/_t14c_nover.csv";
+    EXPECT(write_text_file(p2, export_point_map_csv(active_point_map())));
+    EXPECT(load_point_map_csv(p2, &rep));
+    EXPECT(std::string(active_point_map().version).empty());   // 默认表没声明版本
+
+    // ---- ② 桥的站级表被认出来 ----
+    // 只抄两行真名的桥格式表头 + 一行数据
+    const char* p3 = "build/_t14c_station.csv";
+    EXPECT(write_text_file(p3,
+        "# version: x\n"
+        "name,ems_index,table,address,encoding,order,scale,access,unit,note\n"
+        "MEAS.P_LOAD,1,IR,0,f32,high,0,ro,kW,有功负荷\n"));
+    rep.clear();
+    EXPECT(!load_point_map_csv(p3, &rep));
+    // 判据：说清它是什么（站级表 / 给 EMS），而不是列类型错误
+    EXPECT(rep.find("站级") != std::string::npos);
+    EXPECT(rep.find("ems_index") != std::string::npos);
+    EXPECT(rep.find("IR/HR/DI/CO") == std::string::npos);
+    // 失败不碰活动表：仍是上一份（无版本头的那张）
+    EXPECT_EQ(active_point_map().count, static_cast<std::size_t>(EMS_EXT_BEGIN));
+
+    // ---- ③ 指纹：行序无关、内容相关 ----
+    const char* ab = "build/_t14c_ab.csv";
+    const char* ba = "build/_t14c_ba.csv";
+    EXPECT(write_text_file(ab,
+        "name,table,address,encoding,word_order,scale,writable\n"
+        "MEAS.P_LOAD,IR,0,f32,high,0,ro\n"
+        "MEAS.P_PV,IR,2,f32,high,0,ro\n"));
+    EXPECT(write_text_file(ba,
+        "name,table,address,encoding,word_order,scale,writable\n"
+        "MEAS.P_PV,IR,2,f32,high,0,ro\n"
+        "MEAS.P_LOAD,IR,0,f32,high,0,ro\n"));
+    EXPECT(load_point_map_csv(ab, &rep));
+    const std::uint32_t fp_ab = active_point_map().fingerprint;
+    EXPECT(load_point_map_csv(ba, &rep));
+    const std::uint32_t fp_ba = active_point_map().fingerprint;
+    EXPECT_EQ(fp_ab, fp_ba);           // 换行序不算换表
+
+    // 改一个地址（0 → 10）→ 指纹必变
+    const char* ab2 = "build/_t14c_ab2.csv";
+    EXPECT(write_text_file(ab2,
+        "name,table,address,encoding,word_order,scale,writable\n"
+        "MEAS.P_LOAD,IR,10,f32,high,0,ro\n"
+        "MEAS.P_PV,IR,2,f32,high,0,ro\n"));
+    EXPECT(load_point_map_csv(ab2, &rep));
+    EXPECT(active_point_map().fingerprint != fp_ab);
+
+    // 只改编码（f32 → u16 且缩放 10000）→ 也必变
+    const char* ab3 = "build/_t14c_ab3.csv";
+    EXPECT(write_text_file(ab3,
+        "name,table,address,encoding,word_order,scale,writable\n"
+        "MEAS.P_LOAD,IR,0,u16,high,10000,ro\n"
+        "MEAS.P_PV,IR,2,f32,high,0,ro\n"));
+    EXPECT(load_point_map_csv(ab3, &rep));
+    EXPECT(active_point_map().fingerprint != fp_ab);
+
+    std::remove(p1);
+    std::remove(p2);
+    std::remove(p3);
+    std::remove(ab);
+    std::remove(ba);
+    std::remove(ab2);
+    std::remove(ab3);
+    reset_point_map();
+}
+
+// =====================================================================
 // T15 编解码往返（缩放 / 负数 / NaN / 越界）
 // =====================================================================
 static void test_15_codec_roundtrip() {
@@ -1432,6 +1541,7 @@ int main() {
     test_13_timeout();
     test_14_point_map();
     test_14b_udef_bindable();
+    test_14c_map_version_header();
     test_15_codec_roundtrip();
     test_15b_int32_codec();
     test_16_default_map_blocks_match();

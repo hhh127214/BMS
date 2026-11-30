@@ -446,6 +446,29 @@ int run_modbus(const field::Args& a) {
     if (!used.empty()) std::printf("  点表文件 : %s\n", used.c_str());
     std::printf("  点表点数 : %llu\n",
                 static_cast<unsigned long long>(modbus::active_map().count));
+
+    // ---- 版本号与内容指纹（v1.14）----
+    //
+    // 为什么要打印：现场最难查的一类故障是**换了表但没人换版本号** ——
+    // 地址整体挪了，读回来的每个值都"看着正常"，只是全错。桥接层导出的
+    // /pointmap.csv 头里写着 `# version:` 与 `# crc:`，以前加载器把它们当
+    // 注释丢掉，程序一无所知。现在读出来、打出来，成为可核对的东西。
+    //
+    // 指纹与桥的 crc **不可比**（字段集不同），它只回答一个问题：
+    // "这次加载进来的表，和上次那台机器上是同一份吗？" —— 一个 8 位十六进制数对完。
+    {
+        const modbus::PointMap& pm = modbus::active_map();
+        if (pm.version[0] != '\0') {
+            std::printf("  点表版本 : %s\n", pm.version);
+        } else {
+            std::printf("  点表版本 : （未声明 —— 该表没有 `# version:` 头）\n");
+        }
+        std::printf("  内容指纹 : %08x", static_cast<unsigned>(pm.fingerprint));
+        if (pm.crc_claim[0] != '\0') {
+            std::printf("   （文件声明 crc %s；两者算法不同，不必相等）", pm.crc_claim);
+        }
+        std::printf("\n");
+    }
     std::printf("  设备地址 : %s:%d  从站号 %d\n", a.host.c_str(), a.port, a.unit);
 
     // ---- UDEF 开放槽位的语义表（config/point-map/udef.csv）----

@@ -451,7 +451,68 @@ struct PointMap {
     std::size_t  block_count = 0;
     bool         from_csv    = false;   // false = 内置默认表
     char         source[260]{};         // CSV 路径（from_csv 为真时有效）
+
+    // ---- 版本与内容指纹（v1.14）------------------------------------------
+    // 换表不换版本是现场最难查的一类故障：地址整体挪了，读回来的值"看着正常"
+    // 但全是错的。桥接层导出的 /pointmap.csv 头里带 `# version:` 与 `# crc:`，
+    // 以前这里 `if (line[0] == '#') continue;` 把它们一起丢掉了 —— 表里有版本
+    // 信息，程序却一无所知。现在解析出来存这儿，启动时打印给人核对。
+    char          version[64]{};        // `# version:` 声明的版本号（空 = 没声明）
+    char          crc_claim[16]{};      // `# crc:` 声明的 CRC（空 = 没声明）
+    // 加载后对「索引 → 绑定」算的内容指纹。**按 index 升序**喂，所以调行序不算
+    // 变化（行序不参与寻址，v1.12 起的契约）；改一个地址/编码/缩放都会变。
+    // 它不与桥的 crc 可比（字段集不同），用途是"同一份表两次启动是否一致"。
+    std::uint32_t fingerprint = 0;
 };
+
+// 内容指纹：对「站级索引 → 绑定」算 32 位 FNV-1a。
+//
+// 按 index **升序**喂，所以调整行序不算变化 —— 行序不参与寻址是 v1.12 起的
+// 契约，指纹必须与那条契约同口径，否则"把表按地址重排一下"就会看起来像换表。
+// 改一个地址 / 编码 / 字序 / 缩放 / 可写性都会变。
+//
+// ★ 它与桥的 `# crc:` **不可比**：桥算的是它自己那 10 列的序列。这里算的是
+//   加载后的语义结果。用途只有一个：同一份表两次启动、两台机器之间，
+//   "内容是否一致"可以拿一个 8 位十六进制数对。
+inline std::uint32_t map_fingerprint(const PointMap& m) {
+    std::size_t order[kMaxMapPoints];
+    const std::size_t n = (m.count < kMaxMapPoints) ? m.count : kMaxMapPoints;
+    for (std::size_t i = 0; i < n; ++i) order[i] = i;
+    for (std::size_t i = 1; i < n; ++i) {          // 插入排序：n ≤ 72
+        const std::size_t v = order[i];
+        std::size_t j = i;
+        while (j > 0 && m.items[order[j - 1]].index > m.items[v].index) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = v;
+    }
+
+    std::uint32_t h = 2166136261u;
+    auto feed = [&h](const char* s) {
+        if (s == nullptr) return;
+        while (*s != '\0') {
+            h ^= static_cast<std::uint32_t>(static_cast<unsigned char>(*s++));
+            h *= 16777619u;
+        }
+    };
+    char tmp[48];
+    for (std::size_t k = 0; k < n; ++k) {
+        const PointBinding& b = m.items[order[k]];
+        std::snprintf(tmp, sizeof(tmp), "%zu|", b.index);
+        feed(tmp);
+        feed(b.name);
+        std::snprintf(tmp, sizeof(tmp), "|%d|%u|%d|%d|%.17g|%d\n",
+                      static_cast<int>(b.table),
+                      static_cast<unsigned>(b.address),
+                      static_cast<int>(b.encoding),
+                      static_cast<int>(b.word_order),
+                      b.scale,
+                      b.writable ? 1 : 0);
+        feed(tmp);
+    }
+    return h;
+}
 
 constexpr std::uint16_t block_limit_of(Table t) {
     return (t == Table::kDiscreteInput || t == Table::kCoil) ? kMaxReadBits
@@ -544,6 +605,10 @@ inline PointMap make_default_map() {
     for (std::size_t i = 0; i < EMS_EXT_BEGIN; ++i) m.items[i] = kBindings[i];
     std::string why;
     derive_read_blocks(m, &why);
+    // 指纹在这里算，而不是在 active_map() 里 —— reset_point_map() 直接
+    // `active_map() = make_default_map()`，在那边算会被这一步抹掉（实测：
+    // 默认表指纹恒为 0，T14c 第一句就红）。凡是从这个函数出来的表都得带指纹。
+    m.fingerprint = map_fingerprint(m);
     return m;
 }
 
@@ -903,6 +968,39 @@ inline std::size_t index_of_name(const std::string& nm) {
     return static_cast<std::size_t>(EMS_POINT_COUNT);
 }
 
+// 从注释行里认 `# version:` / `# crc:`，其余注释一概不理。
+//
+// 为什么要认：桥接层导出的 /pointmap.csv 头里就带这两行，而本加载器以前是
+// `if (line[0] == '#') continue;` —— 表里明明写着版本，程序却当没看见。
+// 现场"换了表但没人核对版本"的症状是**值全部偏移**而不是报错，所以这两行
+// 必须被读出来、打印出来，成为可核对的东西。
+//
+// 格式刻意宽松：大小写不敏感、冒号前后可有空格、值遇到空白就截断
+// （桥的写法是 `# version: guangchu-real-v1-1a2b3c4d`，后面可能跟中文说明）。
+inline void parse_map_header_line(const std::string& line, PointMap* m) {
+    std::size_t i = 1;                       // 跳过 '#'
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+    const std::string rest = line.substr(i);
+
+    auto take = [&rest](const char* KEY, char* dst, std::size_t cap) {
+        const std::size_t klen = std::strlen(KEY);
+        if (rest.size() <= klen) return;
+        if (upper_copy(rest.substr(0, klen)) != KEY) return;
+        std::size_t v = klen;
+        while (v < rest.size() && (rest[v] == ' ' || rest[v] == '\t')) ++v;
+        if (v >= rest.size() || rest[v] != ':') return;
+        ++v;
+        while (v < rest.size() && (rest[v] == ' ' || rest[v] == '\t')) ++v;
+        std::size_t e = v;
+        while (e < rest.size() && rest[e] != ' ' && rest[e] != '\t') ++e;
+        if (e == v) return;                   // 冒号后面是空的 —— 当作没声明
+        std::snprintf(dst, cap, "%s", rest.substr(v, e - v).c_str());
+    };
+
+    take("VERSION", m->version,   sizeof(m->version));
+    take("CRC",     m->crc_claim, sizeof(m->crc_claim));
+}
+
 // 从 CSV 加载点表。
 //
 // 失败时：活动表**一个字节都不改**（仍然跑默认表或上一次成功的表），
@@ -943,7 +1041,12 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
             line = line.substr(3);
         }
         if (line.empty()) continue;
-        if (line[0] == '#') continue;          // 注释行
+        if (line[0] == '#') {                  // 注释行
+            // v1.14：先认 `# version:` / `# crc:`，再丢掉 —— 以前是直接丢，
+            // 于是"表里有版本号"这件事程序永远不知道。
+            parse_map_header_line(line, &m);
+            continue;
+        }
 
         CsvRow r;
         split_csv_line(line, r);
@@ -953,6 +1056,25 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
         if (!headerSeen) {
             headerSeen = true;
             const std::string c0 = upper_copy(trim_copy(r.col[0]));
+            // ★ v1.14：桥接层导出的**站级**点表长得和这里很像，只是多一列
+            //   ems_index。直接喂进来会报"表类型应为 IR/HR/DI/CO，实际是 3"，
+            //   读的人第一反应是"我列填错了"，于是去改那份本来正确的站级表。
+            //   按表头把它认出来，说清楚它是什么、该交给谁。
+            const std::string c1 = (r.n > 1) ? upper_copy(trim_copy(r.col[1])) : std::string();
+            if (c0 == "NAME" && c1 == "EMS_INDEX") {
+                std::snprintf(msg, sizeof(msg),
+                              "第 %d 行表头是**桥接层导出的站级点表**"
+                              "（name,ems_index,table,address,…）。\n"
+                              "  它是给 EMS 配的站级 72 点表，比设备表多一列 ems_index，"
+                              "列序也不同。\n"
+                              "  13/ 与 07 只认**设备表**"
+                              "（name,table,address,encoding,word_order,scale,writable）。\n"
+                              "  → 配设备：用平台「设备管理」页导出的表；\n"
+                              "  → 配 EMS ：把这份表交给 EMS 侧，不要传给 13/07。",
+                              lineNo);
+                std::fclose(f);
+                return fail(msg);
+            }
             if (c0 == "NAME" || c0 == "POINT" || r.col[0] == "点名") continue;
         }
 
@@ -1051,6 +1173,9 @@ inline bool load_point_map_csv(const char* path, std::string* report) {
 
     m.from_csv = true;
     std::snprintf(m.source, sizeof(m.source), "%s", path);
+    // 指纹要在**校验通过之后**算：它是给人核对"加载进来的是不是同一份表"用的，
+    // 一份没通过校验的表没有资格留下指纹。
+    m.fingerprint = map_fingerprint(m);
 
     // ★ 全部通过之后才替换活动表 —— 上面任何一条失败路径都没碰过它。
     active_map() = m;
